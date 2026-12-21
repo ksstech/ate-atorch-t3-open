@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+name: CI
+
+on:
+  push:
+    branches: [ main, "feature/**", "docs/**" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      rebuild_builder_image:
+        description: "Rebuild Docker builder image without GHA cache"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [ gcc, clang ]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      - name: Verify compiler (${{ matrix.cc }})
+        run: ${{ matrix.cc }} --version
+
+      - name: Run full host test suite (${{ matrix.cc }})
+        run: make -C tests/host CC=${{ matrix.cc }} clean test-all
+
+  firmware:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: host-tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      - name: Checkout pinned Open-Atorch-T3 reference
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ThomasSebastianLE/Open-Atorch-T3
+          ref: b60c326fbe12f7db522fb6f971dcf8f77a500440
+          path: .ref/Open-Atorch-T3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build pinned AC707N Docker builder image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: docker
+          file: docker/Dockerfile.builder
+          platforms: linux/amd64
+          tags: t3-ac707n-builder:latest
+          load: true
+          push: false
+          no-cache: ${{ inputs.rebuild_builder_image == true }}
+          cache-from: type=gha,scope=t3-ac707n-builder
+          cache-to: type=gha,scope=t3-ac707n-builder,mode=max
+
+      - name: Restore pristine JieLi AC707N SDK cache
+        id: sdk-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ref/Open-Atorch-T3/sdk/ac707n
+          key: jieli-sdk-d0167685-${{ hashFiles('scripts/sdk_manifest.sha256', 'scripts/fetch_sdk.py') }}
+
+      - name: Fetch and verify pinned JieLi AC707N SDK
+        run: python3 scripts/fetch_sdk.py --dest .ref/Open-Atorch-T3/sdk/ac707n
+
+      - name: Save pristine JieLi AC707N SDK cache (pre-overlay)
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ref/Open-Atorch-T3/sdk/ac707n
+          key: jieli-sdk-d0167685-${{ hashFiles('scripts/sdk_manifest.sha256', 'scripts/fetch_sdk.py') }}
+
+      - name: Build unified AC707N app.bin (PACK=0)
+        run: PACK=0 scripts/build_f1.sh
+
+      - name: Verify slot budget and write summary (no artifacts uploaded)
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_BIN=".ref/Open-Atorch-T3/sdk/ac707n/SDK/cpu/br35/tools/app.bin"
+          ELF_BIN=".ref/Open-Atorch-T3/sdk/ac707n/SDK/cpu/br35/tools/sdk.elf"
+          APP_SIZE="$(stat -c%s "${APP_BIN}")"
+          APP_SHA="$(sha256sum "${APP_BIN}" | awk '{print $1}')"
+          SLOT_MAX=1257472   # 0x133000
+          OEM_HDR=256        # 0x100
+          OEM_RES=54048      # 0xd320
+          EST_TOTAL=$((APP_SIZE + OEM_HDR + OEM_RES))
+          PCT="$(awk -v n="${EST_TOTAL}" -v d="${SLOT_MAX}" 'BEGIN { printf "%.1f", (n*100.0)/d }')"
+
+          {
+            echo "### AC707N Unified Firmware Build (PACK=0)"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| \`app.bin\` size | \`${APP_SIZE} B\` |"
+            echo "| \`app.bin\` SHA-256 | \`${APP_SHA}\` |"
+            echo "| Est. slot usage (incl. 54,048 B OEM res) | \`${EST_TOTAL} B / ${SLOT_MAX} B (${PCT}%)\` |"
+            echo ""
+            if [[ -f "${ELF_BIN}" ]]; then
+              echo '```text'
+              docker run --rm --platform linux/amd64 -v "${PWD}/.ref/Open-Atorch-T3:/workspace:ro" t3-ac707n-builder:latest \
+                /opt/jieli/pi32v2/bin/llvm-size /workspace/sdk/ac707n/SDK/cpu/br35/tools/sdk.elf 2>/dev/null || \
+                readelf -S "${ELF_BIN}" | grep -E 'Name|\.text|\.bss|\.data|\.dcache' || true
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if (( EST_TOTAL > SLOT_MAX )); then
+            echo "ERROR: estimated packed slot (${EST_TOTAL} B) exceeds 0x133000 (${SLOT_MAX} B)" >&2
+            exit 1
+          fi

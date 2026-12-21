@@ -1,0 +1,210 @@
+# On-Device UI User Guide — ATORCH T3 Open Firmware (`v0.5.3`)
+
+This guide describes every on-device screen, touch gesture, footer bar, and physical button action on the **ATORCH T3** (`240×240` IPS touch display).
+
+---
+
+## 1. Controls, Gestures & Screen Rotation
+
+### Physical Buttons
+| Button | Action |
+|---|---|
+| **Left button (`PA11`)** | Cycle to the next screen (`HOME → V+I → V+P → I+P → USB/TEMP → RIPPLE → VIB → ATT → MIC → SPEC → BARO → ABOUT → DIAG`) |
+| **Right button (`PB07`)** | Context zero: **BARO** = zero relative altitude (QNH); **ATT** = toggle orientation tare (`ZERO` / clear `REL`); **all other pages** = `SENSe:CURRent:ZERO` (32-sample shunt zero) |
+| **Both buttons together** | **Reboot into `BR35UBOOT1.00` bootloader** (`t3_bsp_enter_uboot()`). The display stops updating until flashed or power-cycled. |
+
+### Touch Gestures
+- **Horizontal swipe left / right (`> 40 px`):** Cycle forward / backward through the screen ring.
+- **Footer bar (`y >= 214`, 3 equal zones):** Context-sensitive actions listed under each screen below.
+- **Top bar:** Shows page title, orientation-aware **4-way current-flow arrow** (green = forward `Top USB-C IN → Bottom USB-C OUT`, amber = reverse, grey `|` = `< 1 mA`), amber **`DG`** pill when runtime diagnostics are unlocked (`SYSTem:DIAGnostic ON`), **red lock dot** when local touch/buttons are locked (`SYSTem:LOCK ON` or active remote bench/capture operation), red **`REC`** badge during audio capture, and **`BLE:RDY`** / **`BLE:ADV`** / **`BLE:CON`** status.
+- **Auto-rotation (`0° / 90° / 180° / 270°`):** Controlled by `SC7A20` gravity (`SETTINGS` → `ROTATION` or `DISPlay:ROTation`). Touch coordinates remap automatically. On **`PAGE_ATT`**, auto-rotation locks while viewing and restores on exit.
+
+---
+
+## 2. `HOME` — Live Meter (Selectable `HERO` & `MINMAX` Layouts)
+
+![HOME screen](images/ui/home.jpg)
+
+Tap anywhere in the `HOME` card area (`y = 22..213`) or send `DISPlay:HOME[:LAYout] <HERO|MINMax|1|0>` to toggle between the two live meter layouts (preserved across `*RST`):
+
+- **`HERO` layout (boot default, `HOME=1`):**
+  - Three `36 px` color-coded rows (**Yellow** voltage `V`, **Cyan** signed current `A` where `+` = Top IN → Bottom OUT, **Green** power `W`, unit letters omitted for maximum digit size):
+    - **Left:** Giant `4×4` (`20×28 px`) **6-character extra-decimal `NOW` readout** (`0.1 mV / 0.1 mA / 0.1 mW` resolution below `10`, e.g. `5.0032`, `0.5124`, `-0.512`).
+    - **Right:** Stacked `2×2` (`10×14 px`) dimmed **6-character session `MAX`** (top) and **`MIN`** (bottom).
+- **`MINMAX` layout (`HOME=0`):**
+  - Three `28 px` 3-column `MIN | NOW | MAX` cards in tall condensed `2×3` (`10×21 px`) 5-character digits with `V` / `A` / `W` unit letters on the right.
+- **Settle gate:** Session `MIN`/`MAX` wait `>= 3` INA226 samples and `>= max(300, 3 * conv_ms)` ms after boot or `AVG`/`CTIMe` change so rail transients do not latch.
+- **Lower telemetry rows (`2×` `10×14 px` digits in both layouts):**
+  - Accumulated charge & energy (`Ah` left, `Wh` right)
+  - Continuous session timer (`HhMMmSS`, e.g. `0h05m09`, `26h03m04`, no leading zero on hours, runs regardless of load) + right-aligned barometric pressure (`HPA`, or `--HPA` if absent)
+  - USB data lines & NTC temperature (`D+x.xx D-x.xx xx.xC`, `--C` on open/short thermistor)
+- **Footer:** `MENU` | `GRAPH` (`V+I`) | `ZERO` (shunt offset zero)
+
+---
+
+## 3. `MENU` — 2×3 Tile Menu
+
+![MENU screen](images/ui/menu.jpg)
+
+Tapping any tile briefly flashes **that tile inverted** (accent background, dark text) before opening the target page:
+
+| Tile | Accent | Opens |
+|---|---|---|
+| **`GRAPHS`** (`V I P USB RIPP`) | Green | `GRAPHS` 2×3 sub-menu |
+| **`VIB/IMU`** (`GRAPH LVL ATT`) | Amber | `VIB/IMU` 2×2 sub-menu |
+| **`MIC`** (`DB GAIN ZONES`) | Cyan | `MIC` level & zone graph |
+| **`SPECTRUM`** (`FFT WATERFALL`) | Coral | `SPEC` 64-band FFT + thermal waterfall |
+| **`BARO`** (`HPA ALT QNH`) | Light blue | `BARO` pressure & altimeter |
+| **`SETTINGS`** (`ROT AVG ZERO`) | Pink | `SETTINGS` screen |
+
+- **Footer:** `HOME` | `ABOUT` | `NEXT`
+
+---
+
+## 4. `GRAPHS` Sub-Menu & Oscilloscope Pages
+
+![GRAPHS sub-menu](images/ui/graphs.jpg) ![V+I live graph](images/ui/graph_vi.jpg)
+
+| Tile | Opens | Plot Contents |
+|---|---|---|
+| **`V + I`** | `GRAPH_VI` | Dual-trace bus voltage + current |
+| **`V + P`** | `GRAPH_VP` | Dual-trace bus voltage + power |
+| **`I + P`** | `GRAPH_IP` | Dual-trace current + power |
+| **`USB/TEMP`** | `GRAPH_USB` | USB `D+`, `D-`, and NTC temperature |
+| **`RIPPLE`** | `GRAPH_RIPP` | 256-sample GPADC ripple waveform + zero-crossing Hz estimate |
+| **`BACK`** *(dark, no accent bar)* | `MENU` | Return to main `MENU` |
+
+### Graph Controls
+- **Plot canvas tap (`V+I`, `V+P`, `I+P`):** Quick-cycles `V+I → V+P → I+P → V+I`.
+- **Time-window `<` / `>` zones (`y = 182..213`, left/right edges of stats panel):** Steps between **`5 s`**, **`15 s`**, **`60 s`**, and **`300 s`** on all time-series graphs (`V+I`, `V+P`, `I+P`, `USB/TEMP`, `VIB`, `MIC`; not `RIPPLE`/`SPEC`).
+- **Footer:** `MENU` | `PREV` | `NEXT` (on `GRAPHS` sub-menu: `MENU` | `HOME` | `NEXT`).
+
+---
+
+## 5. `VIB/IMU` Sub-Menu, Vibration & Attitude (`ATT` 2D / 3D)
+
+![VIB/IMU sub-menu](images/ui/vibmenu.jpg) ![ATT 2D Spirit-Level](images/ui/att_2d.jpg) ![ATT 3D Wireframe](images/ui/att_3d.jpg)
+
+| Tile | Opens | Description |
+|---|---|---|
+| **`VIB`** (`400HZ GRAPH`) | `GRAPH_VIB` | 400 Hz `SC7A20` hardware-FIFO RMS/peak rattle graph with threshold line (`<`/`>` time windows; footer `MENU \| CFG \| NEXT`) |
+| **`VIB SET`** (`RANGE, THR`) | `CFG_VIB` | On-device enable/disable, full-scale range (`2/4/8/16 g`), and RMS threshold (`mg`) |
+| **`LEVEL`** (`2D, TILT`) | `ATT` (2D) | 2D spirit-level with `15/30/45/60/75°` ring cross-markers, `IN`/`OUT` port labels, low-side pip (green `< 1.0°`, hollow in `MOTION`), live framed tilt tag (flips inward near rim), right-column `PITCH`/`ROLL`/`TILT`, `X/Y/Z` mg bars, and `|G|` |
+| **`ATTITUDE`** (`3D VIEW`) | `ATT` (3D) | Orthographically projected 3D wireframe with filled front face, green `IN` edge, dashed horizon ring, gravity vector `G`, and `X/Y/Z` triad (`ACCEL ONLY · NO YAW`) |
+
+### `ATT` Controls (`ZERO` & `REL`)
+- **Footer:** `MENU` | `ZERO` | `3D` *(or `2D`)*
+- **Tap `ZERO`:** Toggles volatile relative tare (`REL1` badge). Captures current filtered attitude as `0.0°` reference and displays relative angles.
+- **Long-press `ZERO` (`>= 600 ms`):** Immediately clears tare (`REL0`) without firing a release tap.
+- **Rotation lock:** Auto-rotation is locked while on `ATT` and restored automatically when you leave the page.
+
+---
+
+## 6. `MIC`, `SPECTRUM` (`SPEC`) & Audio Config (`CFG_AUD` / `REC ARM`)
+
+![SPEC FFT and waterfall](images/ui/spec.jpg)
+
+- **`MIC` (`GRAPH_MIC`):** Live uncalibrated digital acoustic level (`dBrel`) with `LOW` / `HIGH` zone threshold lines and `<`/`>` time-window selector. Footer: `MENU` | `SPEC` | `CFG` (`CFG_MIC`).
+- **`SPECTRUM` (`SPEC`):** Live 64-band thermal FFT spectrum with white peak-hold caps + `64×45` thermal waterfall (`PK:<Hz>`, sample rate, FFT size, window).
+  - **Tap plot canvas:** Toggles between **Split (spectrum + waterfall)** and **Full-Height 64-band spectrum**.
+  - **Footer:** `MENU` | `CFG` (`CFG_AUD`) | `NEXT`.
+- **`CFG_AUD` (`REC ARM` physical privacy gate):**
+  ```text
+  ┌──────────────────────────┐
+  │ AUD CFG         BLE:RDY  │
+  │ [ REC ARM: DISARMED    ] │  <-- Tap to arm/disarm locally (30 min auto-disarm)
+  │ [ - ] SAMPLE RATE  16000 │
+  │ [ - ] FFT N(-) WIN(+) [+]│  <-- 256 / HANN
+  │ [ - ] DC BLOCKER  DCC 8  │
+  │ [ CAPTURE STATUS: IDLE ] │  <-- IDLE / REC / XFER + MIC:ON|OFF
+  │  SPEC   |  MIC   |  MENU │
+  └──────────────────────────┘
+  ```
+  - No raw audio can leave the T3 until you physically tap **`REC ARM`** on `CFG_AUD`. Arm state is RAM-only and auto-disarms on boot, BLE disconnect, `*RST`, or after 30 minutes.
+
+---
+
+## 7. `BARO`, `CFG_VIB`, `CFG_MIC`, `SETTINGS` & `ABOUT`
+
+### `BARO` (Barometer / Altimeter)
+```text
+┌──────────────────────────┐
+│ BARO            BLE:RDY  │
+│  PRESSURE (HPA)  1013.25 │
+│  ALTITUDE (M)      +0.0  │
+│  CHIP: ENS220 QNH:1013.25│
+│  BARO T:24.50C NTC:24.1C │
+│  MENU   |  ZERO  |  NEXT │  <-- ZERO sets QNH = current pressure (0.0 m)
+└──────────────────────────┘
+```
+
+### `CFG_VIB` & `CFG_MIC`
+```text
+┌──────────────────────────┐    ┌──────────────────────────┐
+│ VIB CFG         BLE:RDY  │    │ MIC CFG         BLE:RDY  │
+│ [ VIB SENTINEL: ON/OFF ] │    │ [ MIC SENTINEL: ON/OFF ] │
+│ [ - ] IMU FULL SCALE [+] │    │ [ - ] MIC GAIN (0..5)[+] │
+│ [ - ] ALERT TRIG (>MG)[+]│    │ [ - ] LOW TRIG (<DB) [+] │
+│ [ LIVE STATUS: RMS/PK  ] │    │ [ - ] HIGH TRIG (>DB)[+] │
+│                          │    │ [ - ] HYST(-) DWELL(+)[+]│
+│  GRAPH  |  MENU  |  MIC  │    │  GRAPH  |  AUD  |  VIB   │
+└──────────────────────────┘    └──────────────────────────┘
+```
+All changes write through the same validated path as SCPI and emit `CFG_*` audit events (`v2=1`).
+
+### `SETTINGS` & `ABOUT`
+```text
+┌──────────────────────────┐    ┌──────────────────────────┐
+│ SETTINGS        BLE:RDY  │    │ ABOUT           BLE:RDY  │
+│ [ ROTATION: AUTO / deg ] │    │ FW: 0.5.3-scpi           │
+│ [ INA226 AVG: 4        ] │    │ ATORCH T3 OPEN FIRMWARE  │
+│ [ ZERO CURRENT OFFSET  ] │    │ LICENSE: AGPL-3.0-OR-LAT │
+│ [ RESET STATS (AH/WH)  ] │    │ BAROMETER / ROT / UPTIME │
+│ [ DIAGNOSTICS          ] │    │ GITHUB.COM/KSSTECH/...   │
+│  MENU   |  HOME  |  NEXT │    │  MENU   |  HOME  |  NEXT │
+└──────────────────────────┘    └──────────────────────────┘
+```
+- `ABOUT` displays firmware version (`0.5.3-scpi`), license (`AGPL-3.0-OR-LATER`), detected barometer, active rotation mode, uptime, and the canonical source repository URL (`GITHUB.COM/KSSTECH/ATE-ATORCH-T3-OPEN`, also queryable via `SYSTem:INFo:URL?`) alongside `OPEN-ATORCH-T3 INSPIRED`.
+- `SETTINGS` uses a 5-card vertical layout (`y = 22..216`):
+  - `ROTATION` (`y = 22..60`): cycles `AUTO → 0 → 90 → 180 → 270`.
+  - `INA226 AVG` (`y = 60..98`): cycles `1 → 4 → 16 → 64 → 128`.
+  - `ZERO CURRENT OFFSET` (`y = 98..136`): captures shunt zero offset (`SENSe:CURRent:ZERO`).
+  - `RESET STATS (AH/WH)` (`y = 136..174`): resets accumulators and session min/max (`SENSe:ACCumulator:RESet`).
+  - `DIAGNOSTICS` (`y = 174..216`, red card): opens the read-only `PAGE_DIAG` screen (always available without unlocking `SYST:DIAG`; `PAGE_DIAG` is also in the `L`-key / `NEXT` page ring).
+- When disruptive diagnostics are unlocked over SCPI (`SYSTem:DIAGnostic ON`), the meter shows a brief 3-second advisory overlay (`DIAGNOSTICS UNLOCKED`) and illuminates a persistent amber **`DG`** pill in the top bar until locked (`SYSTem:DIAGnostic OFF`), `*RST`, or reboot. Tap or swipe anywhere to dismiss an advisory overlay early (it never affects `DISPlay:TEXT?` `ACK`).
+- **Top-bar red lock dot & local touch lockout (`SYSTem:LOCK`):** When an explicit remote lock (`SYSTem:LOCK ON`) or sensitive remote/background operation (`DIAG:I2C:STRess`, `AUDio:CAPture`, or `DIAG:AUDio:BENCh`) is active, the top bar displays a solid **red dot** next to `DG` and blocks conflicting local touch taps/swipes and single `L`/`R` presses (showing a rate-limited `TOUCH LOCKED BY REMOTE / HOLD 3S TO UNLOCK` or `BUSY: REMOTE OP ACTIVE` advisory). `DISPlay:TEXT` operator popups, advisory dismissal, and the hardware `L + R` UBOOT chord always remain active. Hold any point on the touchscreen continuously for **`>= 3.0 s`** (when no operator popup is showing) to clear an explicit `REMOTE` lock locally; explicit remote lock also clears automatically on `*RST` or BLE disconnect.
+
+---
+
+## 8. `DISPlay:TEXT` Operator Popup Overlay
+
+![Operator popup overlay](images/ui/popup.jpg)
+
+Sent over SCPI (`DISPlay:TEXT "<line1|line2|...>",<seconds>,<vib_ms>`) to prompt a bench operator during automated tests:
+- Renders up to 4 lines (`<= 24` chars/line, uppercase) inside a cyan-bordered modal box.
+- Counts down in amber (`seconds` `0..600`), then switches to green **`GO`** (if `seconds = 0`, shows `GO` immediately).
+- **Any touch tap or swipe anywhere on the screen** closes the popup, is **consumed** (never leaks to the page underneath), sets `ACK=1` for `DISPlay:TEXT?`, and logs `POPUP_ACK`.
+
+---
+
+## 9. Best Measurement Practice
+
+Follow these guidelines for clean, accurate current and energy readings:
+
+1. **Operate over BLE with `[HID]` disconnected:**
+   - Normal operation uses BLE (direct or via the Raspberry Pi gateway) with no USB cable attached to the side `[HID]` port.
+   - Keeping `[HID]` connected to a non-isolated host creates ground-loop return paths and injects USB activity noise (`-2.80` to `+7.66 mA` scatter at `AVG = 4`, and `~0.55 mAh/h` idle creep at `AVG = 16`). Use the `[HID]` port only for UBOOT backup and firmware flashing, or power it through a galvanic USB isolator.
+   - **Automatic `[HID]` advisory popup:** When a USB data host enumerates on `[HID]` (`usb_otg_online(0) == SLAVE_MODE` at startup after `1.5 s` or on live plug-in with a `30 s` cooldown), the T3 displays a C2-safe 5-second advisory (`USB HID CONNECTED / SELF-DRAW / GND LOOP / USE ISOLATED SUPPLY / OR RUN CURR ZERO`, dismissible early by tap/swipe without affecting `DISPlay:TEXT?` `ACK`). *Hardware limitation:* because `TCFG_OTG_MODE = OTG_SLAVE_MODE` detects USB data-host enumeration (D+/D- bus reset/SOF) and the PCB has no dedicated `[HID]` VBUS-sense pin, a charger-only (data-less) power cable on `[HID]` does not trigger the popup.
+2. **Use the bottom USB-C port for the power supply during low-current work:**
+   - The T3 internal power regulator taps the bottom side of the `5 mΩ` shunt.
+   - **Top-port supply:** Meter self-draw (`~45–55 mA` at `5 V`) flows through the shunt. Always run **`ZERO`** (`SENSe:CURRent:ZERO`) after a 25-second warm-up at your operating voltage, and re-zero if the supply voltage or microphone/backlight state changes.
+   - **Bottom-port supply:** Meter self-draw bypasses the shunt completely (`+0.23 mA` raw idle, `0.00 mA` microphone leak, up to `20×` lower loaded noise, and `0.03%` accuracy at `1.0 A`). Current displays as negative (`-A`, amber arrow), while power (`W`), `Ah`, and `Wh` remain positive.
+   - **USB-C PD chargers:** An intelligent USB-C PD charger connected directly to the T3 and a passive load keeps `VBUS = 0 V` because neither device provides a `5.1 kΩ` `CC` pull-down resistor (`Rd`). Connect a downstream PD sink or inline PD trigger (for example, a KM003C) to wake `VBUS`.
+3. **Adjust `INA226 AVG`, conversion time, dead-band, and sampling rate for your workload (`SETTINGS` → `INA226 AVG` or SCPI):**
+   - **`AVG = 4` (default, `8.8 ms` / `113.6 Hz`):** Best for fast transient and peak capture (`I MAX` / `V MIN`). On standalone BLE benches with `[HID]` disconnected, bottom-port idle reads `0.00 mA` (`100%` exact zero) immediately from fresh boot (`s_i_zero_ua = 0`; raw OEM `v_offset` and `i_zero` are logged in `OEM_CAL` while `VBUS` uses `v_gain` only per D11) and top-port post-zero reads `<= 1.7 mA` peak (`89–98%` zero).
+   - **`AVG = 16` (`35.2 ms` / `28.4 Hz`):** Achieves `0.00 mA` (`100%` exact zero) on both top and bottom ports whenever `[HID]` is disconnected.
+   - **`AVG = 64` (`140.8 ms` / `7.1 Hz`):** Recommended when `[HID]` must stay connected or for very low-current measurements (`0.00 mA`, `100%` exact zero even with `[HID]` attached, while still faster than the `5 Hz` graph history).
+   - **Hysteretic dead-band (`SENSe:CURRent:DEADband`, default `1.00 mA`, range `0.00..10.00 mA`):** Exits zero at `|I| >= db` and re-enters zero at `|I| < 0.75 × db` (so `0.75–1.00 mA` is sticky once active; `SENSe:CURRent:ZERO` and `SENSe:ACCumulator:RESet` re-enter zero). Suppresses idle noise chatter and gates `Ah`/`Wh`/active-time integration so zero-load noise cannot creep accumulators upward (set `0.00` to inspect raw `~0.5 mA/LSB` readings).
+   - **Conversion times & sub-10 ms burst pacing (`SENSe:AVERage:CTIMe`, `SENSe:SAMPling:RATE`, `SENSe:SAMPling:STATus?`):** Default `1100,1100 µs` at `100 Hz`. For fast `2–5 ms` inrush or droop capture, select `AVG = 1`, `CTIMe = 588,588` (or `<= 588`), and `SENSe:SAMPling:RATE 500` (`2 ms` `usr_timer` pacing with automatic OS-yield protection under heavy load; tapping `INA226 AVG` on `SETTINGS` while `RATE > 100 Hz` shows an advisory). `Ah`/`Wh` integrate using measured microsecond `dt` while `SC7A20`, barometer, and `D+`/`D-` cadences stay unchanged at every rate (`10..500 Hz`).
+
+*(Full Top vs. Bottom, `[HID]`, and EL15 loaded comparison tables: [calibration.md](scpi/calibration.md) §5 and [ac707n-br35-technical-notes.md](hardware/ac707n-br35-technical-notes.md) §6.1.)*

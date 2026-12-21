@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Build ATORCH T3 Open Firmware (F1 + BLE NUS SCPI) in Docker on Linux.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+#
+# Usage: scripts/build_f1.sh [template] [out_slot]
+#   template   Path to 0x000000..0x138000 slot template (default: .ref/t3_oem_slot_template_138000.bin)
+#   out_slot   Output packed slot path (default: build/t3-f1-scpi-slot.bin)
+#
+# Environment variables:
+#   PACK=0|1               Pack slot image with OEM template; 0 stops at app.bin (default: 1)
+#   JOBS=<n>               Parallel make jobs inside Docker (default: nproc)
+#   CLEAN=0|1              Run make clean before compiling (default: 0)
+#   ALLOW_UNPINNED_REF=0|1 Bypass .ref/Open-Atorch-T3 commit pin check (default: 0)
+set -euo pipefail
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    exit 0
+fi
+
+if [[ -n "${BUILD_DIAGS:-}" ]]; then
+    echo "[build_f1] WARNING: BUILD_DIAGS is deprecated and ignored; v0.5.2 builds a single unified firmware image." >&2
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REF_DIR="${REPO_ROOT}/.ref/Open-Atorch-T3"
+TEMPLATE="${1:-${REPO_ROOT}/.ref/t3_oem_slot_template_138000.bin}"
+OUT_SLOT="${2:-${REPO_ROOT}/build/t3-f1-scpi-slot.bin}"
+JOBS="${JOBS:-$(nproc)}"
+CLEAN="${CLEAN:-0}"
+PACK="${PACK:-1}"
+EXPECTED_REF_SHA="b60c326"
+ALLOW_UNPINNED_REF="${ALLOW_UNPINNED_REF:-0}"
+
+if [[ -d "${REF_DIR}/.git" ]]; then
+    ACTUAL_REF_SHA="$(git -C "${REF_DIR}" rev-parse --short=7 HEAD)"
+    if [[ "${ACTUAL_REF_SHA}" != "${EXPECTED_REF_SHA}" && "${ALLOW_UNPINNED_REF}" != "1" ]]; then
+        echo "[build_f1] ERROR: .ref/Open-Atorch-T3 is at ${ACTUAL_REF_SHA}, expected pinned ${EXPECTED_REF_SHA}." >&2
+        echo "[build_f1] Run: git -C ${REF_DIR} checkout ${EXPECTED_REF_SHA} (or set ALLOW_UNPINNED_REF=1)" >&2
+        exit 1
+    fi
+elif [[ "${ALLOW_UNPINNED_REF}" != "1" ]]; then
+    echo "[build_f1] ERROR: ${REF_DIR}/.git is missing; cannot verify pinned ref ${EXPECTED_REF_SHA}." >&2
+    echo "[build_f1] Clone Open-Atorch-T3 and checkout ${EXPECTED_REF_SHA} (or set ALLOW_UNPINNED_REF=1)." >&2
+    exit 1
+fi
+
+python3 "${REPO_ROOT}/scripts/fetch_sdk.py" --verify-only --dest "${REF_DIR}/sdk/ac707n"
+
+python3 "${REPO_ROOT}/scripts/apply_f1_overlay.py"
+
+if ! docker image inspect t3-ac707n-builder:latest >/dev/null 2>&1; then
+    echo "[build_f1] Building pinned Docker image t3-ac707n-builder:latest..."
+    docker build --platform linux/amd64 -t t3-ac707n-builder:latest -f "${REPO_ROOT}/docker/Dockerfile.builder" "${REPO_ROOT}/docker"
+fi
+
+CLEAN_CMD=""
+if [[ "${CLEAN}" == "1" ]]; then
+    CLEAN_CMD="make -C /workspace/sdk/ac707n/SDK clean && "
+fi
+
+echo "[build_f1] Compiling AC707N unified F1 + BLE NUS SCPI firmware in Docker (PACK=${PACK}, jobs=${JOBS})..."
+docker run --rm -i --platform linux/amd64 \
+    --ulimit nofile=65536:65536 \
+    -v "${REF_DIR}:/workspace" -w /workspace \
+    t3-ac707n-builder:latest bash -lc \
+    "mkdir -p /workspace/sdk/ac707n/SDK/tools/linux && cp -an /opt/jieli/postbuild/. /workspace/sdk/ac707n/SDK/tools/linux/ && rm -rf /workspace/sdk/ac707n/SDK/objs/apps/watch/t3_f1 && ${CLEAN_CMD}make -C /workspace/sdk/ac707n/SDK -j${JOBS}"
+
+APP_BIN="${REF_DIR}/sdk/ac707n/SDK/cpu/br35/tools/app.bin"
+if [[ ! -f "${APP_BIN}" ]]; then
+    echo "[build_f1] ERROR: ${APP_BIN} missing!" >&2
+    exit 1
+fi
+APP_SIZE="$(stat -c%s "${APP_BIN}")"
+APP_SHA="$(sha256sum "${APP_BIN}" | awk '{print $1}')"
+echo "[build_f1] Built app.bin: ${APP_SIZE} bytes (${APP_SHA})"
+
+if [[ "${PACK}" == "0" ]]; then
+    echo "[build_f1] PACK=0: skipping OEM slot packing."
+    exit 0
+fi
+
+mkdir -p "$(dirname "${OUT_SLOT}")"
+python3 "${REF_DIR}/scripts/pack_t3_slot.py" --self-test --template "${TEMPLATE}" --app "${APP_BIN}" --out "${OUT_SLOT}"
+echo "[build_f1] Packed slot SHA-256: $(sha256sum "${OUT_SLOT}")"

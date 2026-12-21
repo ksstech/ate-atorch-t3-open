@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+# ATORCH T3 Unified BLE -> TCP SCPI + RFC 5424 Syslog Gateway Configuration
+# Copy to /etc/t3-ble-gateway.conf (owned by root:root, mode 0644)
+
+[gateway]
+mac = AA:BB:CC:DD:EE:FF
+bind_host = 0.0.0.0
+port = 5026
+client_timeout_sec = 60
+time_resync_sec = 3600
+enable_log_notify = true
+fallback_poll_sec = 1.0
+reconnect_delay_sec = 2.0
+
+[syslog]
+enabled = false
+host = 127.0.0.1
+port = 514
+facility = 16
+
+[audio]
+enabled = true
+capture_dir = /var/lib/t3-audio
+prefix = t3
+max_files = 50
+max_mb = 200
+idle_timeout_sec = 2.0
+
+[imu_cal]
+# Optional RAM-only 6-position SC7A20 calibration pushed automatically on BLE connect.
+# Offsets ox/oy/oz in mg (-250.0..+250.0), dimensionless gains gx/gy/gz (0.850..1.150).
+enabled = false
+ox = 0.00
+oy = 0.00
+oz = 0.00
+gx = 1.0000
+gy = 1.0000
+gz = 1.0000

@@ -1,0 +1,30 @@
+# External read-only references (Open-Atorch-T3, JieLi SDK, stock firmware)
+.ref/
+
+# Proprietary OEM binaries, device flash backups, and audio captures (never commit)
+*.bin
+*.wav
+backups/
+
+# Build outputs
+build/
+out/
+*.o
+*.d
+*.elf
+*.map
+*.ufw
+*.fw
+
+# Logs & local environment
+*.log
+.env
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.vscode/
+.idea/
+*.swp

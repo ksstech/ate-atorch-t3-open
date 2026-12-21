@@ -1,0 +1,15 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# Force LF on shell, Python, systemd, and Makefiles
+*.sh text eol=lf
+*.py text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+Makefile text eol=lf
+
+# Binary files
+*.bin binary
+*.wav binary
+*.pdf binary
+*.jpg binary

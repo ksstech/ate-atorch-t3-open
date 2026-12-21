@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+# SHA-256 manifest for pinned JieLi e_badge_707_sdk_200 commit d0167685d032d745d88fe50233302edd46941622
+431734b5c2813e4a802cb5298b740d858f3a79c5cea09b5dfbc242cc5df6c801  SDK/Makefile
+8b0f7c0e5195257f29658d81e9654c713379bc145d9fe32b40ba1d0c67950b9a  SDK/cpu/br35/sdk_ld.c
+b42976c70202ccc39e50999b80b82ded5f1f0fc83833b2f36334bd6e5be4f066  SDK/interface/system/os/os_api.h
+79076f035975c9db90df7f7081ea3c2ac829363463fc9112991b1a819cac5436  SDK/interface/system/user_cfg.h
+4a5c48ba0658647ecde1a59c7032448eeda1bdfe4a3899dd14903b5d75e8347d  SDK/cpu/br35/liba/btstack.a
+7b6d18d9589aa5990731cd7a92124b2ba1d9330b71359938eb9a711da15b1f2e  SDK/cpu/br35/liba/btctrler.a
+3b00ce29bf38c11707554449f6a4d9afaebc267ca9cba3dde8f7f8d0f4f09141  SDK/cpu/br35/liba/system.a

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+# Dedicated venv dependencies for manual Song-ID CLI (gateway/pi/t3-song-id.py)
+# Install into a separate venv (NEVER into the t3-ble-gateway daemon venv):
+#   python3 -m venv /opt/t3-songid-venv
+#   /opt/t3-songid-venv/bin/pip install -r gateway/pi/requirements-songid.txt
+shazamio==0.9.0
+shazamio-core==2.0.0

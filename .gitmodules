@@ -1,0 +1,7 @@
+[submodule "third_party/jl-uboot-tool"]
+	path = third_party/jl-uboot-tool
+	url = https://github.com/ksstech/jl-uboot-tool.git
+	branch = add-br35-ac707n
+[submodule "third_party/scpi"]
+	path = third_party/scpi
+	url = https://github.com/ksstech/scpi.git
