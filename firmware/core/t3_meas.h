@@ -1180,6 +1180,15 @@ typedef struct {
     int  (*help_topics)(void *user_ctx, char *buf, size_t cap);
     int  (*help_query)(void *user_ctx, const char *topic, int32_t start_line,
                        char *buf, size_t cap);
+
+    /* v0.6.0 Phase 5: Stage-verify-then-RAM-commit SCPI OTA */
+    int  (*ota_begin)(void *user_ctx, uint32_t total_len, uint32_t file_crc32, uint8_t clear_logs);
+    int  (*ota_data)(void *user_ctx, uint32_t offset, const char *b64_str, size_t b64_len);
+    int  (*ota_pos)(void *user_ctx, char *buf, size_t cap);
+    int  (*ota_verify)(void *user_ctx, char *buf, size_t cap);
+    int  (*ota_commit)(void *user_ctx);
+    int  (*ota_abort)(void *user_ctx);
+    int  (*ota_status)(void *user_ctx, char *buf, size_t cap);
 } t3_meas_ops_t;
 
 #ifdef __cplusplus

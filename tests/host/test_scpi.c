@@ -26,6 +26,7 @@
 #include "t3_nvcal.h"
 #include "t3_fs.h"
 #include "t3_help.h"
+#include "t3_ota.h"
 
 /* Static 704 KiB backing store for LittleFS 1 -> 0 NOR simulator (0x140000..0x1EFFFF). */
 static uint8_t s_lfs_nor_mem[T3_FS_SIZE_BYTES];
@@ -1875,8 +1876,352 @@ static void mock_ho_delay(void *ctx)
     }
 }
 
-int main(void)
+/* --- v0.6.0 Phase 5 OTA 2 MiB 1->0 NOR Simulator & Test Helpers --- */
+static uint8_t s_nor2m[0x200000U];
+typedef struct {
+    uint8_t *mem;
+    t3_fs_engine_t fs;
+    t3_ota_t ota;
+    uint8_t  diag_unlocked;
+    uint8_t  ota_armed;
+    uint32_t wdt_pets;
+    uint32_t reboots;
+    uint32_t paints;
+    uint32_t prog_calls;
+    uint32_t erase_calls;
+} ota_sim_t;
+static ota_sim_t s_osim;
+
+static uint32_t ota_test_crc32(const uint8_t *p, uint32_t n) {
+    uint32_t c = 0xFFFFFFFFU;
+    for (uint32_t i = 0U; i < n; i++) {
+        c ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            c = (c >> 1) ^ (0xEDB88320U & (uint32_t)(-(int32_t)(c & 1U)));
+        }
+    }
+    return c ^ 0xFFFFFFFFU;
+}
+static uint16_t ota_test_crc16(const uint8_t *p, uint32_t n) {
+    uint16_t c = 0U;
+    for (uint32_t i = 0U; i < n; i++) {
+        c ^= (uint16_t)((uint16_t)p[i] << 8);
+        for (int b = 0; b < 8; b++) {
+            c = (c & 0x8000U) ? (uint16_t)(((c << 1) ^ 0x1021U) & 0xFFFFU)
+                              : (uint16_t)((c << 1) & 0xFFFFU);
+        }
+    }
+    return c;
+}
+static void ota_test_lfsr32(uint8_t *dst, const uint8_t *src, uint32_t rel) {
+    uint16_t s = (uint16_t)((0x8D07U ^ (rel >> 2)) & 0xFFFFU);
+    for (uint32_t i = 0U; i < 32U; i++) {
+        dst[i] = (uint8_t)(src[i] ^ (uint8_t)(s & 0xFFU));
+        s = (s & 0x8000U) ? (uint16_t)(((s << 1) ^ 0x1021U) & 0xFFFFU)
+                          : (uint16_t)((s << 1) & 0xFFFFU);
+    }
+}
+static void ota_test_wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void ota_test_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static int ota_sim_fs_read(void *ctx, uint32_t rel, uint8_t *b, uint32_t len) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    assert(rel + len <= T3_FS_SIZE_BYTES);
+    memcpy(b, s->mem + T3_FS_BASE_ADDR + rel, len);
+    return 0;
+}
+static int ota_sim_fs_prog(void *ctx, uint32_t rel, const uint8_t *b, uint32_t len) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    assert(rel + len <= T3_FS_SIZE_BYTES);
+    for (uint32_t i = 0U; i < len; i++) {
+        uint8_t cur = s->mem[T3_FS_BASE_ADDR + rel + i];
+        assert((cur & b[i]) == b[i]);
+        s->mem[T3_FS_BASE_ADDR + rel + i] = (uint8_t)(cur & b[i]);
+    }
+    return 0;
+}
+static int ota_sim_fs_erase(void *ctx, uint32_t rel) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    assert((rel & 0xFFFU) == 0U && rel + 4096U <= T3_FS_SIZE_BYTES);
+    memset(s->mem + T3_FS_BASE_ADDR + rel, 0xFF, 4096U);
+    return 0;
+}
+static int ota_sim_raw_read(void *ctx, uint32_t abs_a, uint8_t *b, uint32_t len) {
+    (void)ctx;
+    assert(abs_a + len <= 0x200000U);
+    memcpy(b, s_osim.mem + abs_a, len);
+    return 0;
+}
+static int ota_sim_res_erase(void *ctx, uint32_t abs_a) {
+    (void)ctx;
+    assert(abs_a >= T3_OTA_RES_BACKUP_BASE && abs_a < T3_OTA_RES_BACKUP_END && (abs_a & 0xFFFU) == 0U);
+    memset(s_osim.mem + abs_a, 0xFF, 4096U);
+    return 0;
+}
+static int ota_sim_res_prog(void *ctx, uint32_t abs_a, const uint8_t *b, uint32_t len) {
+    (void)ctx;
+    assert(abs_a >= T3_OTA_RES_BACKUP_BASE && abs_a + len <= T3_OTA_RES_BACKUP_END);
+    for (uint32_t i = 0U; i < len; i++) {
+        uint8_t cur = s_osim.mem[abs_a + i];
+        assert((cur & b[i]) == b[i]);
+        s_osim.mem[abs_a + i] = (uint8_t)(cur & b[i]);
+    }
+    return 0;
+}
+static int ota_sim_ram_erase(void *ctx, uint32_t abs_a) {
+    (void)ctx;
+    assert(abs_a >= T3_OTA_SLOT_BASE && abs_a < T3_OTA_SLOT_END && (abs_a & 0xFFFU) == 0U);
+    memset(s_osim.mem + abs_a, 0xFF, 4096U);
+    s_osim.erase_calls++;
+    return 0;
+}
+static int ota_sim_ram_prog(void *ctx, uint32_t abs_a, const uint8_t *b, uint32_t len) {
+    (void)ctx;
+    assert(abs_a >= T3_OTA_SLOT_BASE && abs_a + len <= T3_OTA_SLOT_END);
+    for (uint32_t i = 0U; i < len; i++) {
+        uint8_t cur = s_osim.mem[abs_a + i];
+        assert((cur & b[i]) == b[i]);
+        s_osim.mem[abs_a + i] = (uint8_t)(cur & b[i]);
+    }
+    s_osim.prog_calls++;
+    return 0;
+}
+static void ota_sim_ram_wdt(void *ctx) { (void)ctx; s_osim.wdt_pets++; }
+static void ota_sim_ram_reboot(void *ctx) { (void)ctx; s_osim.reboots++; }
+static int ota_sim_enter_commit(void *ctx, const t3_ota_commit_plan_t *plan) {
+    (void)ctx;
+    t3_ota_ram_nor_t nor = {
+        .read_raw = ota_sim_raw_read,
+        .erase_4k = ota_sim_ram_erase,
+        .prog_page = ota_sim_ram_prog,
+        .wdt_pet = ota_sim_ram_wdt,
+        .reboot = ota_sim_ram_reboot,
+    };
+    return t3_ota_commit_core((t3_ota_commit_plan_t *)(uintptr_t)plan, &nor);
+}
+static void ota_sim_stop_periph(void *ctx) { (void)ctx; }
+static void ota_sim_paint_comm(void *ctx) { (void)ctx; s_osim.paints++; }
+static void ota_sim_delay_ms(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+static int ota_scpi_begin(void *ctx, uint32_t tl, uint32_t crc, uint8_t cl) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    if (!s->diag_unlocked && !s->ota_armed) return -221;
+    return t3_ota_begin(&s->ota, tl, crc, cl);
+}
+static int ota_scpi_data(void *ctx, uint32_t off, const char *b64, size_t bl) {
+    int mm = 0;
+    return t3_ota_data(&((ota_sim_t *)ctx)->ota, off, b64, bl, &mm);
+}
+static int ota_scpi_pos(void *ctx, char *buf, size_t cap) {
+    return t3_ota_pos(&((ota_sim_t *)ctx)->ota, buf, cap);
+}
+static int ota_scpi_verify(void *ctx, char *buf, size_t cap) {
+    t3_ota_verify_info_t info; char det[64];
+    if (t3_ota_verify(&((ota_sim_t *)ctx)->ota, &info, det, sizeof(det)) == 0) {
+        snprintf(buf, cap, "1,%lu,0x%08lX,0x%04X,%lu,\"%s\"",
+                 (unsigned long)info.app_len, (unsigned long)info.app_crc32,
+                 (unsigned)info.app_dcrc1, (unsigned long)info.extent_cnt, det);
+    } else {
+        snprintf(buf, cap, "0,0,0x00000000,0x0000,0,\"%s\"", det);
+    }
+    return 0;
+}
+static int ota_scpi_commit(void *ctx) { return t3_ota_commit(&((ota_sim_t *)ctx)->ota); }
+static int ota_scpi_abort(void *ctx) {
+    ota_sim_t *s = (ota_sim_t *)ctx; s->ota_armed = 0U;
+    return t3_ota_abort(&s->ota);
+}
+static int ota_scpi_status(void *ctx, char *buf, size_t cap) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    return t3_ota_status(&s->ota, (s->diag_unlocked || s->ota_armed) ? 1U : 0U, buf, cap);
+}
+static int ota_scpi_diag_set(void *ctx, uint8_t u, uint8_t src) {
+    (void)src; ((ota_sim_t *)ctx)->diag_unlocked = u ? 1U : 0U; return 0;
+}
+static int ota_scpi_diag_get(void *ctx, uint8_t *u) {
+    *u = ((ota_sim_t *)ctx)->diag_unlocked; return 0;
+}
+static void ota_scpi_diag_log_locked(void *ctx, int32_t cid) {
+    (void)ctx; assert(cid == 25);
+}
+static void ota_test_b64_enc(const uint8_t *in, size_t n, char *out) {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t j = 0U;
+    for (size_t i = 0U; i < n; i += 3U) {
+        uint32_t v = ((uint32_t)in[i] << 16) |
+                     ((i + 1U < n) ? ((uint32_t)in[i + 1U] << 8) : 0U) |
+                     ((i + 2U < n) ? (uint32_t)in[i + 2U] : 0U);
+        out[j++] = T[(v >> 18) & 63U];
+        out[j++] = T[(v >> 12) & 63U];
+        out[j++] = (i + 1U < n) ? T[(v >> 6) & 63U] : '=';
+        out[j++] = (i + 2U < n) ? T[v & 63U] : '=';
+    }
+    out[j] = '\0';
+}
+static size_t ota_test_lzma1_encode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap) {
+    assert(out_cap >= 13U + in_len * 2U + 16U);
+    out[0] = 0x5DU;
+    ota_test_wr32(&out[1], 32768U);
+    ota_test_wr32(&out[5], (uint32_t)in_len);
+    ota_test_wr32(&out[9], 0U);
+    size_t op = 13U;
+    uint16_t probs[1846U + (768U << 3)];
+    for (size_t i = 0U; i < sizeof(probs) / sizeof(probs[0]); i++) probs[i] = 1024U;
+    uint64_t low = 0ULL;
+    uint32_t range = 0xFFFFFFFFU;
+    uint32_t cache_size = 1U;
+    uint8_t  cache = 0U;
+    #define RC_SHIFT() do { \
+        if ((uint32_t)low < 0xFF000000U || (low >> 32) != 0ULL) { \
+            uint8_t temp = cache; \
+            do { \
+                out[op++] = (uint8_t)(temp + (uint8_t)(low >> 32)); \
+                temp = 0xFFU; \
+            } while (--cache_size != 0U); \
+            cache = (uint8_t)((uint32_t)low >> 24); \
+        } \
+        cache_size++; \
+        low = (uint64_t)((uint32_t)low << 8); \
+    } while (0)
+    #define RC_BIT(pidx, bit) do { \
+        uint32_t pr = probs[(pidx)]; \
+        uint32_t bnd = (range >> 11) * pr; \
+        if ((bit) == 0U) { \
+            range = bnd; \
+            probs[(pidx)] = (uint16_t)(pr + ((2048U - pr) >> 5)); \
+        } else { \
+            low += bnd; \
+            range -= bnd; \
+            probs[(pidx)] = (uint16_t)(pr - (pr >> 5)); \
+        } \
+        if (range < (1U << 24)) { range <<= 8; RC_SHIFT(); } \
+    } while (0)
+    uint8_t prev = 0U;
+    for (size_t pos = 0U; pos < in_len; pos++) {
+        uint32_t ps = (uint32_t)pos & 3U;
+        RC_BIT(ps, 0U);
+        uint32_t base = 1846U + 768U * ((uint32_t)prev >> 5);
+        uint32_t sym = (uint32_t)in[pos] | 0x100U;
+        uint32_t m = 1U;
+        for (int b = 7; b >= 0; b--) {
+            uint32_t bit = (sym >> b) & 1U;
+            RC_BIT(base + m, bit);
+            m = (m << 1) | bit;
+        }
+        prev = in[pos];
+    }
+    for (int i = 0; i < 5; i++) RC_SHIFT();
+    #undef RC_BIT
+    #undef RC_SHIFT
+    return op;
+}
+static void ota_test_build_slot(uint8_t *slot_out, uint32_t *out_slot_len,
+                                const uint8_t *app, uint32_t app_len,
+                                const uint8_t *res, uint32_t res_len,
+                                uint32_t vm_size) {
+    uint32_t used = 0x100U + app_len + res_len;
+    uint32_t padded = (used + 4095U) & ~4095U;
+    uint8_t *plain = (uint8_t *)malloc(padded);
+    assert(plain != NULL);
+    memset(plain, 0xFF, padded);
+    memset(plain, 0xFF, 0x100U);
+    ota_test_wr32(&plain[4], 0U);
+    ota_test_wr32(&plain[8], 0x100U + app_len);
+    memcpy(&plain[16], "app_area_head\0\0\0", 16);
+    uint16_t dcrc1 = ota_test_crc16(app, app_len);
+    ota_test_wr16(&plain[32 + 2], dcrc1);
+    ota_test_wr32(&plain[32 + 4], 0x100U);
+    ota_test_wr32(&plain[32 + 8], app_len);
+    memcpy(&plain[32 + 16], "app.bin\0\0\0\0\0\0\0\0\0", 16);
+    ota_test_wr16(&plain[32 + 0], ota_test_crc16(&plain[34], 30U));
+    ota_test_wr32(&plain[64 + 4], 0x00138000U);
+    ota_test_wr32(&plain[64 + 8], vm_size);
+    memcpy(&plain[64 + 16], "VM\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16);
+    ota_test_wr16(&plain[64 + 0], ota_test_crc16(&plain[66], 30U));
+    memcpy(&plain[0x100U], app, app_len);
+    if (res_len > 0U) memcpy(&plain[0x100U + app_len], res, res_len);
+    uint16_t dcrc0 = ota_test_crc16(&plain[0x20U], (0x100U + app_len) - 0x20U);
+    ota_test_wr16(&plain[2], dcrc0);
+    ota_test_wr16(&plain[0], ota_test_crc16(&plain[2], 30U));
+    for (uint32_t rel = 0U; rel < padded; rel += 32U) {
+        ota_test_lfsr32(&slot_out[rel], &plain[rel], rel);
+    }
+    *out_slot_len = padded;
+    free(plain);
+}
+
+int main(int argc, char **argv)
 {
+    if (argc == 4 && strcmp(argv[1], "--verify-t3o1") == 0) {
+        FILE *f1 = fopen(argv[2], "rb");
+        FILE *f2 = fopen(argv[3], "rb");
+        assert(f1 && f2);
+        fseek(f1, 0, SEEK_END); long sz1 = ftell(f1); fseek(f1, 0, SEEK_SET);
+        fseek(f2, 0, SEEK_END); long sz2 = ftell(f2); fseek(f2, 0, SEEK_SET);
+        assert(sz1 > 64 && sz2 > 0);
+        uint8_t *t3o1 = (uint8_t *)malloc((size_t)sz1);
+        uint8_t *app = (uint8_t *)malloc((size_t)sz2);
+        assert(t3o1 && app);
+        assert(fread(t3o1, 1, (size_t)sz1, f1) == (size_t)sz1);
+        assert(fread(app, 1, (size_t)sz2, f2) == (size_t)sz2);
+        fclose(f1); fclose(f2);
+
+        memset(&s_osim, 0, sizeof(s_osim));
+        s_osim.mem = s_nor2m;
+        memset(s_osim.mem, 0xFF, 0x200000U);
+        static const t3_fs_ops_t k_fs_ops = {
+            .read = ota_sim_fs_read, .prog = ota_sim_fs_prog, .erase_4k = ota_sim_fs_erase,
+        };
+        static const t3_ota_ops_t k_ota_ops = {
+            .raw_read = ota_sim_raw_read,
+            .res_backup_erase_4k = ota_sim_res_erase,
+            .res_backup_prog = ota_sim_res_prog,
+            .enter_ram_commit = ota_sim_enter_commit,
+            .stop_peripherals = ota_sim_stop_periph,
+            .paint_committing = ota_sim_paint_comm,
+            .delay_ms = ota_sim_delay_ms,
+        };
+        t3_fs_init(&s_osim.fs, &k_fs_ops, &s_osim);
+        assert(t3_fs_boot_mount(&s_osim.fs) == 0);
+        t3_ota_init(&s_osim.ota, &s_osim.fs, &k_ota_ops, &s_osim);
+
+        const uint32_t old_len = 49152U, res_len = 54048U;
+        uint8_t *old_app = (uint8_t *)malloc(old_len);
+        uint8_t *oem_res = (uint8_t *)malloc(res_len);
+        assert(old_app && oem_res);
+        for (uint32_t i = 0U; i < old_len; i++) old_app[i] = (uint8_t)(i ^ 0x5AU);
+        for (uint32_t i = 0U; i < res_len; i++) oem_res[i] = (uint8_t)((i * 11U + 3U) & 0xFFU);
+        oem_res[res_len - 1U] = 0x33U;
+        uint32_t old_slot_len = 0U;
+        ota_test_build_slot(s_osim.mem + T3_OTA_SLOT_BASE, &old_slot_len,
+                            old_app, old_len, oem_res, res_len, 0x000BA000U);
+
+        uint32_t fcrc = ota_test_crc32(t3o1, (uint32_t)sz1);
+        assert(t3_ota_begin(&s_osim.ota, (uint32_t)sz1, fcrc, 0U) == 0);
+        char b64[256];
+        for (uint32_t off = 0U; off < (uint32_t)sz1; ) {
+            uint32_t ch = ((uint32_t)sz1 - off > T3_OTA_MAX_CHUNK_B) ? T3_OTA_MAX_CHUNK_B : ((uint32_t)sz1 - off);
+            ota_test_b64_enc(t3o1 + off, ch, b64);
+            int mm = 0;
+            assert(t3_ota_data(&s_osim.ota, off, b64, strlen(b64), &mm) == 0 && mm == 0);
+            off += ch;
+        }
+        t3_ota_verify_info_t info; char det[64];
+        assert(t3_ota_verify(&s_osim.ota, &info, det, sizeof(det)) == 0);
+        assert(info.app_len == (uint32_t)sz2);
+        assert(t3_ota_commit(&s_osim.ota) == 0);
+
+        uint32_t ref_len = 0U;
+        uint8_t *ref_slot = (uint8_t *)malloc(T3_OTA_SLOT_MAX_SIZE);
+        assert(ref_slot != NULL);
+        memset(ref_slot, 0xFF, T3_OTA_SLOT_MAX_SIZE);
+        ota_test_build_slot(ref_slot, &ref_len, app, (uint32_t)sz2, oem_res, res_len, T3_OTA_VM_SIZE);
+        assert(memcmp(s_osim.mem + T3_OTA_SLOT_BASE, ref_slot, T3_OTA_SLOT_MAX_SIZE) == 0);
+        free(ref_slot); free(old_app); free(oem_res); free(t3o1); free(app);
+        printf("[test_scpi] --verify-t3o1 PASS (%ld B -> %ld B)\n", sz1, sz2);
+        return 0;
+    }
     mock_state_t mock;
     init_mock_defaults(&mock);
 
@@ -6788,6 +7133,173 @@ int main(void)
                 g_pass++;
             }
         }
+    }
+
+    /* ======================================================================
+     * v0.6.0 Phase 5: T3O1 OTA Engine & Full 2 MiB 1->0 NOR Round-Trip Tests
+     * ====================================================================== */
+    {
+        memset(&s_osim, 0, sizeof(s_osim));
+        s_osim.mem = s_nor2m;
+        memset(s_osim.mem, 0xFF, 0x200000U);
+
+        static const t3_fs_ops_t k_ota_fs_ops = {
+            .read = ota_sim_fs_read, .prog = ota_sim_fs_prog, .erase_4k = ota_sim_fs_erase,
+        };
+        static const t3_ota_ops_t k_ota_ops = {
+            .raw_read = ota_sim_raw_read,
+            .res_backup_erase_4k = ota_sim_res_erase,
+            .res_backup_prog = ota_sim_res_prog,
+            .enter_ram_commit = ota_sim_enter_commit,
+            .stop_peripherals = ota_sim_stop_periph,
+            .paint_committing = ota_sim_paint_comm,
+            .delay_ms = ota_sim_delay_ms,
+        };
+        t3_fs_init(&s_osim.fs, &k_ota_fs_ops, &s_osim);
+        assert(t3_fs_boot_mount(&s_osim.fs) == 0);
+        t3_ota_init(&s_osim.ota, &s_osim.fs, &k_ota_ops, &s_osim);
+
+        /* Seed initial 48 KiB old_app + 54,048 B OEM res at 0x005000.. */
+        const uint32_t old_app_len = 49152U;
+        const uint32_t res_len = 54048U;
+        uint8_t *old_app = (uint8_t *)malloc(old_app_len);
+        uint8_t *oem_res = (uint8_t *)malloc(res_len);
+        assert(old_app && oem_res);
+        for (uint32_t i = 0U; i < old_app_len; i++) old_app[i] = (uint8_t)(i ^ 0xA5U);
+        for (uint32_t i = 0U; i < res_len; i++) oem_res[i] = (uint8_t)((i * 7U + 13U) & 0xFFU);
+        oem_res[res_len - 1U] = 0x5AU; /* ensure last byte non-0xFF */
+        uint32_t old_slot_len = 0U;
+        ota_test_build_slot(s_osim.mem + T3_OTA_SLOT_BASE, &old_slot_len,
+                            old_app, old_app_len, oem_res, res_len, 0x000BA000U);
+
+        t3_meas_ops_t ota_scpi_ops = s_mock_ops;
+        ota_scpi_ops.diag_set_unlocked = ota_scpi_diag_set;
+        ota_scpi_ops.diag_get_unlocked = ota_scpi_diag_get;
+        ota_scpi_ops.diag_log_locked = ota_scpi_diag_log_locked;
+        ota_scpi_ops.ota_begin = ota_scpi_begin;
+        ota_scpi_ops.ota_data = ota_scpi_data;
+        ota_scpi_ops.ota_pos = ota_scpi_pos;
+        ota_scpi_ops.ota_verify = ota_scpi_verify;
+        ota_scpi_ops.ota_commit = ota_scpi_commit;
+        ota_scpi_ops.ota_abort = ota_scpi_abort;
+        ota_scpi_ops.ota_status = ota_scpi_status;
+
+        t3_scpi_config_t ocfg = {
+            .serial = "000001", .fw_version = "0.6.0-ota",
+            .num_chans = 1, .meas_ops = &ota_scpi_ops, .meas_ctx = &s_osim,
+        };
+        assert(t3_scpi_global_init(&ocfg) == 0);
+        t3_scpi_chan_t och;
+        tx_capture_t ocap;
+        cap_clear(&ocap);
+        t3_scpi_chan_init(&och, 0, cap_write, &ocap);
+
+        /* 1. DIAG_LOCKED,25 when both DIAG OFF and ota_armed == 0 */
+        send_and_expect(&och, &ocap, "SYST:OTA:BEG 1024,0x12345678\n", "");
+        send_and_expect(&och, &ocap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
+        g_pass++;
+
+        /* 2. Build 96 KiB (98,304 B != 49,152 B) new_app.bin: compressible + incompressible */
+        const uint32_t new_app_len = 98304U;
+        uint8_t *new_app = (uint8_t *)malloc(new_app_len);
+        uint8_t *t3o1 = (uint8_t *)malloc(T3_OTA_HDR_SIZE + new_app_len * 2U + 64U);
+        assert(new_app && t3o1);
+        for (uint32_t i = 0U; i < 32768U; i++) new_app[i] = (uint8_t)(i & 0x0FU);
+        uint32_t rng = 0x13579BDFU;
+        for (uint32_t i = 32768U; i < new_app_len; i++) {
+            rng = rng * 1664525U + 1013904223U;
+            new_app[i] = (uint8_t)(rng >> 24);
+        }
+        size_t comp_len = ota_test_lzma1_encode(new_app, new_app_len,
+                                                t3o1 + T3_OTA_HDR_SIZE, new_app_len * 2U + 32U);
+        uint32_t comp_crc = ota_test_crc32(t3o1 + T3_OTA_HDR_SIZE, (uint32_t)comp_len);
+        uint32_t app_crc = ota_test_crc32(new_app, new_app_len);
+        uint16_t app_dcrc1 = ota_test_crc16(new_app, new_app_len);
+        memset(t3o1, 0, T3_OTA_HDR_SIZE);
+        memcpy(t3o1, "T3O1", 4);
+        ota_test_wr16(&t3o1[4], T3_OTA_VERSION);
+        ota_test_wr16(&t3o1[6], T3_OTA_CODEC_LZMA1);
+        ota_test_wr32(&t3o1[12], (uint32_t)comp_len);
+        ota_test_wr32(&t3o1[16], new_app_len);
+        ota_test_wr32(&t3o1[20], comp_crc);
+        ota_test_wr32(&t3o1[24], app_crc);
+        ota_test_wr16(&t3o1[28], app_dcrc1);
+        memcpy(&t3o1[32], "AC707N\0\0", 8);
+        ota_test_wr32(&t3o1[60], ota_test_crc32(t3o1, 60U));
+        uint32_t total_len = T3_OTA_HDR_SIZE + (uint32_t)comp_len;
+        uint32_t file_crc = ota_test_crc32(t3o1, total_len);
+        assert(total_len > 65536U); /* spans > 16 LittleFS 4 KiB CTZ blocks */
+
+        /* 3. Corrupt CRC rejection + ABORt (0 slot bytes modified) */
+        s_osim.ota_armed = 1U;
+        char cmd[300], b64[256];
+        snprintf(cmd, sizeof(cmd), "SYST:OTA:BEG %lu,0x%08lX\n",
+                 (unsigned long)total_len, (unsigned long)(file_crc ^ 1U));
+        send_and_expect(&och, &ocap, cmd, "");
+        send_and_expect(&och, &ocap, "SYST:ERR?\n", "0,\"No error\"\n");
+        ota_test_b64_enc(t3o1, 162U, b64);
+        snprintf(cmd, sizeof(cmd), "SYST:OTA:DATA 0,\"%s\"\n", b64);
+        send_and_expect(&och, &ocap, cmd, "");
+        cap_clear(&ocap);
+        t3_scpi_chan_feed(&och, (const uint8_t *)"SYST:OTA:VER?\n", 14);
+        assert(strncmp(ocap.buf, "0,", 2) == 0);
+        send_and_expect(&och, &ocap, "SYST:OTA:ABOR\n", "");
+        assert(s_osim.ota.state == T3_OTA_IDLE && s_osim.ota_armed == 0U);
+        g_pass++;
+
+        /* 4. Full stream via SYST:DIAG ON + out-of-order DATA recovery + VERify? + COMMit */
+        send_and_expect(&och, &ocap, "SYST:DIAG ON\n", "");
+        snprintf(cmd, sizeof(cmd), "SYST:OTA:BEG %lu,0x%08lX,1\n",
+                 (unsigned long)total_len, (unsigned long)file_crc);
+        send_and_expect(&och, &ocap, cmd, "");
+        send_and_expect(&och, &ocap, "SYST:ERR?\n", "0,\"No error\"\n");
+
+        uint32_t off = 0U;
+        int injected_drop = 0;
+        while (off < total_len) {
+            uint32_t ch_sz = (total_len - off > T3_OTA_MAX_CHUNK_B) ? T3_OTA_MAX_CHUNK_B : (total_len - off);
+            ota_test_b64_enc(t3o1 + off, ch_sz, b64);
+            if (!injected_drop && off >= 162U) {
+                /* Send wrong offset -> seq_mismatches increments, written_bytes stays at off */
+                snprintf(cmd, sizeof(cmd), "SYST:OTA:DATA %lu,\"%s\"\n",
+                         (unsigned long)(off + 162U), b64);
+                send_and_expect(&och, &ocap, cmd, "");
+                cap_clear(&ocap);
+                t3_scpi_chan_feed(&och, (const uint8_t *)"SYST:OTA:POS?\n", 14);
+                unsigned st = 0U; unsigned long wr = 0UL, tot = 0UL, rcrc = 0UL, mm = 0UL;
+                assert(sscanf(ocap.buf, "%u,%lu,%lu,0x%lX,%lu", &st, &wr, &tot, &rcrc, &mm) == 5);
+                assert(wr == off && mm == 1UL);
+                injected_drop = 1;
+            }
+            snprintf(cmd, sizeof(cmd), "SYST:OTA:DATA %lu,\"%s\"\n", (unsigned long)off, b64);
+            assert(strlen(cmd) <= 240U);
+            send_and_expect(&och, &ocap, cmd, "");
+            off += ch_sz;
+        }
+
+        cap_clear(&ocap);
+        t3_scpi_chan_feed(&och, (const uint8_t *)"SYST:OTA:VER?\n", 14);
+        assert(strncmp(ocap.buf, "1,98304,", 8) == 0);
+        assert(s_osim.ota.extent_cnt >= 16U);
+
+        send_and_expect(&och, &ocap, "SYST:OTA:COMM\n", "");
+        send_and_expect(&och, &ocap, "SYST:ERR?\n", "0,\"No error\"\n");
+        assert(s_osim.paints == 1U && s_osim.reboots == 1U && s_osim.wdt_pets > 0U);
+
+        /* 5. Verify 100% byte-for-byte equality against reference pack_t3_slot + patch_slot_header */
+        uint32_t ref_slot_len = 0U;
+        uint8_t *ref_slot = (uint8_t *)malloc(T3_OTA_SLOT_MAX_SIZE);
+        assert(ref_slot != NULL);
+        memset(ref_slot, 0xFF, T3_OTA_SLOT_MAX_SIZE);
+        ota_test_build_slot(ref_slot, &ref_slot_len, new_app, new_app_len, oem_res, res_len, T3_OTA_VM_SIZE);
+        assert(memcmp(s_osim.mem + T3_OTA_SLOT_BASE, ref_slot, T3_OTA_SLOT_MAX_SIZE) == 0);
+
+        free(ref_slot);
+        free(t3o1);
+        free(new_app);
+        free(oem_res);
+        free(old_app);
+        g_pass += 4;
     }
 
     printf("[test_scpi] PASS: %d assertions passed.\n", g_pass);

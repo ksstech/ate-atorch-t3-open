@@ -15,6 +15,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define NUM_OF(a) (sizeof(a) / sizeof((a)[0]))
@@ -778,7 +779,8 @@ enum {
     DIAG_CMD_AUD_DROP       = 21,
     DIAG_CMD_AUD_EXPIRE     = 22,
     DIAG_CMD_LCD_BENCH      = 23,
-    DIAG_CMD_MMEM_FORMAT    = 24
+    DIAG_CMD_MMEM_FORMAT    = 24,
+    DIAG_CMD_OTA_BEGIN      = 25
 };
 
 static int scpi_diag_unlocked(int32_t cmd_id)
@@ -2002,6 +2004,76 @@ static int fn_syst_help_q(scpi_t *x, const scpi_val_t *v, int n)
     return 0;
 }
 
+/* --- v0.6.0 Phase 5 SYSTem:OTA:* handlers --- */
+static const scpi_par_t pSystOtaBegin[] = {
+    { "total_len",  scpiT_INT, scpiPF_MMD,              NULL, 1, 720896, 1, NULL },
+    { "file_crc32", scpiT_STR, scpiPF_MMD,              NULL, 0, 0, 0, NULL },
+    { "clear_logs", scpiT_INT, scpiPF_OPT | scpiPF_MMD, NULL, 0, 1, 0, NULL },
+};
+
+static const scpi_par_t pSystOtaData[] = {
+    { "offset", scpiT_INT, scpiPF_MMD, NULL, 0, 720896, 0, NULL },
+    { "b64",    scpiT_STR, scpiPF_MMD, NULL, 0, 0, 0, NULL },
+};
+
+static int fn_syst_ota_begin(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    if (!SCPI_OP(ota_begin)) return -200;
+    if (v[0].i <= 0 || !v[1].s || !v[1].s[0]) return -222;
+    char *endp = NULL;
+    unsigned long crc = strtoul(v[1].s, &endp, 0);
+    if (!endp || *endp != '\0' || crc > 0xFFFFFFFFUL) return -222;
+    uint8_t clear_logs = (bScpiGiven(x, 2) && v[2].i) ? 1U : 0U;
+    int rc = s_ops->ota_begin(s_ops_ctx, (uint32_t)v[0].i, (uint32_t)crc, clear_logs);
+    if (rc == -221) {
+        if (SCPI_OP(diag_log_locked)) s_ops->diag_log_locked(s_ops_ctx, DIAG_CMD_OTA_BEGIN);
+        return -200;
+    }
+    return scpi_norm_rc(rc);
+}
+
+static int fn_syst_ota_data(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    if (!SCPI_OP(ota_data)) return -200;
+    if (v[0].i < 0 || !v[1].s || !v[1].s[0]) return -222;
+    int rc = s_ops->ota_data(s_ops_ctx, (uint32_t)v[0].i, v[1].s, strlen(v[1].s));
+    return scpi_norm_rc(rc);
+}
+
+static int fn_syst_ota_pos_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(ota_pos), 128U);
+}
+
+static int fn_syst_ota_verify_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(ota_verify), 160U);
+}
+
+static int fn_syst_ota_commit(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    if (!SCPI_OP(ota_commit)) return -200;
+    return scpi_norm_rc(s_ops->ota_commit(s_ops_ctx));
+}
+
+static int fn_syst_ota_abort(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    if (!SCPI_OP(ota_abort)) return -200;
+    return scpi_norm_rc(s_ops->ota_abort(s_ops_ctx));
+}
+
+static int fn_syst_ota_status_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(ota_status), 128U);
+}
+
 /* FETCh? -> V,A,W,Ah,Wh,D+,D-,C */
 static int fn_fetch_q(scpi_t *x, const scpi_val_t *v, int n)
 {
@@ -2202,6 +2274,13 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:INFo:URL",               0, NULL, 0, NULL,            NULL, 0, fn_syst_info_url_q,   "canonical source repository URL (AGPLv3 s13)" },
     { "SYSTem:HELP:TOPics",            0, NULL, 0, NULL,            NULL, 0, fn_syst_help_topics_q,"list on-device SCPI help topics: count,\"id:title\",..." },
     { "SYSTem:HELP",                   0, NULL, 0, NULL,            pSystHelp, 2, fn_syst_help_q,  "topic index or single-line paged help: id,start,ret,total|..." },
+    { "SYSTem:OTA:BEGin",              0, pSystOtaBegin, 3, fn_syst_ota_begin, NULL, 0, NULL,         "begin OTA staging: total_len,file_crc32[,clear_logs]" },
+    { "SYSTem:OTA:DATA",               0, pSystOtaData,  2, fn_syst_ota_data,  NULL, 0, NULL,         "stage OTA chunk: offset,\"base64\"" },
+    { "SYSTem:OTA:POS",                0, NULL, 0, NULL,            NULL, 0, fn_syst_ota_pos_q,    "OTA staging position: state,written,total,crc32,seq_err" },
+    { "SYSTem:OTA:VERify",             0, NULL, 0, NULL,            NULL, 0, fn_syst_ota_verify_q, "verify staged T3O1: ok,app_len,app_crc32,dcrc1,extents,detail" },
+    { "SYSTem:OTA:COMMit",             0, NULL, 0, fn_syst_ota_commit, NULL, 0, NULL,               "commit verified OTA image to NOR slot and reboot" },
+    { "SYSTem:OTA:ABORt",              0, NULL, 0, fn_syst_ota_abort,  NULL, 0, NULL,               "abort OTA staging and remove /ota/stage.bin" },
+    { "SYSTem:OTA:STATus",             0, NULL, 0, NULL,            NULL, 0, fn_syst_ota_status_q, "OTA status: state,armed,written,total,crc32,verified" },
     { "SYSTem:DATE",                   0, pSystDate,  3, fn_syst_date,       NULL, 0, fn_syst_date_q,       "UTC calendar date yyyy,mm,dd" },
     { "SYSTem:TIME",                   0, pSystTime,  3, fn_syst_time,       NULL, 0, fn_syst_time_q,       "UTC wall-clock time hh,mm,ss" },
     { "SYSTem:TIME:EPOCH",             0, pSystEpoch, 1, fn_syst_time_epoch, NULL, 0, fn_syst_time_epoch_q, "UTC Unix epoch seconds[.mmm]" },

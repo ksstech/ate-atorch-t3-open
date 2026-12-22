@@ -15,6 +15,7 @@
 #include "t3_sampler.h"
 #include "t3_fs.h"
 #include "t3_help.h"
+#include "t3_ota.h"
 #include "t3_dbg.h"
 #include "t3_time.h"
 #include "t3_audio.h"
@@ -223,6 +224,8 @@ static const t3_nvcal_ops_t s_bsp_nvcal_ops = {
 
 static OS_MUTEX          s_fs_mutex;
 static OS_MUTEX          s_help_mutex;
+static OS_MUTEX          s_ota_mutex;
+static t3_ota_t          s_ota;
 static spinlock_t        s_fs_lock;
 static t3_fs_engine_t    s_fs;
 static volatile uint8_t  s_fs_ready = 0U;
@@ -1402,6 +1405,7 @@ int t3_sampler_start(void)
     os_mutex_create(&s_cfg_mutex);
     os_mutex_create(&s_fs_mutex);
     os_mutex_create(&s_help_mutex);
+    os_mutex_create(&s_ota_mutex);
     spin_lock_init(&s_fs_lock);
     t3_fs_init(&s_fs, &s_bsp_fs_ops, NULL);
     s_fs_ready = 1U;
@@ -1680,6 +1684,10 @@ void t3_sampler_reset_defaults(void)
      * t3_scpi's 6E400005 pump, which is blocked in *RST) + disarm REC ARM with reason=RST. */
     t3_audio_cap_hard_abort();
     t3_ui_disarm_rec_reason((uint8_t)T3_REC_ARM_REASON_RST);
+    t3_ui_disarm_ota();
+    os_mutex_pend(&s_ota_mutex, 0);
+    (void)t3_ota_abort(&s_ota);
+    os_mutex_post(&s_ota_mutex);
     for (int i = 0; i < 30 && t3_audio_cap_is_active(); i++) {
         os_time_dly(1);
     }
@@ -3736,6 +3744,164 @@ static int ops_help_query(void *ctx, const char *topic, int32_t start_line, char
     return t3_help_query_topic(topic, start_line, buf, cap);
 }
 
+/* --- v0.6.0 Phase 5: SCPI OTA BSP Adapter & Sampler Ops --- */
+
+static int ota_bsp_raw_read(void *ctx, uint32_t abs_addr, uint8_t *buf, uint32_t len)
+{
+    (void)ctx;
+    return t3_bsp_ota_raw_read(abs_addr, buf, len);
+}
+
+static int ota_bsp_res_erase(void *ctx, uint32_t abs_addr)
+{
+    (void)ctx;
+    return t3_bsp_ota_res_backup_erase(abs_addr);
+}
+
+static int ota_bsp_res_prog(void *ctx, uint32_t abs_addr, const uint8_t *buf, uint32_t len)
+{
+    (void)ctx;
+    return t3_bsp_ota_res_backup_prog(abs_addr, buf, len);
+}
+
+static int ota_bsp_enter_commit(void *ctx, const t3_ota_commit_plan_t *plan)
+{
+    (void)ctx;
+    return t3_bsp_ota_commit_enter(plan);
+}
+
+static void ota_bsp_stop_peripherals(void *ctx)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    (void)t3_fs_log_stop(&s_fs, t3_now_ms(), 0);
+    os_mutex_post(&s_fs_mutex);
+    t3_audio_cap_hard_abort();
+    (void)t3_sampler_mic_set_state(0U, T3_CFG_SRC_SCPI);
+}
+
+static void ota_bsp_paint_committing(void *ctx)
+{
+    (void)ctx;
+    t3_ui_show_ota_committing();
+}
+
+static void ota_bsp_delay_ms(void *ctx, uint32_t ms)
+{
+    (void)ctx;
+    os_time_dly((int)((ms + 9U) / 10U));
+}
+
+static const t3_ota_ops_t s_bsp_ota_ops = {
+    .raw_read            = ota_bsp_raw_read,
+    .res_backup_erase_4k = ota_bsp_res_erase,
+    .res_backup_prog     = ota_bsp_res_prog,
+    .enter_ram_commit    = ota_bsp_enter_commit,
+    .stop_peripherals    = ota_bsp_stop_peripherals,
+    .paint_committing    = ota_bsp_paint_committing,
+    .delay_ms            = ota_bsp_delay_ms,
+};
+
+static uint8_t s_ota_inited = 0U;
+
+static void ota_ensure_init(void)
+{
+    if (!s_ota_inited) {
+        t3_ota_init(&s_ota, &s_fs, &s_bsp_ota_ops, NULL);
+        s_ota_inited = 1U;
+    }
+}
+
+static int ops_ota_begin(void *ctx, uint32_t total_len, uint32_t file_crc32, uint8_t clear_logs)
+{
+    (void)ctx;
+    if (!t3_sampler_diag_is_unlocked() && !t3_ui_is_ota_armed(NULL)) {
+        return -221;
+    }
+    os_mutex_pend(&s_ota_mutex, 0);
+    ota_ensure_init();
+    int rc = t3_ota_begin(&s_ota, total_len, file_crc32, clear_logs);
+    os_mutex_post(&s_ota_mutex);
+    return rc;
+}
+
+static int ops_ota_data(void *ctx, uint32_t offset, const char *b64_str, size_t b64_len)
+{
+    (void)ctx;
+    os_mutex_pend(&s_ota_mutex, 0);
+    ota_ensure_init();
+    int seq_mm = 0;
+    int rc = t3_ota_data(&s_ota, offset, b64_str, b64_len, &seq_mm);
+    os_mutex_post(&s_ota_mutex);
+    return rc;
+}
+
+static int ops_ota_pos(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    os_mutex_pend(&s_ota_mutex, 0);
+    ota_ensure_init();
+    int rc = t3_ota_pos(&s_ota, buf, cap);
+    os_mutex_post(&s_ota_mutex);
+    return rc;
+}
+
+static int ops_ota_verify(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    os_mutex_pend(&s_ota_mutex, 0);
+    ota_ensure_init();
+    t3_ota_verify_info_t info;
+    char detail[64];
+    memset(&info, 0, sizeof(info));
+    detail[0] = '\0';
+    int rc = t3_ota_verify(&s_ota, &info, detail, sizeof(detail));
+    os_mutex_post(&s_ota_mutex);
+    if (rc == 0) {
+        snprintf(buf, cap, "1,%lu,0x%08lX,0x%04X,%lu,\"%s\"",
+                 (unsigned long)info.app_len,
+                 (unsigned long)info.app_crc32,
+                 (unsigned)info.app_dcrc1,
+                 (unsigned long)info.extent_cnt,
+                 detail);
+    } else {
+        snprintf(buf, cap, "0,0,0x00000000,0x0000,0,\"%s\"", detail);
+    }
+    return 0;
+}
+
+static int ops_ota_commit(void *ctx)
+{
+    (void)ctx;
+    os_mutex_pend(&s_ota_mutex, 0);
+    ota_ensure_init();
+    int rc = t3_ota_commit(&s_ota);
+    os_mutex_post(&s_ota_mutex);
+    return rc;
+}
+
+static int ops_ota_abort(void *ctx)
+{
+    (void)ctx;
+    t3_ui_disarm_ota();
+    os_mutex_pend(&s_ota_mutex, 0);
+    ota_ensure_init();
+    int rc = t3_ota_abort(&s_ota);
+    os_mutex_post(&s_ota_mutex);
+    return rc;
+}
+
+static int ops_ota_status(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    uint8_t armed = (t3_sampler_diag_is_unlocked() || t3_ui_is_ota_armed(NULL)) ? 1U : 0U;
+    os_mutex_pend(&s_ota_mutex, 0);
+    ota_ensure_init();
+    int rc = t3_ota_status(&s_ota, armed, buf, cap);
+    os_mutex_post(&s_ota_mutex);
+    return rc;
+}
+
 static const t3_meas_ops_t s_sampler_ops = {
     .get_snapshot       = ops_get_snap,
     .reset_accumulators = ops_reset_acc,
@@ -3881,6 +4047,13 @@ static const t3_meas_ops_t s_sampler_ops = {
     .dlog_read            = ops_dlog_read,
     .help_topics          = ops_help_topics,
     .help_query           = ops_help_query,
+    .ota_begin            = ops_ota_begin,
+    .ota_data             = ops_ota_data,
+    .ota_pos              = ops_ota_pos,
+    .ota_verify           = ops_ota_verify,
+    .ota_commit           = ops_ota_commit,
+    .ota_abort            = ops_ota_abort,
+    .ota_status           = ops_ota_status,
 };
 
 const t3_meas_ops_t *t3_sampler_get_meas_ops(void)

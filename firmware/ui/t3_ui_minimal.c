@@ -331,7 +331,10 @@ static volatile uint32_t s_spec_frame_cnt = 0U;
 /* v0.5 P2/P3 Local-only volatile REC ARM state (C1, P2-01; spinlock-protected so
  * btstack disconnect callback, *RST, tap, and lazy 30-min expiry log once & never race). */
 static t3_rec_arm_t s_rec_arm;
+static uint8_t      s_ota_armed = 0U;
+static uint32_t     s_ota_arm_ms = 0U;
 static spinlock_t   s_arm_lock;
+#define T3_OTA_ARM_MS 300000U
 static uint8_t      s_prev_ble_con = 0U;
 
 /* 32-entry perceptual thermal colour palette in flash (0 B RAM) */
@@ -3057,16 +3060,16 @@ static void render_diag(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
 static void draw_compact_card(int y, const char *title, const char *sub, u16 accent)
 {
     u16 bg = rgb565(14, 24, 40);
-    strip_clear(bg, 20);
-    strip_fill_rect(0, 0, 5, 20, 20, accent);
-    strip_draw_str(12, 3, 20, title, rgb565(235, 242, 255), 2);
-    flush_strip(y, 20);
+    strip_clear(bg, 18);
+    strip_fill_rect(0, 0, 5, 18, 18, accent);
+    strip_draw_str(12, 2, 18, title, rgb565(235, 242, 255), 2);
+    flush_strip(y, 18);
 
-    strip_clear(bg, 14);
-    strip_fill_rect(0, 0, 5, 14, 14, accent);
-    strip_draw_str_med(12, 2, 14, sub, rgb565(150, 175, 205));
-    strip_fill_rect(0, 13, DISP_W, 1, 14, rgb565(32, 48, 70));
-    flush_strip(y + 20, 14);
+    strip_clear(bg, 13);
+    strip_fill_rect(0, 0, 5, 13, 13, accent);
+    strip_draw_str_med(12, 1, 13, sub, rgb565(150, 175, 205));
+    strip_fill_rect(0, 12, DISP_W, 1, 13, rgb565(32, 48, 70));
+    flush_strip(y + 18, 13);
 }
 
 /* --- Phase 2f: Menu & Sub-menu Tile Grid Renderer (MENU 2x3, GRAPHS 2x3, VIBMENU 2x2) --- */
@@ -3222,11 +3225,15 @@ static void render_vibmenu(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
 
 static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
+    uint32_t ota_rem = 0U;
+    uint8_t ota_armed = t3_ui_is_ota_armed(&ota_rem);
     uint64_t bsig = ((uint64_t)(uint16_t)s_rot_cfg) |
                     ((uint64_t)(s_rot_active & 0x1FFU) << 16) |
-                    ((uint64_t)snap->ina_avg_count << 32);
+                    ((uint64_t)snap->ina_avg_count << 32) |
+                    ((uint64_t)ota_armed << 48);
     t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_SETTINGS,
-                                       ui_top_sig(snap, ble), bsig, 0ULL, force_full);
+                                       ui_top_sig(snap, ble), bsig,
+                                       ota_armed ? (uint64_t)ota_rem : 0ULL, force_full);
     if (d.draw_top) {
         draw_top_bar("SET", snap, ble);
     }
@@ -3238,12 +3245,18 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     } else {
         snprintf(sub, sizeof(sub), "MODE: FIXED %u DEG", (unsigned)s_rot_cfg);
     }
-    draw_compact_card(24, "ROTATION", sub, rgb565(46, 232, 255));
+    draw_compact_card(22,  "ROTATION",     sub,                          rgb565(46, 232, 255));
     snprintf(sub, sizeof(sub), "CURRENT AVG: %u SAMPLES", (unsigned)snap->ina_avg_count);
-    draw_compact_card(62,  "INA226 AVG",   sub,                          rgb565(255, 190, 48));
-    draw_compact_card(100, "ZERO CURRENT", "CAPTURE 0.0000A OFFSET",     rgb565(56, 240, 120));
-    draw_compact_card(138, "RESET STATS",  "CLEAR AH, WH, TIME, GRAPHS", rgb565(255, 110, 90));
-    draw_compact_card(176, "DIAGNOSTICS",  "BLE, HEAP, SENSORS, TIMING", rgb565(255, 72, 72));
+    draw_compact_card(54,  "INA226 AVG",   sub,                          rgb565(255, 190, 48));
+    draw_compact_card(86,  "ZERO CURRENT", "CAPTURE 0.0000A OFFSET",     rgb565(56, 240, 120));
+    draw_compact_card(118, "RESET STATS",  "CLEAR AH, WH, TIME, GRAPHS", rgb565(255, 110, 90));
+    if (ota_armed) {
+        snprintf(sub, sizeof(sub), "ARMED (%uS) - TAP DISARM", (unsigned)ota_rem);
+    } else {
+        snprintf(sub, sizeof(sub), "DISARMED (TAP 5M ARM)");
+    }
+    draw_compact_card(150, "OTA ARM",      sub,                          ota_armed ? rgb565(56, 240, 120) : rgb565(180, 195, 215));
+    draw_compact_card(182, "DIAGNOSTICS",  "BLE, HEAP, SENSORS, TIMING", rgb565(255, 72, 72));
     draw_footer("MENU", "HOME", "NEXT");
 }
 
@@ -3691,11 +3704,23 @@ static void handle_tap(int16_t x, int16_t y)
             set_page(PAGE_HELP_TOPIC);
         }
     } else if (s_page == PAGE_SETTINGS) {
-        if (y >= 22 && y < 60)        cycle_rotation_setting();
-        else if (y >= 60 && y < 98)   cycle_avg_setting();
-        else if (y >= 98 && y < 136)  t3_sampler_zero_current();
-        else if (y >= 136 && y < 174) t3_sampler_reset_accumulators();
-        else if (y >= 174 && y < 214) set_page(PAGE_DIAG);
+        if (y >= 22 && y < 54)        cycle_rotation_setting();
+        else if (y >= 54 && y < 86)   cycle_avg_setting();
+        else if (y >= 86 && y < 118)  t3_sampler_zero_current();
+        else if (y >= 118 && y < 150) t3_sampler_reset_accumulators();
+        else if (y >= 150 && y < 182) {
+            uint32_t now = (uint32_t)jiffies_msec();
+            spin_lock(&s_arm_lock);
+            if (s_ota_armed && (uint32_t)(now - s_ota_arm_ms) < T3_OTA_ARM_MS) {
+                s_ota_armed = 0U;
+            } else {
+                s_ota_armed = 1U;
+                s_ota_arm_ms = now;
+            }
+            spin_unlock(&s_arm_lock);
+            t3_ui_cache_invalidate(&s_ui_cache);
+            s_need_redraw = 1;
+        } else if (y >= 182 && y < 214) set_page(PAGE_DIAG);
     }
 }
 
@@ -4194,6 +4219,58 @@ void t3_ui_disarm_rec_reason(uint8_t reason)
     if (was) {
         t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "REC_DISARM",
                                    0, (int32_t)reason);
+    }
+}
+
+uint8_t t3_ui_is_ota_armed(uint32_t *rem_sec)
+{
+    if (!s_ui_inited) {
+        if (rem_sec) *rem_sec = 0U;
+        return 0U;
+    }
+    uint32_t now = (uint32_t)jiffies_msec();
+    uint8_t armed = 0U;
+    uint32_t rem = 0U;
+    spin_lock(&s_arm_lock);
+    if (s_ota_armed) {
+        uint32_t el = (uint32_t)(now - s_ota_arm_ms);
+        if (el < T3_OTA_ARM_MS) {
+            armed = 1U;
+            rem = (T3_OTA_ARM_MS - el + 999U) / 1000U;
+        } else {
+            s_ota_armed = 0U;
+        }
+    }
+    spin_unlock(&s_arm_lock);
+    if (rem_sec) *rem_sec = rem;
+    return armed;
+}
+
+void t3_ui_disarm_ota(void)
+{
+    if (!s_ui_inited) return;
+    spin_lock(&s_arm_lock);
+    s_ota_armed = 0U;
+    spin_unlock(&s_arm_lock);
+}
+
+void t3_ui_show_ota_committing(void)
+{
+    if (!s_ui_inited || !s_lcd) return;
+    u16 bg = rgb565(120, 12, 12);
+    for (int y = 0; y < 88; y += 22) {
+        strip_clear(bg, 22);
+        flush_strip(y, 22);
+    }
+    strip_clear(bg, 22);
+    strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565(255, 255, 255), 2);
+    flush_strip(88, 22);
+    strip_clear(bg, 22);
+    strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
+    flush_strip(110, 22);
+    for (int y = 132; y < DISP_H; y += 22) {
+        strip_clear(bg, 22);
+        flush_strip(y, 22);
     }
 }
 

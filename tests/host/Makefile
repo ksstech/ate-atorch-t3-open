@@ -43,6 +43,7 @@ SCPI_SRCS = \
 	../../firmware/core/t3_nvcal.c \
 	../../firmware/core/t3_fs.c \
 	../../firmware/core/t3_help.c \
+	../../firmware/core/t3_ota.c \
 	../../firmware/core/t3_popup.c \
 	../../firmware/proto/t3_scpi.c \
 	../../firmware/transport/t3_rx_ring.c \
@@ -76,6 +77,7 @@ test-asan: $(OUT_DIR)/test_scpi_asan
 test-py:
 	$(PYTHON) -I test_gateway.py
 	$(PYTHON) -I test_uboot_scripts.py
+	$(PYTHON) -I test_ota.py
 
 test: test-c test-py
 

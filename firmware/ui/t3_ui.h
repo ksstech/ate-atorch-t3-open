@@ -33,6 +33,11 @@ int t3_ui_get_home_layout(uint8_t *out_layout);
 uint8_t t3_ui_is_rec_armed(uint32_t *rem_sec);
 void    t3_ui_disarm_rec_reason(uint8_t reason);
 
+/* v0.6.0 Phase 5: Local volatile OTA ARM state (5 min timeout, cleared on BLE disc / *RST / ABORt) */
+uint8_t t3_ui_is_ota_armed(uint32_t *rem_sec);
+void    t3_ui_disarm_ota(void);
+void    t3_ui_show_ota_committing(void);
+
 /* Diagnostic hooks (read-only queries always available; injection/bench behind SYST:DIAG ON). */
 int t3_ui_diag_tap(int16_t x, int16_t y);
 int t3_ui_diag_swipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2);

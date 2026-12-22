@@ -363,6 +363,23 @@ To talk directly over local Bluetooth without TCP `:5026`, connect with Python `
 
 ---
 
+## 12.1 Wireless BLE SCPI OTA Update (`scripts/t3_ota_push.py`)
+
+Once `v0.6.0` (with 704 KiB LittleFS + `SYSTem:OTA:*`) is installed, subsequent firmware updates can be pushed over BLE via the Pi TCP gateway without USB `[HID]`:
+
+```bash
+# Optional: pack app.bin into a standalone .t3ota (64 B T3O1 header + LZMA1 32 KiB-dict payload)
+python3 scripts/t3_ota_push.py --pack-only --app build/app.bin --out build/t3-f1.t3ota
+
+# Stage, verify against raw NOR extents, preserve OEM res, commit from RAM, and wait for reboot
+python3 scripts/t3_ota_push.py --host <pi-host> --port 5027 --app build/app.bin --commit
+```
+
+- Requires either `SYSTem:DIAGnostic ON` (used automatically by `t3_ota_push.py`) or local **`OTA ARM`** tapped on `PAGE_SETTINGS` (`5 min` timeout, cleared on BLE disconnect / `*RST` / `SYST:OTA:ABORt`).
+- Staging writes `/ota/stage.bin` inside `0x140000..0x1EFFFF`, verifies `comp_crc32` directly from raw NOR extents, dry-runs the `LZMA1` decompressor, preserves the running unit's `54,048 B` OEM `res` blob into `0x12A000..0x137FFF`, and enters an `AT(.data_code)` SPI0 RAM commit routine (`0` XIP calls) that erases/writes `0x005000..`, programs `app_area_head` (`VM = 0x8000`) last, clears `0x12A000..0x137FFF`, and reboots.
+
+---
+
 ## 13. Troubleshooting
 
 | Symptom | Cause | Fix |

@@ -22,7 +22,7 @@ extern int t3_ble_nus_notify(const u8 *data, u16 len);
 extern int t3_ble_log_notify(const u8 *data, u16 len);
 extern int t3_ble_aud_notify(const u8 *data, u16 len);
 
-#define RX_RING_SIZE 512U
+#define RX_RING_SIZE 1024U
 
 static uint8_t      s_rx_buf[RX_RING_SIZE];
 static t3_rx_ring_t s_rx_ring;
@@ -77,6 +77,7 @@ void t3_ble_scpi_on_disconnect(void)
     /* P2-01 (C1): disarm REC ARM and trigger capture abort immediately in btstack callback,
      * closing any fast-reconnect window between UI loop ticks. Also clear D12 remote lock. */
     t3_ui_disarm_rec_reason((uint8_t)T3_REC_ARM_REASON_BLE_DISC);
+    t3_ui_disarm_ota();
     t3_audio_on_ble_disconnect();
     t3_sampler_on_ble_disconnect();
     t3_rx_ring_mark_reset(&s_rx_ring);
