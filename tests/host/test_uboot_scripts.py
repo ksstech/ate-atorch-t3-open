@@ -33,6 +33,59 @@ def _load_script(name: str, filename: str):
 uboot_common = _load_script("t3_uboot_common", "t3_uboot_common.py")
 t3_backup = _load_script("t3_backup", "t3_backup.py")
 t3_flash_slot = _load_script("t3_flash_slot", "t3_flash_slot.py")
+t3_restore_stock = _load_script("t3_restore_stock", "t3_restore_stock.py")
+
+
+def _build_synthetic_2mb_backup(mac6_le: bytes = b"\x01\x00\x00\x00\x00\x02",
+                                app_payload: bytes = b"\x5a" * 64) -> bytearray:
+    """Build a valid 2 MiB synthetic AC707N SDFILE backup passing all CRC-16 checks."""
+    import struct as st
+
+    img = bytearray(b"\xff" * 0x200000)
+
+    def make_entry(dcrc: int, addr: int, length: int, attr: int, idx: int, name: bytes) -> bytes:
+        body = st.pack("<HIIBBH16s", dcrc, addr, length, attr, 0, idx, name.ljust(16, b"\x00")[:16])
+        hcrc = t3_restore_stock.crc16_xmodem(body)
+        return st.pack("<H", hcrc) + body
+
+    # root[0]: plain raw[0x10:0x16] must equal b"AC707N" AFTER 0xFFFF LFSR scramble!
+    keystream_32 = t3_restore_stock.jl_lfsr_crypt(b"\x00" * 32, 0xFFFF)
+    want_raw_name = b"AC707N" + b"\x00" * 10
+    plain_r0_name = bytes(a ^ b for a, b in zip(want_raw_name, keystream_32[16:32]))
+    r0_plain = make_entry(0x8020, 0xC94C102F, 0x1FF000, 0x21, 0, plain_r0_name)
+    img[0:32] = t3_restore_stock.jl_lfsr_crypt(r0_plain, 0xFFFF)
+    assert img[0x10:0x16] == b"AC707N"
+
+    root_specs = [
+        (0x75A6, 0x0000C0, 0x0045F0, 0x00, 0, b"uboot.boot"),
+        (0x1D7D, 0x0046B0, 0x000087, 0x02, 0, b"isd_config.ini"),
+        (0xFFFF, 0x005000, 0xFFFFFFFF, 0x81, 0, b"app_dir_head"),
+        (0xFFFF, 0x1FF000, 0x001000, 0x12, 0, b"key_mac"),
+        (0xFFFF, 0x004737, 0x000100, 0x32, 0xFFFF, b"otp_cfg"),
+    ]
+    for i, (dc, ad, ln, at, ix, nm) in enumerate(root_specs, start=1):
+        img[i * 32 : (i + 1) * 32] = t3_restore_stock.jl_lfsr_crypt(
+            make_entry(dc, ad, ln, at, ix, nm), 0xFFFF
+        )
+
+    # 0x005000 app slot (0x100 header + app_payload)
+    assert len(app_payload) % 32 == 0
+    plain_slot = bytearray(b"\xff" * (0x100 + len(app_payload)))
+    plain_slot[0x100 : 0x100 + len(app_payload)] = app_payload
+    dcrc1 = t3_restore_stock.crc16_xmodem(app_payload)
+    plain_slot[32:64] = make_entry(dcrc1, 0x100, len(app_payload), 0x02, 1, b"app.bin")
+    dcrc0 = t3_restore_stock.crc16_xmodem(bytes(plain_slot[0x20 : 0x100 + len(app_payload)]))
+    plain_slot[0:32] = make_entry(dcrc0, 0x0C000100, 0x100 + len(app_payload), 0x07, 0, b"app_area_head")
+    for rel in range(0, len(plain_slot), 32):
+        img[0x5000 + rel : 0x5000 + rel + 32] = t3_restore_stock.jl_lfsr_crypt(
+            bytes(plain_slot[rel : rel + 32]), (0x8D07 ^ (rel >> 2)) & 0xFFFF
+        )
+
+    # DATA region marker (0x1F4000) & key_mac @ 0x1FFF40..0x1FFF47
+    img[0x1F4000:0x1F4004] = b"FDB0"
+    km_crc = t3_restore_stock.crc16_xmodem(mac6_le)
+    img[0x1FFF40:0x1FFF48] = mac6_le + st.pack(">H", km_crc)
+    return img
 
 
 class TestUbootCommon(unittest.TestCase):
@@ -186,6 +239,122 @@ class TestBackupAndFlashContracts(unittest.TestCase):
             with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot), "--skip-reboot"]), \
                  mock.patch.object(t3_flash_slot, "ensure_uboot", side_effect=uboot_common.UbootError("timeout", 3)):
                 self.assertEqual(t3_flash_slot.main(), 3)
+
+    def test_restore_stock_offline_validation_and_dry_run(self) -> None:
+        raw = _build_synthetic_2mb_backup()
+        with tempfile.TemporaryDirectory() as td:
+            bkp = pathlib.Path(td) / "stock_ok.bin"
+            bkp.write_bytes(raw)
+            rc = t3_restore_stock.main(["--backup", str(bkp), "--dry-run"])
+            self.assertEqual(rc, 0)
+
+            # Wrong size rejected (exit 1)
+            bad_sz = pathlib.Path(td) / "bad_sz.bin"
+            bad_sz.write_bytes(bytes(raw[:-4096]))
+            self.assertEqual(t3_restore_stock.main(["--backup", str(bad_sz), "--dry-run"]), 1)
+
+            # Corrupt key_mac CRC rejected (exit 1)
+            bad_km = bytearray(raw)
+            bad_km[0x1FFF47] ^= 0x01
+            p_km = pathlib.Path(td) / "bad_km.bin"
+            p_km.write_bytes(bad_km)
+            self.assertEqual(t3_restore_stock.main(["--backup", str(p_km), "--dry-run"]), 1)
+
+            # Corrupt app.bin dcrc1 rejected (exit 1)
+            bad_app = bytearray(raw)
+            bad_app[0x5100] ^= 0x80
+            p_app = pathlib.Path(td) / "bad_app.bin"
+            p_app.write_bytes(bad_app)
+            self.assertEqual(t3_restore_stock.main(["--backup", str(p_app), "--dry-run"]), 1)
+
+    def test_restore_stock_full_and_slot_only_and_mac_mismatch_guard(self) -> None:
+        mac_a = b"\x01\x00\x00\x00\x00\x02"
+        mac_b = b"\x02\x00\x00\x00\x00\x02"
+        raw_a = bytes(_build_synthetic_2mb_backup(mac6_le=mac_a))
+        raw_b = bytes(_build_synthetic_2mb_backup(mac6_le=mac_b))
+
+        with tempfile.TemporaryDirectory() as td:
+            bkp_a = pathlib.Path(td) / "unit_a.bin"
+            bkp_a.write_bytes(raw_a)
+
+            # 1. Cross-unit MAC mismatch -> exit 7, ZERO write commands issued, reset still called!
+            mismatch_cmds: list[list[str]] = []
+
+            def fake_run_mismatch(cmd, cwd=None, **kwargs):
+                mismatch_cmds.append(list(cmd))
+                for tok in cmd:
+                    if isinstance(tok, str) and tok.startswith("read 0x1ff000 0x1000 "):
+                        dst = pathlib.Path(tok.split(" ", 3)[3])
+                        dst.write_bytes(raw_b[0x1FF000:0x200000])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run_mismatch):
+                rc_mis = t3_restore_stock.main(["--backup", str(bkp_a), "--skip-reboot"])
+            self.assertEqual(rc_mis, 7)
+            self.assertFalse(any("write " in str(tok) for c in mismatch_cmds for tok in c))
+            self.assertEqual(mismatch_cmds[-1][-1], "reset")
+
+            # 2. Full 0x005000..0x1FEFFF (0x1FA000 B) restore + readback pass -> exit 0
+            full_cmds: list[list[str]] = []
+
+            def fake_run_full(cmd, cwd=None, **kwargs):
+                full_cmds.append(list(cmd))
+                for tok in cmd:
+                    if isinstance(tok, str) and tok.startswith("read 0x1ff000 0x1000 "):
+                        pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x1FF000:0x200000])
+                    elif isinstance(tok, str) and tok.startswith("read 0x5000 0x1fa000 "):
+                        pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x005000:0x1FF000])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run_full):
+                rc_full = t3_restore_stock.main(["--backup", str(bkp_a), "--skip-reboot"])
+            self.assertEqual(rc_full, 0)
+            self.assertEqual(len(full_cmds), 3)  # key_mac read + write/readback + reset
+            self.assertTrue(full_cmds[1][-2].startswith("write 0x5000 "))
+            self.assertTrue(full_cmds[1][-1].startswith("read 0x5000 0x1fa000 "))
+            self.assertEqual(full_cmds[2][-1], "reset")
+
+            # 3. --slot-only (0x005000..0x137FFF = 0x133000 B) restore -> exit 0
+            slot_cmds: list[list[str]] = []
+
+            def fake_run_slot(cmd, cwd=None, **kwargs):
+                slot_cmds.append(list(cmd))
+                for tok in cmd:
+                    if isinstance(tok, str) and tok.startswith("read 0x1ff000 0x1000 "):
+                        pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x1FF000:0x200000])
+                    elif isinstance(tok, str) and tok.startswith("read 0x5000 0x133000 "):
+                        pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x005000:0x138000])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run_slot):
+                rc_slot = t3_restore_stock.main(["--backup", str(bkp_a), "--slot-only", "--skip-reboot"])
+            self.assertEqual(rc_slot, 0)
+            self.assertTrue(slot_cmds[1][-1].startswith("read 0x5000 0x133000 "))
+
+            # 4. Readback SHA-256 mismatch -> exit 6 and MUST NOT reset out of UBOOT!
+            bad_rb_cmds: list[list[str]] = []
+
+            def fake_run_bad_rb(cmd, cwd=None, **kwargs):
+                bad_rb_cmds.append(list(cmd))
+                for tok in cmd:
+                    if isinstance(tok, str) and tok.startswith("read 0x1ff000 0x1000 "):
+                        pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x1FF000:0x200000])
+                    elif isinstance(tok, str) and tok.startswith("read 0x5000 0x133000 "):
+                        corrupt = bytearray(raw_a[0x005000:0x138000])
+                        corrupt[0] ^= 0xFF
+                        pathlib.Path(tok.split(" ", 3)[3]).write_bytes(corrupt)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run_bad_rb):
+                rc_bad = t3_restore_stock.main(
+                    ["--backup", str(bkp_a), "--slot-only", "--skip-reboot", "--retries", "1"]
+                )
+            self.assertEqual(rc_bad, 6)
+            self.assertFalse(any(c[-1] == "reset" for c in bad_rb_cmds))
 
 
 if __name__ == "__main__":

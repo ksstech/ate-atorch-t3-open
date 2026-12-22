@@ -260,17 +260,24 @@ Your `2 MiB` (`2,097,152 B` = `512 × 4 KiB` sectors) backup covers the entire S
 |---|---:|---|---|
 | `0x000000..0x004FFF` (`20 KiB`) | `0..4` (`5` blocks) | `root` directory + `uboot.boot` + `isd_config.ini` + `otp_cfg` | **Never modified and never overwritten** during normal rollback. |
 | `0x005000..0x137FFF` (`1,228 KiB`) | `5..311` (`skip=5 count=307`) | **Application slot** (`app_area_head` + `app.bin` + OEM `res`) | **Fast rollback for `v0.5.x`:** Because `v0.5.x` flashes only the app slot (`< 0x138000`), restoring these `307` blocks via `t3_flash_slot.py` returns the meter to stock firmware. |
-| `0x138000..0x1FEFFF` (`796 KiB`) | `312..510` (`skip=312 count=199`) | **Upper NVRAM & factory data:** `VM` (`0x138000..0x1F1FFF`), `BTIF` (`0x1F2000`), `EXIF` (`0x1F3000`), OEM `DATA` FlashDB `KV00` factory `INA226` calibration (`0x1F4000..0x1FDFFF`), and `0x1FE000` | **Full state rollback (`v0.6+` or clean factory NVRAM reset):** Must **also** be restored (together with the app slot: `0x005000..0x1FEFFF`, `skip=5 count=506` blocks total) whenever reverting from future releases (`v0.6+`) that repartition `VM` / LittleFS / `0x1FE000`, or if `VM` state needs a clean reset. **Must come from the backup of that exact physical meter** so unit-specific `0x1F4000..0x1FDFFF` factory calibration is never cross-flashed! *(A dedicated MAC-verifying `scripts/t3_restore_stock.py` host helper is planned for `v0.6` prior to any release touching `>= 0x138000`.)* |
-| `0x1FF000..0x1FFFFF` (`4 KiB`) | `511` (`1` block) | `key_mac` unique Bluetooth MAC (`0x1FFF40..0x1FFF47`) | **Never modified and never overwritten** (used to verify that a backup file matches the connected physical unit). |
+| `0x138000..0x1FEFFF` (`796 KiB`) | `312..510` (`skip=312 count=199`) | **Upper NVRAM & factory data:** `VM` (`0x138000..0x1F1FFF`), `BTIF` (`0x1F2000`), `EXIF` (`0x1F3000`), OEM `DATA` FlashDB `KV00` factory `INA226` calibration (`0x1F4000..0x1FDFFF`), and `0x1FE000` | **Full state rollback (default of `scripts/t3_restore_stock.py`):** Restored together with the app slot (`0x005000..0x1FEFFF`, `506` blocks total) whenever reverting from `v0.6+` releases that repartition `VM` / LittleFS / `0x1FE000`, or if `VM` state needs a clean reset. **`t3_restore_stock.py` reads live `0x1FFF40..0x1FFF47` `key_mac` first and refuses (`exit 7`, zero writes) to flash a backup from a different meter** so unit-specific `0x1F4000..0x1FDFFF` factory calibration can never be cross-flashed. |
+| `0x1FF000..0x1FFFFF` (`4 KiB`) | `511` (`1` block) | `key_mac` unique Bluetooth MAC (`0x1FFF40..0x1FFF47`) | **Never modified and never overwritten** (read in UBOOT by `t3_restore_stock.py` to enforce physical-unit identity). |
 
-#### Fast App-Slot Rollback From `v0.5.x` (`0x005000..0x137FFF`)
+#### Recommended MAC-Verified Stock Restore (`scripts/t3_restore_stock.py`)
 
-Extract the stock app slot (`307 × 4 KiB` blocks) from **this unit's** saved backup and flash it back with full readback SHA-256 verification:
+`scripts/t3_restore_stock.py` validates your `2 MiB` backup offline (`AC707N` `root[0..5]`, `0x005000` `dcrc0`/`dcrc1`, and `0x1FFF40` `key_mac` CRC-16), verifies that the connected physical meter's `0x1FFF40..0x1FFF47` `key_mac` matches the backup before writing a single byte, restores `0x005000..0x1FEFFF` (or `0x005000..0x137FFF` with `--slot-only`), and verifies the full readback SHA-256 before resetting:
 
 ```bash
 BACKUP_FILE="$(ls -1t backups/t3_flash_backup_*_1.bin | head -n 1)"
-dd if="${BACKUP_FILE}" of=/tmp/t3_stock_slot.bin bs=4096 skip=5 count=307 status=none
-.venv/bin/python scripts/t3_flash_slot.py --slot /tmp/t3_stock_slot.bin
+
+# Optional offline validation (zero USB access):
+.venv/bin/python scripts/t3_restore_stock.py --backup "${BACKUP_FILE}" --dry-run
+
+# Full MAC-verified stock restore (0x005000..0x1FEFFF, app slot + VM/BTIF/EXIF/DATA/0x1FE000):
+.venv/bin/python scripts/t3_restore_stock.py --backup "${BACKUP_FILE}"
+
+# Fast app-slot-only rollback from v0.5.x (0x005000..0x137FFF, 307 x 4 KiB blocks):
+.venv/bin/python scripts/t3_restore_stock.py --backup "${BACKUP_FILE}" --slot-only
 ```
 
 ### 10.2 Mid-Write Drop Recovery

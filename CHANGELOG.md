@@ -8,6 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **MAC-Verified Stock Flash Restore Host Tool (`scripts/t3_restore_stock.py`, `tests/host/test_uboot_scripts.py`, `docs/INSTALL.md`):**
+  - Added `scripts/t3_restore_stock.py --backup <2MB.bin>` (`--slot-only`, `--dry-run`, `--verify-live-mac`) with fail-closed offline validation (`root[0..5]` `0xFFFF` LFSR + `CRC-16/XMODEM`, `0x005000` `dcrc0`/`dcrc1`, and `0x1FFF40..0x1FFF47` `key_mac` `>H` `CRC-16/XMODEM`), live `0x1FF000..0x1FFFFF` `key_mac` physical-unit identity enforcement (`exit 7` with zero writes on cross-unit mismatch), hard `< 0x005000` / `>= 0x1FF000` boundary protection, and full readback SHA-256 verification across `0x005000..0x1FEFFF` (`506 × 4 KiB`) or `0x005000..0x137FFF` (`307 × 4 KiB`).
 - **Multi-Unit Systemd `@` Templates & Shared `[instance:<name>]` Gateway Config (`gateway/pi/t3-ble-gateway.py`, `gateway/pi/t3-scpi-healthcheck.py`, `gateway/pi/t3-ble-gateway@.service`, `gateway/pi/t3-scpi-healthcheck@.{service,timer}`, `gateway/pi/install-gateway.sh`):**
   - Added `--instance <name>` (`[instance:<name>]` sections inside a single shared `/etc/t3-ble-gateway.conf` with auto-derived `/var/lib/t3-audio-<name>` and `t3_<name>` prefixes) and MAC-agnostic systemd `@%i` template units so multi-meter Pi gateways require zero duplicated unit, timer, or config files.
   - Added `--config`, `--instance`, `--quiet`, and `--require-ble` flags to `t3-scpi-healthcheck.py`.

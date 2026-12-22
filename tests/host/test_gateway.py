@@ -483,7 +483,8 @@ class TestAudioCaptureGateway(unittest.TestCase):
             mgr = gw_mod.AudioCaptureManager(str(d), prefix="lab_01", max_files=3, max_mb=1)
             mgr.startup()
             self.assertFalse(stale.exists())
-            self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
 
             pcm = struct.pack("<4h", 1, 2, 3, 4)
             written = []
