@@ -96,6 +96,12 @@ Two BR35 / stock-firmware behaviors affect host backup and flashing tools:
    - Audited across two independent ATORCH T3 retail units (black and orange enclosures): both share identical `AC707N / BR35` silicon (`0x8D07`), Puya `0x856015` 2 MiB SPI NOR flash, byte-for-byte identical stock `V2.0.4` `0x000000..0x137FFF` image, identical I²C sensor suite (`CST816D` `0x15`, `SC7A20` `0x19`, `ENS220` `0x20`, `INA226` `0x40`), and verified `48.0 MHz` (`DPI_CON=0x0644`) ST7789V LCD timing.
    - Note that stock `V2.0.4` (`T3_BLE`) and open firmware (`T3_MTR`, via JieLi SDK `bt_get_mac_addr()`) advertise **different BLE MAC addresses** on the same physical unit; always re-scan for `T3_MTR` after flashing rather than reusing the stock `T3_BLE` MAC.
 
+### 2.5 Silicon-Verified AC707N / Puya `P25Q16SH` RAM-Commit OTA Rules
+
+1. **`AT(.volatile_ram_code)` vs `AT(.data_code)` PC-Limit MPU:** `sdk.ld`'s `*(.data*)` wildcard matches bare `.data_code` into `.data` below `data_code_pc_limit_begin` (`0x113ce0`), tripping AC707N's hardware PC-limit MPU when executed; `.volatile_ram_code` lands strictly inside `[data_code_pc_limit_begin .. data_code_pc_limit_end]` (`0x113ce0..0x119660`).
+2. **`SFC0` ↔ `JL_SPI0` Handoff:** `sfc_suspend(1)` → mode-matched continuous-read exit (`6 × 0xFF` at `0x0800` Quad `(mode | 4) == 0x17` / `0x0400` Dual `mode == 0x16`), `JL_SPI0_CON |= 0x0008U` 1-wire RX enable + `csync`, `1 µs` `tSHSL` CS-high guard, and `sfc_resume(1)` *before* `sfc0_continue_switch(0)/(1)` (never call `sfc_drop_cache` while SFC is suspended).
+3. **Puya `P25Q16SH` (`0x856015`) WPS `0x98` Global Block Unlock (`GBULK`):** SDK `flash_code_protect_cb` blocks `tzflash_*` `< 0x138000` and Puya WPS locks sectors independently of `SR1 = 0x00`; issuing `0x06` `WREN` + `0x98` `GBULK` in `.volatile_ram_code` unlocks `< 0x138000` for slot & `0x12A000` `res` backup writes.
+
 ---
 
 ## 3. Memory Architecture (`RAM0`, `.dcache_ram_bss`, Heap & Tasks)

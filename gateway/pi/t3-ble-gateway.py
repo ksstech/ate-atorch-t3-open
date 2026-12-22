@@ -821,6 +821,17 @@ def _is_scpi_query(line: str) -> bool:
     return False
 
 
+_OTA_VERIFY_RE = re.compile(r"^:?SYST(?:EM)?:OTA:VER(?:IFY)?\?$", re.IGNORECASE)
+
+
+def _scpi_query_timeout_sec(line: str) -> float:
+    """Return per-query BLE reply timeout; SYST:OTA:VERify? runs ~45 s at 24 MHz."""
+    hdr = line.strip().split(None, 1)[0] if line.strip() else ""
+    if _OTA_VERIFY_RE.match(hdr):
+        return 90.0
+    return 4.5
+
+
 class UdpSyslogSink:
     def __init__(self, host: str, port: int, enabled: bool) -> None:
         self.host = host
@@ -1154,7 +1165,9 @@ class T3BleGateway:
                             writer.write(b"BLE not connected\r\n")
                             await writer.drain()
                             break
-                        reply = await self._scpi_transact_locked(line, expect_reply=is_q, timeout=4.5)
+                        reply = await self._scpi_transact_locked(
+                            line, expect_reply=is_q, timeout=_scpi_query_timeout_sec(line)
+                        )
                 except Exception as exc:
                     if not self._ble_connected:
                         writer.write(b"BLE not connected\r\n")

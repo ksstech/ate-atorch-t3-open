@@ -125,6 +125,7 @@ def push_ota(
     clear_logs: bool = False,
     window_lines: int = WINDOW_LINES,
     max_retries: int = 32,
+    poll_interval_s: float = 2.0,
 ) -> dict[str, str]:
     file_crc = zlib.crc32(image) & 0xFFFFFFFF
     total_len = len(image)
@@ -172,8 +173,36 @@ def push_ota(
                     )
                 offset = written
 
-        cli.sock.settimeout(30.0)
-        verify_resp = cli.query("SYST:OTA:VERify?")
+        cli.sock.settimeout(95.0)
+        try:
+            verify_resp = cli.query("SYST:OTA:VERify?")
+        except (ConnectionError, TimeoutError, OSError):
+            cli.close()
+            verify_deadline = time.monotonic() + 95.0
+            verify_resp = ""
+            while time.monotonic() < verify_deadline:
+                new_cli: ScpiClient | None = None
+                try:
+                    new_cli = ScpiClient(host, port, timeout=10.0)
+                    stat = new_cli.query("SYST:OTA:STATus?")
+                    parts = stat.split(",")
+                    state = int(parts[0])
+                    verified = int(parts[5]) if len(parts) >= 6 else 0
+                    if state == 2 and verified == 1:
+                        cli = new_cli
+                        new_cli = None
+                        verify_resp = f"1,stat:{stat}"
+                        break
+                    if state in (0, 4):
+                        raise RuntimeError(f"SYST:OTA:VERify? failed (STATus={stat})")
+                except (ConnectionError, TimeoutError, OSError, ValueError):
+                    pass
+                finally:
+                    if new_cli is not None:
+                        new_cli.close()
+                time.sleep(poll_interval_s)
+            if not verify_resp:
+                raise TimeoutError("Timed out waiting for SYST:OTA:STATus? VERIFIED after gateway disconnect")
         cli.sock.settimeout(10.0)
         if not verify_resp.startswith("1,"):
             raise RuntimeError(f"SYST:OTA:VERify? failed: {verify_resp}")

@@ -105,6 +105,8 @@ class TestOtaPush(unittest.TestCase):
                             if line == "*IDN?":
                                 ver = "0.6.0-new" if state["committed"] else "0.6.0-old"
                                 conn.sendall(f"KSS,T3,000001,{ver}\n".encode("ascii"))
+                                if state["committed"]:
+                                    state["post_idn_done"] = True
                             elif line == "SYST:ERR?":
                                 conn.sendall(b'0,"No error"\n')
                             elif line.startswith("SYST:OTA:BEGin "):
@@ -146,6 +148,80 @@ class TestOtaPush(unittest.TestCase):
             self.assertEqual(res["idn_after"], "KSS,T3,000001,0.6.0-new")
             self.assertTrue(state["dropped_once"])
             self.assertGreaterEqual(state["seq_mm"], 1)
+            self.assertEqual(bytes(state["buf"]), img)
+        finally:
+            srv.close()
+
+    def test_verify_disconnect_recovers_via_status_poll(self) -> None:
+        app_raw = os.urandom(1024) + (b"\x00\xFF" * 512)
+        img, meta = t3_ota_push.pack_t3o1_bytes(app_raw)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        state = {"buf": bytearray(), "total": 0, "stat_calls": 0, "committed": False, "post_idn_done": False}
+
+        def server_loop() -> None:
+            for _ in range(8):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                rx = b""
+                with conn:
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        rx += chunk
+                        while b"\n" in rx:
+                            line_b, rx = rx.split(b"\n", 1)
+                            line = line_b.decode("ascii").strip()
+                            if line == "*IDN?":
+                                ver = "0.6.0-new" if state["committed"] else "0.6.0-old"
+                                conn.sendall(f"KSS,T3,000001,{ver}\n".encode("ascii"))
+                                if state["committed"]:
+                                    state["post_idn_done"] = True
+                            elif line == "SYST:ERR?":
+                                conn.sendall(b'0,"No error"\n')
+                            elif line.startswith("SYST:OTA:BEGin "):
+                                state["total"] = int(line.split(" ", 1)[1].split(",")[0])
+                                state["buf"] = bytearray()
+                            elif line.startswith("SYST:OTA:DATA "):
+                                _off_s, b64_q = line.split(" ", 1)[1].split(",", 1)
+                                state["buf"].extend(base64.b64decode(b64_q.strip('"')))
+                            elif line == "SYST:OTA:POS?":
+                                crc = zlib.crc32(state["buf"]) & 0xFFFFFFFF
+                                conn.sendall(f"1,{len(state['buf'])},{state['total']},0x{crc:08X},0\n".encode("ascii"))
+                            elif line == "SYST:OTA:VERify?":
+                                conn.close()
+                                break
+                            elif line == "SYST:OTA:STATus?":
+                                state["stat_calls"] += 1
+                                crc = zlib.crc32(state["buf"]) & 0xFFFFFFFF
+                                if state["stat_calls"] == 1:
+                                    conn.sendall(f"1,1,{len(state['buf'])},{state['total']},0x{crc:08X},0\n".encode("ascii"))
+                                else:
+                                    conn.sendall(f"2,1,{len(state['buf'])},{state['total']},0x{crc:08X},1\n".encode("ascii"))
+                            elif line == "SYST:OTA:COMMit":
+                                state["committed"] = True
+                                break
+                        else:
+                            continue
+                        if line in ("SYST:OTA:VERify?", "SYST:OTA:COMMit"):
+                            break
+                if state["committed"] and state["post_idn_done"]:
+                    break
+
+        th = threading.Thread(target=server_loop, daemon=True)
+        th.start()
+        try:
+            res = t3_ota_push.push_ota("127.0.0.1", port, img, commit=True, poll_interval_s=0.05)
+            self.assertEqual(res["idn_before"], "KSS,T3,000001,0.6.0-old")
+            self.assertEqual(res["idn_after"], "KSS,T3,000001,0.6.0-new")
+            self.assertGreaterEqual(state["stat_calls"], 2)
             self.assertEqual(bytes(state["buf"]), img)
         finally:
             srv.close()

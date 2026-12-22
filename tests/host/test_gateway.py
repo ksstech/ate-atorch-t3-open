@@ -1088,6 +1088,13 @@ class TestSongIdCli(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_scpi_query_timeout_ota_verify(self):
+        self.assertEqual(gw_mod._scpi_query_timeout_sec("SYST:OTA:VER?"), 90.0)
+        self.assertEqual(gw_mod._scpi_query_timeout_sec("SYSTem:OTA:VERify?"), 90.0)
+        self.assertEqual(gw_mod._scpi_query_timeout_sec(":syst:ota:ver?"), 90.0)
+        self.assertEqual(gw_mod._scpi_query_timeout_sec("*IDN?"), 4.5)
+        self.assertEqual(gw_mod._scpi_query_timeout_sec("SYST:OTA:STAT?"), 4.5)
+
 
 if __name__ == "__main__":
     unittest.main()
