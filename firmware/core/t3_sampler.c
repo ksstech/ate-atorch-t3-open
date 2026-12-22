@@ -185,9 +185,76 @@ static uint16_t s_ripple_buf[256];
 static uint32_t s_last_ripple_ms = 0;
 
 /* SC7A20 orientation debounce state (5 Hz poll, 3 consecutive = 600 ms) */
-static uint16_t     s_rot_cand_deg   = 0;
-static uint8_t      s_rot_cand_ticks = 0;
-static t3_att_cal_t s_acc_cal        = { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
+static uint16_t          s_rot_cand_deg   = 0;
+static uint8_t           s_rot_cand_ticks = 0;
+static t3_att_cal_t      s_acc_cal        = { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
+static t3_ripple_cal_t   s_ripp_cal       = { 1.0f, 0.0f, 0.0f, 0.0f };
+static t3_trim_cal_t     s_trim_cal       = { 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+static t3_oem_cal_t      s_oem_cal        = { 1.0f, 1.0f, 0.0f, 0.0f };
+static uint8_t           s_oem_cal_valid  = 0U;
+static t3_nvcal_engine_t s_nvcal;
+static uint8_t           s_cal_ram_mask   = 0U;
+static uint32_t          s_cal_imu_ts     = 0U;
+static uint32_t          s_cal_ripp_ts    = 0U;
+static uint32_t          s_cal_trim_ts    = 0U;
+
+static int bsp_nvcal_read_cb(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len)
+{
+    (void)ctx;
+    return t3_bsp_nvcal_read((u32)addr, (u8 *)buf, (u32)len);
+}
+static int bsp_nvcal_write_cb(void *ctx, uint32_t addr, const uint8_t *buf, uint32_t len)
+{
+    (void)ctx;
+    return t3_bsp_nvcal_write((u32)addr, (const u8 *)buf, (u32)len);
+}
+static int bsp_nvcal_erase_cb(void *ctx, uint32_t addr)
+{
+    (void)ctx;
+    return t3_bsp_nvcal_erase_4k((u32)addr);
+}
+static const t3_nvcal_ops_t s_bsp_nvcal_ops = {
+    .read     = bsp_nvcal_read_cb,
+    .write    = bsp_nvcal_write_cb,
+    .erase_4k = bsp_nvcal_erase_cb,
+};
+
+static uint32_t cal_now_epoch_s(void)
+{
+    uint64_t ts_ms  = 0ULL;
+    uint8_t  synced = 0U;
+    time_now_locked(&ts_ms, &synced);
+    return synced ? (uint32_t)(ts_ms / 1000ULL) : 0U;
+}
+
+static int sampler_nvcal_load_apply(void)
+{
+    t3_att_cal_t    limu;
+    t3_ripple_cal_t lripp;
+    t3_trim_cal_t   ltrim;
+    os_mutex_pend(&s_cfg_mutex, 0);
+    int rc = t3_nvcal_load(&s_nvcal, &limu, &lripp, &ltrim);
+    t3_nvcal_status_t pst = s_nvcal.persisted;
+    os_mutex_post(&s_cfg_mutex);
+    if (rc != 0) {
+        t3_sampler_log_event(T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 0);
+        return -200;
+    }
+    os_mutex_pend(&s_snap_mutex, 0);
+    s_acc_cal      = limu;
+    s_ripp_cal     = lripp;
+    s_trim_cal     = ltrim;
+    s_cal_ram_mask = pst.valid ? pst.valid_mask : 0U;
+    s_cal_imu_ts   = pst.valid ? pst.imu_epoch_s : 0U;
+    s_cal_ripp_ts  = pst.valid ? pst.ripp_epoch_s : 0U;
+    s_cal_trim_ts  = pst.valid ? pst.trim_epoch_s : 0U;
+    os_mutex_post(&s_snap_mutex);
+    if (pst.valid) {
+        t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "NVCAL_LOAD",
+                             (int32_t)pst.seq, (int32_t)pst.valid_mask);
+    }
+    return 0;
+}
 
 static void hist_push_locked(int32_t v_mv, int32_t i_ma, int32_t p_mw,
                              int16_t dp_mv, int16_t dm_mv, int16_t temp_dc,
@@ -521,6 +588,10 @@ static void sampler_task(void *priv)
      * VBUS accuracy on all 8 Top/Bottom rails) and start s_i_zero_ua = 0; log raw OEM v_offset & i_zero at boot. */
     t3_oem_cal_t oem_cal;
     if (t3_bsp_read_oem_cal(&oem_cal) == 0) {
+        os_mutex_pend(&s_snap_mutex, 0);
+        s_oem_cal       = oem_cal;
+        s_oem_cal_valid = 1U;
+        os_mutex_post(&s_snap_mutex);
         s_v_uv_per_lsb = (T3_INA226_VBUS_LSB_V * 1e6f) * oem_cal.v_gain;
         s_i_ua_per_lsb = (T3_INA226_IBUS_LSB_A * 1e6f) * oem_cal.i_gain;
         int32_t oem_voff_uv = (int32_t)(oem_cal.v_offset_v * 1e6f);
@@ -531,6 +602,9 @@ static void sampler_task(void *priv)
                    (long)oem_voff_uv, (long)oem_iz_ua);
         t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "OEM_CAL", oem_voff_uv, oem_iz_ua);
     }
+
+    t3_nvcal_init(&s_nvcal, &s_bsp_nvcal_ops, NULL);
+    (void)sampler_nvcal_load_apply();
 
     sampler_apply_ina_cfg(T3_INA_AVG_DEF, T3_INA_CT_DEF_US, T3_INA_CT_DEF_US);
 
@@ -1409,7 +1483,7 @@ int t3_sampler_get_ripple_wave(uint16_t out256[256], uint32_t *vpp_uv, uint32_t 
     if (ok && out256) {
         memcpy(out256, s_ripple_buf, sizeof(s_ripple_buf));
     }
-    if (vpp_uv)  *vpp_uv  = s_snap.ripple_vpp_uv;
+    if (vpp_uv)  *vpp_uv  = t3_ripple_cal_apply_uv(s_snap.ripple_vpp_uv, &s_ripp_cal);
     if (freq_hz) *freq_hz = s_snap.ripple_freq_hz;
     os_mutex_post(&s_snap_mutex);
     return ok ? 0 : -1;
@@ -1854,8 +1928,11 @@ static int ops_acc_cal_set(void *ctx, const t3_att_cal_t *cal)
     t3_att_cal_t tmp;
     int rc = t3_att_cal_set(&tmp, cal->ox, cal->oy, cal->oz, cal->gx, cal->gy, cal->gz);
     if (rc != 0) return rc;
+    uint32_t now_ep = cal_now_epoch_s();
     os_mutex_pend(&s_snap_mutex, 0);
-    s_acc_cal = tmp;
+    s_acc_cal       = tmp;
+    s_cal_ram_mask |= (uint8_t)T3_NVCAL_MASK_IMU;
+    s_cal_imu_ts    = now_ep;
     os_mutex_post(&s_snap_mutex);
     t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_IMU_CAL", 1, 0);
     return 0;
@@ -1876,8 +1953,112 @@ static int ops_acc_cal_clear(void *ctx)
     (void)ctx;
     os_mutex_pend(&s_snap_mutex, 0);
     t3_att_cal_init(&s_acc_cal);
+    s_cal_ram_mask &= (uint8_t)~T3_NVCAL_MASK_IMU;
+    s_cal_imu_ts    = 0U;
     os_mutex_post(&s_snap_mutex);
     t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_IMU_CAL", 0, 0);
+    return 0;
+}
+
+static int ops_ripp_cal_set(void *ctx, const t3_ripple_cal_t *cal)
+{
+    (void)ctx;
+    if (!cal) return -200;
+    t3_ripple_cal_t tmp;
+    int rc = t3_ripple_cal_set(&tmp, cal->vpp_gain, cal->vpp_off_mv,
+                               cal->f_hp_hz, cal->f_lp_hz);
+    if (rc != 0) return rc;
+    uint32_t now_ep = cal_now_epoch_s();
+    os_mutex_pend(&s_snap_mutex, 0);
+    s_ripp_cal      = tmp;
+    s_cal_ram_mask |= (uint8_t)T3_NVCAL_MASK_RIPPLE;
+    s_cal_ripp_ts   = now_ep;
+    os_mutex_post(&s_snap_mutex);
+    t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_RIP_CAL", 1, 0);
+    return 0;
+}
+
+static int ops_ripp_cal_get(void *ctx, t3_ripple_cal_t *out)
+{
+    (void)ctx;
+    if (!out) return -200;
+    os_mutex_pend(&s_snap_mutex, 0);
+    *out = s_ripp_cal;
+    os_mutex_post(&s_snap_mutex);
+    return 0;
+}
+
+static int ops_ripp_cal_clear(void *ctx)
+{
+    (void)ctx;
+    os_mutex_pend(&s_snap_mutex, 0);
+    t3_ripple_cal_init(&s_ripp_cal);
+    s_cal_ram_mask &= (uint8_t)~T3_NVCAL_MASK_RIPPLE;
+    s_cal_ripp_ts   = 0U;
+    os_mutex_post(&s_snap_mutex);
+    t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_RIP_CAL", 0, 0);
+    return 0;
+}
+
+static int ops_cal_store(void *ctx)
+{
+    (void)ctx;
+    t3_att_cal_t    c_imu;
+    t3_ripple_cal_t c_ripp;
+    t3_trim_cal_t   c_trim;
+    uint8_t         mask;
+    uint32_t        imu_ts, ripp_ts, trim_ts;
+
+    os_mutex_pend(&s_snap_mutex, 0);
+    c_imu   = s_acc_cal;
+    c_ripp  = s_ripp_cal;
+    c_trim  = s_trim_cal;
+    mask    = s_cal_ram_mask;
+    imu_ts  = s_cal_imu_ts;
+    ripp_ts = s_cal_ripp_ts;
+    trim_ts = s_cal_trim_ts;
+    os_mutex_post(&s_snap_mutex);
+
+    os_mutex_pend(&s_cfg_mutex, 0);
+    int rc = t3_nvcal_save(&s_nvcal, mask,
+                           &c_imu, imu_ts,
+                           &c_ripp, ripp_ts,
+                           &c_trim, trim_ts);
+    t3_nvcal_status_t pst = s_nvcal.persisted;
+    os_mutex_post(&s_cfg_mutex);
+    if (rc != 0) {
+        t3_sampler_log_event(T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 1);
+        return -200;
+    }
+    t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "NVCAL_SAVE",
+                         (int32_t)pst.seq, (int32_t)pst.valid_mask);
+    return 0;
+}
+
+static int ops_cal_load(void *ctx)
+{
+    (void)ctx;
+    return sampler_nvcal_load_apply();
+}
+
+static int ops_cal_get_status(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    t3_nvcal_status_t pst;
+    os_mutex_pend(&s_cfg_mutex, 0);
+    pst = s_nvcal.persisted;
+    os_mutex_post(&s_cfg_mutex);
+    return t3_nvcal_format_status(&pst, buf, cap);
+}
+
+static int ops_cal_get_oem(void *ctx, uint8_t *out_valid, t3_oem_cal_t *out_cal)
+{
+    (void)ctx;
+    if (!out_valid || !out_cal) return -200;
+    os_mutex_pend(&s_snap_mutex, 0);
+    *out_valid = s_oem_cal_valid;
+    *out_cal   = s_oem_cal;
+    os_mutex_post(&s_snap_mutex);
     return 0;
 }
 static int ops_popup_show(void *ctx, const char *text, int32_t sec, int32_t vib)
@@ -3024,7 +3205,9 @@ static int ops_diag_get_mem(void *ctx, char *buf, size_t cap)
     mc.sampler_b = (uint32_t)(sizeof(s_snap_mutex) + sizeof(s_snap) + sizeof(s_time) +
                               sizeof(s_vib) + sizeof(s_mic) +
                               sizeof(s_hfast) + sizeof(s_hslow) + sizeof(s_ripple_buf) +
-                              sizeof(s_i2c_stress)) + t3_audio_static_ram_bytes();
+                              sizeof(s_i2c_stress) + sizeof(s_acc_cal) + sizeof(s_ripp_cal) +
+                              sizeof(s_trim_cal) + sizeof(s_oem_cal) + sizeof(s_nvcal)) +
+                   t3_audio_static_ram_bytes();
     mc.ui_b      = t3_ui_static_ram_bytes();
     mc.ble_b     = t3_ble_scpi_static_ram_bytes();
     mc.scpi_b    = t3_scpi_static_ram_bytes();
@@ -3335,6 +3518,13 @@ static const t3_meas_ops_t s_sampler_ops = {
     .acc_cal_set        = ops_acc_cal_set,
     .acc_cal_get        = ops_acc_cal_get,
     .acc_cal_clear      = ops_acc_cal_clear,
+    .ripp_cal_set       = ops_ripp_cal_set,
+    .ripp_cal_get       = ops_ripp_cal_get,
+    .ripp_cal_clear     = ops_ripp_cal_clear,
+    .cal_store          = ops_cal_store,
+    .cal_load           = ops_cal_load,
+    .cal_get_status     = ops_cal_get_status,
+    .cal_get_oem        = ops_cal_get_oem,
     .popup_show         = ops_popup_show,
     .popup_get          = ops_popup_get,
     .popup_clear        = ops_popup_clear,

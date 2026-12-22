@@ -12,6 +12,7 @@
 
 #include "t3_i2c_diag.h"
 #include "t3_att.h"
+#include "t3_nvcal.h"
 #include "t3_popup.h"
 
 #ifdef __cplusplus
@@ -1080,10 +1081,19 @@ typedef struct {
     int  (*att_zero)(void *user_ctx);
     int  (*att_zero_clear)(void *user_ctx);
 
-    /* v0.5.2 P4 6-position SC7A20 accelerometer calibration (RAM-only; preserved across *RST) */
+    /* v0.5.2 P4 6-position SC7A20 accelerometer calibration (preserved across *RST; persisted via CAL:STOR) */
     int  (*acc_cal_set)(void *user_ctx, const t3_att_cal_t *cal);
     int  (*acc_cal_get)(void *user_ctx, t3_att_cal_t *out);
     int  (*acc_cal_clear)(void *user_ctx);
+
+    /* v0.6.0 Phase 2: ripple scope calibration & on-device T3C1 flash calibration */
+    int  (*ripp_cal_set)(void *user_ctx, const t3_ripple_cal_t *cal);
+    int  (*ripp_cal_get)(void *user_ctx, t3_ripple_cal_t *out);
+    int  (*ripp_cal_clear)(void *user_ctx);
+    int  (*cal_store)(void *user_ctx);
+    int  (*cal_load)(void *user_ctx);
+    int  (*cal_get_status)(void *user_ctx, char *buf, size_t cap);
+    int  (*cal_get_oem)(void *user_ctx, uint8_t *out_valid, t3_oem_cal_t *out_cal);
 
     /* v0.5.1 Phase 2d operator popup hooks (DISPlay:TEXT) */
     int  (*popup_show)(void *user_ctx, const char *text, int32_t seconds, int32_t vib_ms);

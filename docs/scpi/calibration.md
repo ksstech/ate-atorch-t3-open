@@ -22,7 +22,7 @@
   - `rec + 40` (`+8`): `v_offset` (`float` in **V**, e.g. `+0.0080..+0.0097 V`) — added to `VBUS` in stock `V2.0.4`; in `v0.5.2`, parsed and logged at boot in `OEM_CAL` but **not** applied to `VBUS` (`s_v_offset_uv = 0`, confirmed by §6.2 stock `V2.0.4` comparison showing stock itself reads `~+10 mV` high due to this factory bias, while omitting it keeps `VBUS` within `<= 2.1 mV` of the reference across `5–12 V`)
   - `rec + 44` (`+12`): `i_zero` (`float` in **A**, `0.000500 A` = `1 LSB` on tested units) — subtracted from unsigned `|raw_i|` in stock `V2.0.4`
   - *(Note: up to `v0.5.1`, `t3_bsp_read_oem_cal()` misread `rec + 40` (`v_offset` in V) as `i_zero_a`, introducing an ~`8–10 mA` boot current offset until `SENSe:CURRent:ZERO` was run; fixed in `v0.5.2`.)*
-- **Safety invariant:** Custom firmware **never writes** to `0x138000..0x1FFFFF` (VM, BTIF, EXIF, `key_mac`, or OEM FlashDB calibration).
+- **Flash protection invariant:** Factory OEM FlashDB `KV00` (`0x1F4000..0x1FDFFF`), bootloader (`< 0x005000`), and factory Bluetooth MAC (`0x1FF000..0x1FFFFF`) are **permanently read-only** (inspectable via `CALibration:OEM?`). In `v0.6.0+`, user calibration (`SENSe:ACCel:CALibration`, `SENSe:RIPPle:CALibration`) is persisted separately via `CALibration:STORe` into dedicated append-only `128 B` `T3C1` ping-pong sectors at `0x1F0000..0x1F1FFF` + `0x1FE000` survival vault (restorable to virgin `0xFF` anytime via `scripts/t3_restore_stock.py`).
 - **Runtime zeroing:** `SENSe:CURRent:ZERO` (SCPI) or UI `[ZERO]` captures the current raw shunt reading into RAM `s_i_zero_ua` so no-load current reads `0.0000 A` (clears the T3's own VBUS buck self-draw at the active voltage — `0.25–0.42 W` measured on `v0.2.2` at 85% backlight; `v0.5.0+` runs the backlight at 100% pure DC and draws slightly more, so always run `SENSe:CURRent:ZERO`).
 - **Sign convention (`0.2.3+`):** `raw_shunt` is negated in `t3_sampler.c` so physical forward flow (**Top USB-C IN → Bottom USB-C OUT**) reports **positive `+A`** and drives the top-bar arrow **green `↓`** (pointing toward Bottom OUT, rotated automatically with screen orientation).
 
@@ -240,7 +240,8 @@ Measured on the Orange T3 (`0.5.2-scpi`, `[HID]` unplugged, powered from Top USB
 | **Live Verify 3 (`90°` buttons up, hand-held)** | `(+1000.1, +23.6, +79.9)` | **`1003.5`** | **`+0.35%`** | `85.43°` (hand tilt to tap screen) / `0.20°` norm equiv. |
 
 - **Summary:** Applying the 6-pose calibration cuts accelerometer `|g|` error by **~23×** (from `-82.5..+79.3 mg` uncalibrated down to **`0.0..+3.5 mg`**, `<= 0.35%`, equivalent to **`<= 0.20°` intrinsic sensor error** across `0°..90°`), achieving **`0.366°` (`< 0.5°`)** on the flat front screen glass. Larger angles on free-hand vertical taps (`~4.6–4.9°`) and rear-case flat placement (`~1.2–1.5°`) reflect operator/housing tilt rather than sensor bias (confirmed by `|g| = 1001.8–1003.5 mg` throughout).
-- **Pi Gateway Auto-Reload (`/etc/t3-ble-gateway.conf`):** Because T3 calibration is RAM-only (zero flash writes `>= 0x138000`), add the unit's coefficients under `[imu_cal]` in `/etc/t3-ble-gateway.conf` (each gateway instance targets a single meter via `[gateway] mac = ...`):
+- **On-Device `T3C1` Flash Persistence (`v0.6.0+`, Recommended):** Run **`CALibration:STORe`** once after `SENSe:ACCel:CALibration` (and optional `SENSe:RIPPle:CALibration`) to persist the unit's calibration directly in on-device NOR flash (`0x1F0000..0x1F1FFF` A/B ping-pong + `0x1FE000` survival vault, auto-loaded on every boot and verifiable via `CALibration:STATus?`).
+- **Legacy Pi Gateway Auto-Reload (`/etc/t3-ble-gateway.conf`, `v0.5.2`–`v0.5.3`):** On `v0.5.x` units without on-device `T3C1` storage, `[imu_cal]` in `/etc/t3-ble-gateway.conf` can push RAM coefficients on BLE connect:
   ```ini
   [imu_cal]
   enabled = true
@@ -250,4 +251,21 @@ Measured on the Orange T3 (`0.5.2-scpi`, `[HID]` unplugged, powered from Top USB
   gx = 1.0008
   gy = 1.0022
   gz = 1.0018
+  ```
+
+---
+
+## 8. `v0.6.0` On-Device `T3C1` Flash Calibration & Ripple Calibration Reference
+
+- **Storage Architecture (`firmware/core/t3_nvcal.{h,c}`):**
+  - Shrinking `app_area_head[2]` (`VM`) to `32 KiB` (`0x138000..0x13FFFF`, matching SDK `TCFG_VM_SIZE = 32` via `scripts/patch_slot_header.py`) dedicates `0x1F0000..0x1F1FFF` (`2 × 4 KiB` A/B ping-pong sectors) and `0x1FE000..0x1FEFFF` (`4 KiB` survival vault mirror) to fixed **`128 B` `T3C1` IEEE CRC-32 records** (`32` append-only saves per sector before an alternate-sector erase).
+  - Writes commit payload bytes `0..123` first and trailing `crc32` (`124..127`) last, followed by a full `128 B` uncached `tzflash_origin_read` readback check. BSP flash hooks hard-reject any read, write, or erase outside `[0x1F0000..0x1F1FFF]` and `[0x1FE000..0x1FEFFF]`.
+- **SCPI Workflow:**
+  ```text
+  SYSTem:TIME:EPOCH 1734868800.000
+  SENSe:ACCel:CALibration 23.08,-2.17,81.08,1.0008,1.0022,1.0018
+  SENSe:RIPPle:CALibration 1.0000,0.00
+  CALibration:STORe
+  CALibration:STATus?
+  CALibration:OEM?
   ```

@@ -13,7 +13,7 @@ Turns an inexpensive USB-C power meter into a **bench-grade, SCPI-99 / IEEE 488.
 ---
 
 ## Key Features
-- **Native IEEE 488.2 / SCPI-99 over BLE (NUS):** Powered by [`ksstech/scpi`](https://github.com/ksstech/scpi) (`*IDN?`, `*RST`, `*TST?`, `MEAS:VOLT?`, `MEAS:CURR?`, `MEAS:POW?`, `MEAS:RES?`, `MEAS:VOLT:RIPP?`, `MEAS:FREQ:RIPP?`, `MEAS:PRES?`, `MEAS:ALT?`, `MEAS:ORI?`, `MEAS:VIB:*`, `MEAS:MIC:*`, `FETCh?`, `SENS:CURR:ZERO`, `SENS:CURR:DEAD`, `SENS:AVER:COUN`, `SENS:AVER:CTIM`, `SENS:SAMP:RATE`, `SENS:ACC:CAL`, `SYST:INF:URL?`, `SYST:LOCK`, `SYST:DIAG`, `SYST:DEB:LEV`, `DISP:HOME`, `DISP:ROT`, `DISP:TEXT`, etc.).
+- **Native IEEE 488.2 / SCPI-99 over BLE (NUS):** Powered by [`ksstech/scpi`](https://github.com/ksstech/scpi) (`*IDN?`, `*RST`, `*TST?`, `MEAS:VOLT?`, `MEAS:CURR?`, `MEAS:POW?`, `MEAS:RES?`, `MEAS:VOLT:RIPP?`, `MEAS:FREQ:RIPP?`, `MEAS:PRES?`, `MEAS:ALT?`, `MEAS:ORI?`, `MEAS:VIB:*`, `MEAS:MIC:*`, `FETCh?`, `SENS:CURR:ZERO`, `SENS:CURR:DEAD`, `SENS:AVER:COUN`, `SENS:AVER:CTIM`, `SENS:SAMP:RATE`, `SENS:ACC:CAL`, `SENS:RIPP:CAL`, `CAL:STOR`, `CAL:LOAD`, `CAL:STAT?`, `CAL:OEM?`, `SYST:INF:URL?`, `SYST:LOCK`, `SYST:DIAG`, `SYST:DEB:LEV`, `DISP:HOME`, `DISP:ROT`, `DISP:TEXT`, etc.).
 - **Clean BLE NUS Radio & Full Hardware Recovery:** Exposes solely the 128-bit BLE Nordic UART Service (`6E400001..0005`, legacy unauthenticated ATorch `0xFFE0` binary GATT service removed in `v0.6.0`), while keeping the USB EP0 live-log / UBOOT hook (`0483:5B50` on running custom firmware — base `0x5750` + SDK HID class offset in `user_setup.c`; stock APP / HID-IAP uses `0483:5750`), MAC-verified full stock restore (`scripts/t3_restore_stock.py`), and UBOOT / HID-IAP recovery paths intact.
 - **10–500 Hz Dedicated Sensor Sampler (`100 Hz` Default):** Built-in uC/OS-II `t3_sampler` task polls `INA226` over `HW_IIC_0` @ 400 kHz at `10..500 Hz` (`SENS:SAMP:RATE`, tickless `1 ms` `usr_timer` pacing above `100 Hz`, default `100 Hz` / `CONFIG=0x4327` / `AVG=4` / `CTIM=1100 µs`; configurable hysteretic current dead-band `SENS:CURR:DEAD` and gated-absolute `Ah`/`Wh` integration using `jiffies_usec()` `dt`) with read-only OEM factory `KV00` calibration (`<= 0.10%` V, `0.022%` I gain slope after zeroing across `5–20 V` vs ALIENTEK EL15; run `SENS:CURR:ZERO` at the operating rail to null the T3's self-draw — `~21–50 mA` across `20–5 V` at `85%` backlight, `~35–60 mA` @ `5 V` at `v0.5.0+` `100%` DC backlight; see [technical notes](docs/hardware/ac707n-br35-technical-notes.md) §6.1).
 - **Direct ST7789V Multilevel Instrument UI (Zero LVGL, 48 MHz DBI):**
@@ -67,7 +67,7 @@ Turns an inexpensive USB-C power meter into a **bench-grade, SCPI-99 / IEEE 488.
 ```bash
 git clone --recursive https://github.com/ksstech/ate-atorch-t3-open.git
 cd ate-atorch-t3-open
-make -C tests/host test   # 936 C assertions + 22 gateway + 8 UBOOT script tests (test-all: + ASan/UBSan)
+make -C tests/host test   # 984 C assertions + 22 gateway + 9 UBOOT script tests (test-all: + ASan/UBSan)
 # Firmware build needs .ref clone, SDK fetch and a template from your own backup — follow docs/INSTALL.md
 ```
 See **[docs/INSTALL.md](docs/INSTALL.md)** for full backup, SDK fetch, flashing, and Pi gateway setup.

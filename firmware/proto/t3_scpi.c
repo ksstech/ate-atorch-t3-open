@@ -421,7 +421,14 @@ static int fn_meas_volt_ripp_q(scpi_t *x, const scpi_val_t *v, int n)
     t3_meas_snapshot_t snap;
     int err = ensure_ripple(&snap);
     if (err != 0) return err;
-    vScpiReply(x, "%.6f", (double)snap.ripple_vpp_uv / 1e6);
+    uint32_t vpp_uv = snap.ripple_vpp_uv;
+    if (SCPI_OP(ripp_cal_get)) {
+        t3_ripple_cal_t rcal;
+        if (s_ops->ripp_cal_get(s_ops_ctx, &rcal) == 0) {
+            vpp_uv = t3_ripple_cal_apply_uv(vpp_uv, &rcal);
+        }
+    }
+    vScpiReply(x, "%.6f", (double)vpp_uv / 1e6);
     return 0;
 }
 
@@ -1444,6 +1451,78 @@ static int fn_sens_acc_cal_clr(scpi_t *x, const scpi_val_t *v, int n)
     return scpi_call_void_strict(SCPI_OP(acc_cal_clear));
 }
 
+/* v0.6.0 Phase 2: ripple scope calibration & on-device T3C1 flash persistence */
+static int fn_sens_ripp_cal(scpi_t *x, const scpi_val_t *v, int n)
+{
+    if (n < 2) return -109;
+    if (((x->Given >> 2) & 1U) != ((x->Given >> 3) & 1U)) return -109;
+    if (!SCPI_OP(ripp_cal_set)) return -200;
+    uint8_t has_bw = (uint8_t)((x->Given >> 2) & 1U);
+    t3_ripple_cal_t cal;
+    int rc = t3_ripple_cal_set(&cal,
+                               (float)v[0].d,
+                               (float)v[1].d,
+                               has_bw ? (float)v[2].d : 0.0f,
+                               has_bw ? (float)v[3].d : 0.0f);
+    if (rc != 0) return rc;
+    return scpi_norm_rc(s_ops->ripp_cal_set(s_ops_ctx, &cal));
+}
+
+static int fn_sens_ripp_cal_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    if (!SCPI_OP(ripp_cal_get)) return -200;
+    t3_ripple_cal_t cal;
+    int rc = s_ops->ripp_cal_get(s_ops_ctx, &cal);
+    if (rc != 0) return scpi_norm_rc(rc);
+    vScpiReply(x, "%.4f,%.2f,%.1f,%.1f",
+               t3_norm_zero_f((double)cal.vpp_gain, 0.00005),
+               t3_norm_zero_f((double)cal.vpp_off_mv, 0.005),
+               t3_norm_zero_f((double)cal.f_hp_hz, 0.05),
+               t3_norm_zero_f((double)cal.f_lp_hz, 0.05));
+    return 0;
+}
+
+static int fn_sens_ripp_cal_clr(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    return scpi_call_void_strict(SCPI_OP(ripp_cal_clear));
+}
+
+static int fn_cal_store(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    return scpi_call_void_strict(SCPI_OP(cal_store));
+}
+
+static int fn_cal_load(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    return scpi_call_void_strict(SCPI_OP(cal_load));
+}
+
+static int fn_cal_status_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(cal_get_status), 128U);
+}
+
+static int fn_cal_oem_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    if (!SCPI_OP(cal_get_oem)) return -200;
+    uint8_t valid = 0U;
+    t3_oem_cal_t oem;
+    if (s_ops->cal_get_oem(s_ops_ctx, &valid, &oem) != 0) return -200;
+    vScpiReply(x, "VALID=%u,VGAIN=%.6f,IGAIN=%.6f,VOFF_V=%.6f,IZERO_A=%.6f",
+               (unsigned)(valid ? 1U : 0U),
+               t3_norm_zero_f((double)oem.v_gain, 0.5e-6),
+               t3_norm_zero_f((double)oem.i_gain, 0.5e-6),
+               t3_norm_zero_f((double)oem.v_offset_v, 0.5e-6),
+               t3_norm_zero_f((double)oem.i_zero_a, 0.5e-6));
+    return 0;
+}
+
 /* P5: Microphone 3-zone acoustic sentinel (opt-in, default OFF, dBrel) */
 static int fn_sens_mic_state(scpi_t *x, const scpi_val_t *v, int n)
 {
@@ -1770,6 +1849,13 @@ static const scpi_par_t pAccCal[] = {
     { "gz", scpiT_REAL, 0, NULL,  0.850, 1.150, 1.0, NULL },
 };
 
+static const scpi_par_t pRippCal[] = {
+    { "vpp_gain",   scpiT_REAL, 0,          NULL,    0.10,     10.0, 1.0, NULL },
+    { "vpp_off_mv", scpiT_REAL, 0,          NULL,  -100.0,    100.0, 0.0, NULL },
+    { "f_hp_hz",    scpiT_REAL, scpiPF_OPT, NULL,     0.0,   5000.0, 0.0, NULL },
+    { "f_lp_hz",    scpiT_REAL, scpiPF_OPT, NULL,     0.0, 500000.0, 0.0, NULL },
+};
+
 static const scpi_par_t pRotMode[] = {
     { "mode", scpiT_STR, 0, NULL, 0, 0, 0, NULL }
 };
@@ -1940,8 +2026,14 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "MEASure:ORIentation:STATe",     0, NULL,      0, NULL,              NULL, 0, fn_meas_ori_stat_q,  "attitude state: TRACK|LEVEL|MOTION|NOIMU,REL0|1" },
     { "SENSe:ORIentation:ZERO",        0, NULL,      0, fn_sens_ori_zero,  NULL, 0, NULL,                "capture volatile orientation tare (REL1; cleared on *RST)" },
     { "SENSe:ORIentation:ZERO:CLEar",  0, NULL,      0, fn_sens_ori_zero_clear, NULL, 0, NULL,           "clear volatile orientation tare (REL0)" },
-    { "SENSe:ACCel:CALibration",       0, pAccCal,   6, fn_sens_acc_cal,   NULL, 0, fn_sens_acc_cal_q,    "6-pos SC7A20 cal ox,oy,oz(mg),gx,gy,gz (RAM-only, survives *RST)" },
+    { "SENSe:ACCel:CALibration",       0, pAccCal,   6, fn_sens_acc_cal,   NULL, 0, fn_sens_acc_cal_q,    "6-pos SC7A20 cal ox,oy,oz(mg),gx,gy,gz (survives *RST; persist via CAL:STOR)" },
     { "SENSe:ACCel:CALibration:CLEar", 0, NULL,      0, fn_sens_acc_cal_clr, NULL, 0, NULL,               "reset SC7A20 cal to 0,0,0,1,1,1" },
+    { "SENSe:RIPPle:CALibration",      0, pRippCal,  4, fn_sens_ripp_cal,  NULL, 0, fn_sens_ripp_cal_q,   "ripple Vpp cal gain,off_mv[,f_hp_hz,f_lp_hz] (survives *RST; persist via CAL:STOR)" },
+    { "SENSe:RIPPle:CALibration:CLEar",0, NULL,      0, fn_sens_ripp_cal_clr, NULL, 0, NULL,              "reset ripple Vpp cal to 1.0000,0.00,0.0,0.0" },
+    { "CALibration:STORe",             0, NULL,      0, fn_cal_store,      NULL, 0, NULL,                 "persist active RAM calibration to T3C1 on-device flash + vault" },
+    { "CALibration:LOAD",              0, NULL,      0, fn_cal_load,       NULL, 0, NULL,                 "reload saved T3C1 flash calibration into active RAM (or identity if blank)" },
+    { "CALibration:STATus",            0, NULL,      0, NULL,              NULL, 0, fn_cal_status_q,      "persisted T3C1 flash cal status: VALID,SEQ,MASK,SRC,IMU_TS,RIPP_TS,TRIM_TS" },
+    { "CALibration:OEM",               0, NULL,      0, NULL,              NULL, 0, fn_cal_oem_q,         "read-only factory KV00 INA226 cal: VALID,VGAIN,IGAIN,VOFF_V,IZERO_A" },
     { "SENSe:MICrophone:STATe",        0, pOnOff,    1, fn_sens_mic_state, NULL, 0, fn_sens_mic_state_q, "microphone 3-zone acoustic sentinel ON|OFF|1|0 (opt-in, not persisted)" },
     { "SENSe:MICrophone:GAIN",         0, pMicInt,   1, fn_sens_mic_gain,  NULL, 0, fn_sens_mic_gain_q,  "microphone analog PGA gain 0..5 (ADA_CON1[26:24])" },
     { "SENSe:MICrophone:SRATe",        0, pMicInt,   1, fn_sens_mic_srate, NULL, 0, fn_sens_mic_srate_q, "microphone ADC sample rate Hz (8000..48000)" },

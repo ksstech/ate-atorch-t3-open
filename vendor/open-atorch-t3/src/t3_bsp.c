@@ -21,6 +21,8 @@
  *              clean 0..105 dBrel range).
  *   - v0.4 P6: add SC7A20 +/-2/4/8/16 g full-scale CTRL_REG4 control + binary mg scaling
  *              and runtime BR35 mic analog PGA gain (0..5, ADA_CON1[26:24]) + reg readback.
+ *   - v0.6 P2: add task-context and address-bounded T3C1 NOR flash read/write/erase hooks
+ *              (0x1F0000..0x1F1FFF & 0x1FE000..0x1FEFFF, ble_busy_wait_idle + tzflash_origin_read).
  */
 #include "app_config.h"
 #include "system/includes.h"
@@ -1549,6 +1551,57 @@ int t3_bsp_read_oem_cal(t3_oem_cal_t *out)
     }
     if (out) *out = best;
     return 0;
+}
+
+/* --- Bounded On-Device T3C1 Calibration NOR Flash Hooks (0x1F0000..0x1F1FFF & 0x1FE000..0x1FEFFF) --- */
+
+extern void ble_busy_wait_idle(u8 type);
+
+static int nvcal_check_task_and_range(u32 addr, u32 len)
+{
+    if (cpu_in_irq() || cpu_irq_disabled()) {
+        return -1;
+    }
+    if (len == 0U || len > 4096U) {
+        return -1;
+    }
+    if (addr >= 0x001F0000U && addr <= (0x001F2000U - len)) {
+        return 0;
+    }
+    if (addr >= 0x001FE000U && addr <= (0x001FF000U - len)) {
+        return 0;
+    }
+    return -1;
+}
+
+int t3_bsp_nvcal_read(u32 addr, u8 *buf, u32 len)
+{
+    if (!buf || nvcal_check_task_and_range(addr, len) != 0) {
+        return -1;
+    }
+    /* tzflash_origin_read calls sfc_drop_cache before XIP memcpy (verified in sdk.lst @ 0xc0684a4). */
+    return (tzflash_origin_read(buf, addr, len) == (int)len) ? 0 : -1;
+}
+
+int t3_bsp_nvcal_write(u32 addr, const u8 *buf, u32 len)
+{
+    if (!buf || nvcal_check_task_and_range(addr, len) != 0) {
+        return -1;
+    }
+    return (tzflash_write(buf, len, addr) == (int)len) ? 0 : -1;
+}
+
+int t3_bsp_nvcal_erase_4k(u32 addr)
+{
+    if (cpu_in_irq() || cpu_irq_disabled()) {
+        return -1;
+    }
+    if (addr != 0x001F0000U && addr != 0x001F1000U && addr != 0x001FE000U) {
+        return -1;
+    }
+    /* Wait for BLE radio idle before ~30-50 ms IRQ-disabled 4 KiB sector erase (bt.c @ 0xc06712c). */
+    ble_busy_wait_idle(0);
+    return (tzflash_ioctl(IOCTL_ERASE_SECTOR, addr) == 0) ? 0 : -1;
 }
 
 /* --- On-Demand Internal Audio ADC (dB Meter & 16-Band Spectrum) --- */

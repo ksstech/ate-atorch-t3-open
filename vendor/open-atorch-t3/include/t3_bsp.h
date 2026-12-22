@@ -4,7 +4,8 @@
  * Modifications Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
  * Modified 2026-12 by ate-atorch-t3-open (GPLv3 s.5a): added HW_IIC_0 bus control,
  * 400 Hz SC7A20 FIFO & full-scale range, BR35 mic ADC PGA/DCC/rate, motor blanking,
- * gated diagnostic API declarations, and removed legacy 0xFFE0 BLE prototypes.
+ * gated diagnostic API declarations, bounded T3C1 nvcal NOR flash hooks, and removed
+ * legacy 0xFFE0 BLE prototypes.
  */
 #ifndef T3_BSP_H
 #define T3_BSP_H
@@ -78,6 +79,9 @@ int  t3_bsp_read_ntc_deci_c(s16 *temp_deci_c);
 int  t3_bsp_capture_ripple(u16 *samples_mv, u16 count, u32 *vpp_mv, u32 *freq_hz);
 #include "t3_meas.h"
 int  t3_bsp_read_oem_cal(t3_oem_cal_t *out);
+int  t3_bsp_nvcal_read(u32 addr, u8 *buf, u32 len);
+int  t3_bsp_nvcal_write(u32 addr, const u8 *buf, u32 len);
+int  t3_bsp_nvcal_erase_4k(u32 addr);
 int  t3_bsp_audio_start(void);
 void t3_bsp_audio_stop(void);
 int  t3_bsp_audio_is_running(void);

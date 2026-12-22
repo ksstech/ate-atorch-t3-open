@@ -33,6 +33,7 @@ SCPI_SRCS = \
 	../../firmware/core/t3_fft.c \
 	../../firmware/core/t3_audio_cap.c \
 	../../firmware/core/t3_att.c \
+	../../firmware/core/t3_nvcal.c \
 	../../firmware/core/t3_popup.c \
 	../../firmware/proto/t3_scpi.c \
 	../../firmware/transport/t3_rx_ring.c \

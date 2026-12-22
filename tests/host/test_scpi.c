@@ -23,6 +23,121 @@
 #include "t3_mem_diag.h"
 #include "t3_gfx_strip.h"
 #include "t3_att.h"
+#include "t3_nvcal.h"
+
+/* Realistic 1 -> 0 NOR flash simulator covering ONLY:
+ *   - Sector A: 0x1F0000..0x1F0FFF (4 KiB)
+ *   - Sector B: 0x1F1000..0x1F1FFF (4 KiB)
+ *   - Vault:    0x1FE000..0x1FEFFF (4 KiB)
+ * Rejects any read/write/erase outside those bounds; writes perform flash[i] &= src[i]. */
+typedef struct {
+    uint8_t  sec_a[T3_NVCAL_SECTOR_BYTES];
+    uint8_t  sec_b[T3_NVCAL_SECTOR_BYTES];
+    uint8_t  sec_v[T3_NVCAL_SECTOR_BYTES];
+    uint32_t read_calls;
+    uint32_t write_calls;
+    uint32_t erase_calls;
+    uint32_t erase_a_calls;
+    uint32_t erase_b_calls;
+    uint32_t erase_v_calls;
+    uint32_t oob_rejects;
+    int      fail_write_after; /* -1 = off; >= 0 = fail once write_calls reaches limit */
+    int      fail_read;
+    int      fail_erase;
+} nor_sim_t;
+
+static void nor_sim_init(nor_sim_t *sim)
+{
+    memset(sim, 0, sizeof(*sim));
+    memset(sim->sec_a, 0xFF, sizeof(sim->sec_a));
+    memset(sim->sec_b, 0xFF, sizeof(sim->sec_b));
+    memset(sim->sec_v, 0xFF, sizeof(sim->sec_v));
+    sim->fail_write_after = -1;
+}
+
+static uint8_t *nor_sim_map_byte(nor_sim_t *sim, uint32_t addr)
+{
+    if (addr >= T3_NVCAL_ADDR_A && addr < T3_NVCAL_ADDR_B) {
+        return &sim->sec_a[addr - T3_NVCAL_ADDR_A];
+    }
+    if (addr >= T3_NVCAL_ADDR_B && addr < T3_NVCAL_ADDR_AB_END) {
+        return &sim->sec_b[addr - T3_NVCAL_ADDR_B];
+    }
+    if (addr >= T3_NVCAL_ADDR_VAULT && addr < T3_NVCAL_ADDR_VAULT_END) {
+        return &sim->sec_v[addr - T3_NVCAL_ADDR_VAULT];
+    }
+    return NULL;
+}
+
+static int nor_sim_read_cb(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len)
+{
+    nor_sim_t *sim = (nor_sim_t *)ctx;
+    if (!sim || !buf || !t3_nvcal_range_valid(addr, len)) {
+        if (sim) sim->oob_rejects++;
+        return -1;
+    }
+    if (sim->fail_read) return -1;
+    for (uint32_t i = 0U; i < len; i++) {
+        uint8_t *p = nor_sim_map_byte(sim, addr + i);
+        if (!p) {
+            sim->oob_rejects++;
+            return -1;
+        }
+        buf[i] = *p;
+    }
+    sim->read_calls++;
+    return 0;
+}
+
+static int nor_sim_write_cb(void *ctx, uint32_t addr, const uint8_t *buf, uint32_t len)
+{
+    nor_sim_t *sim = (nor_sim_t *)ctx;
+    if (!sim || !buf || !t3_nvcal_range_valid(addr, len)) {
+        if (sim) sim->oob_rejects++;
+        return -1;
+    }
+    if (sim->fail_write_after >= 0 && (int)sim->write_calls >= sim->fail_write_after) {
+        return -1;
+    }
+    for (uint32_t i = 0U; i < len; i++) {
+        uint8_t *p = nor_sim_map_byte(sim, addr + i);
+        if (!p) {
+            sim->oob_rejects++;
+            return -1;
+        }
+        *p = (uint8_t)(*p & buf[i]); /* strict 1 -> 0 NOR flash bit-AND */
+    }
+    sim->write_calls++;
+    return 0;
+}
+
+static int nor_sim_erase_4k_cb(void *ctx, uint32_t addr)
+{
+    nor_sim_t *sim = (nor_sim_t *)ctx;
+    if (!sim || !t3_nvcal_erase_addr_valid(addr)) {
+        if (sim) sim->oob_rejects++;
+        return -1;
+    }
+    if (sim->fail_erase) return -1;
+    if (addr == T3_NVCAL_ADDR_A) {
+        memset(sim->sec_a, 0xFF, sizeof(sim->sec_a));
+        sim->erase_a_calls++;
+    } else if (addr == T3_NVCAL_ADDR_B) {
+        memset(sim->sec_b, 0xFF, sizeof(sim->sec_b));
+        sim->erase_b_calls++;
+    } else {
+        memset(sim->sec_v, 0xFF, sizeof(sim->sec_v));
+        sim->erase_v_calls++;
+    }
+    sim->erase_calls++;
+    return 0;
+}
+
+static const t3_nvcal_ops_t k_nor_sim_ops = {
+    .read     = nor_sim_read_cb,
+    .write    = nor_sim_write_cb,
+    .erase_4k = nor_sim_erase_4k_cb,
+};
 
 typedef struct {
     t3_meas_snapshot_t snap;
@@ -59,6 +174,16 @@ typedef struct {
     uint8_t            diag_vib_motor_blank;
     t3_att_state_t     att;
     t3_att_cal_t       acc_cal;
+    t3_ripple_cal_t    ripp_cal;
+    t3_trim_cal_t      trim_cal;
+    t3_oem_cal_t       oem_cal;
+    uint8_t            oem_cal_valid;
+    uint8_t            cal_ram_mask;
+    uint32_t           cal_imu_ts;
+    uint32_t           cal_ripp_ts;
+    uint32_t           cal_trim_ts;
+    nor_sim_t          nor_sim;
+    t3_nvcal_engine_t  nvcal;
     t3_popup_state_t   popup;
     t3_curr_db_t       curr_db;
     uint16_t           ina_vbus_ct_us;
@@ -306,11 +431,21 @@ static int mock_att_zero_clear(void *ctx)
     return 0;
 }
 
+static uint32_t mock_now_epoch_s(mock_state_t *m)
+{
+    uint64_t ts_ms  = 0ULL;
+    uint8_t  synced = 0U;
+    t3_time_now(&m->time_st, m->now_raw_ms, &ts_ms, &synced);
+    return synced ? (uint32_t)(ts_ms / 1000ULL) : 0U;
+}
+
 static int mock_acc_cal_set(void *ctx, const t3_att_cal_t *cal)
 {
     mock_state_t *m = (mock_state_t *)ctx;
     int rc = t3_att_cal_set(&m->acc_cal, cal->ox, cal->oy, cal->oz, cal->gx, cal->gy, cal->gz);
     if (rc != 0) return rc;
+    m->cal_ram_mask |= (uint8_t)T3_NVCAL_MASK_IMU;
+    m->cal_imu_ts    = mock_now_epoch_s(m);
     t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
                   T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_IMU_CAL", 1, 0);
     return 0;
@@ -327,8 +462,94 @@ static int mock_acc_cal_clear(void *ctx)
 {
     mock_state_t *m = (mock_state_t *)ctx;
     t3_att_cal_init(&m->acc_cal);
+    m->cal_ram_mask &= (uint8_t)~T3_NVCAL_MASK_IMU;
+    m->cal_imu_ts    = 0U;
     t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
                   T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_IMU_CAL", 0, 0);
+    return 0;
+}
+
+static int mock_ripp_cal_set(void *ctx, const t3_ripple_cal_t *cal)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    int rc = t3_ripple_cal_set(&m->ripp_cal, cal->vpp_gain, cal->vpp_off_mv,
+                               cal->f_hp_hz, cal->f_lp_hz);
+    if (rc != 0) return rc;
+    m->cal_ram_mask |= (uint8_t)T3_NVCAL_MASK_RIPPLE;
+    m->cal_ripp_ts   = mock_now_epoch_s(m);
+    t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
+                  T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_RIP_CAL", 1, 0);
+    return 0;
+}
+
+static int mock_ripp_cal_get(void *ctx, t3_ripple_cal_t *out)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    *out = m->ripp_cal;
+    return 0;
+}
+
+static int mock_ripp_cal_clear(void *ctx)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    t3_ripple_cal_init(&m->ripp_cal);
+    m->cal_ram_mask &= (uint8_t)~T3_NVCAL_MASK_RIPPLE;
+    m->cal_ripp_ts   = 0U;
+    t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
+                  T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_RIP_CAL", 0, 0);
+    return 0;
+}
+
+static int mock_cal_store(void *ctx)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    int rc = t3_nvcal_save(&m->nvcal, m->cal_ram_mask,
+                           &m->acc_cal, m->cal_imu_ts,
+                           &m->ripp_cal, m->cal_ripp_ts,
+                           &m->trim_cal, m->cal_trim_ts);
+    if (rc != 0) {
+        t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
+                      T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 1);
+        return -200;
+    }
+    t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
+                  T3_EVSEV_INFO, T3_EVSRC_SYS, "NVCAL_SAVE",
+                  (int32_t)m->nvcal.persisted.seq, (int32_t)m->nvcal.persisted.valid_mask);
+    return 0;
+}
+
+static int mock_cal_load(void *ctx)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    int rc = t3_nvcal_load(&m->nvcal, &m->acc_cal, &m->ripp_cal, &m->trim_cal);
+    if (rc != 0) {
+        t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
+                      T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 0);
+        return -200;
+    }
+    m->cal_ram_mask = m->nvcal.persisted.valid ? m->nvcal.persisted.valid_mask : 0U;
+    m->cal_imu_ts   = m->nvcal.persisted.valid ? m->nvcal.persisted.imu_epoch_s : 0U;
+    m->cal_ripp_ts  = m->nvcal.persisted.valid ? m->nvcal.persisted.ripp_epoch_s : 0U;
+    m->cal_trim_ts  = m->nvcal.persisted.valid ? m->nvcal.persisted.trim_epoch_s : 0U;
+    if (m->nvcal.persisted.valid) {
+        t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
+                      T3_EVSEV_INFO, T3_EVSRC_SYS, "NVCAL_LOAD",
+                      (int32_t)m->nvcal.persisted.seq, (int32_t)m->nvcal.persisted.valid_mask);
+    }
+    return 0;
+}
+
+static int mock_cal_get_status(void *ctx, char *buf, size_t cap)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return t3_nvcal_format_status(&m->nvcal.persisted, buf, cap);
+}
+
+static int mock_cal_get_oem(void *ctx, uint8_t *out_valid, t3_oem_cal_t *out_cal)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    *out_valid = m->oem_cal_valid;
+    *out_cal   = m->oem_cal;
     return 0;
 }
 
@@ -1089,6 +1310,13 @@ static const t3_meas_ops_t s_mock_ops = {
     .acc_cal_set        = mock_acc_cal_set,
     .acc_cal_get        = mock_acc_cal_get,
     .acc_cal_clear      = mock_acc_cal_clear,
+    .ripp_cal_set       = mock_ripp_cal_set,
+    .ripp_cal_get       = mock_ripp_cal_get,
+    .ripp_cal_clear     = mock_ripp_cal_clear,
+    .cal_store          = mock_cal_store,
+    .cal_load           = mock_cal_load,
+    .cal_get_status     = mock_cal_get_status,
+    .cal_get_oem        = mock_cal_get_oem,
     .popup_show         = mock_popup_show,
     .popup_get          = mock_popup_get,
     .popup_clear        = mock_popup_clear,
@@ -1206,6 +1434,15 @@ static void init_mock_defaults(mock_state_t *m)
     t3_mic_init(&m->mic);
     t3_att_init(&m->att);
     t3_att_cal_init(&m->acc_cal);
+    t3_ripple_cal_init(&m->ripp_cal);
+    t3_trim_cal_init(&m->trim_cal);
+    m->oem_cal.v_gain     = 0.999085f;
+    m->oem_cal.i_gain     = 0.996016f;
+    m->oem_cal.v_offset_v = 0.009665f;
+    m->oem_cal.i_zero_a   = 0.000500f;
+    m->oem_cal_valid      = 1U;
+    nor_sim_init(&m->nor_sim);
+    t3_nvcal_init(&m->nvcal, &k_nor_sim_ops, &m->nor_sim);
     t3_curr_db_init(&m->curr_db);
     m->ina_vbus_ct_us   = T3_INA_CT_DEF_US;
     m->ina_vshunt_ct_us = T3_INA_CT_DEF_US;
@@ -5648,6 +5885,244 @@ int main(void)
                     "GRAPH_RIPP", 270U, 300U, 4294967295UL, 4294967295UL, 65535U, 1U, 4294967295UL,
                     9999999UL, 9999999UL, 9999999UL, 9999999UL, 1U, 1U, 9999999UL, 9999999UL, 1U);
                 assert(uw > 0 && uw < 192);
+                g_pass++;
+            }
+
+            /* 51 (v0.6.0 Phase 2): Pure-C99 T3C1 (128 B) on-device NOR flash calibration engine,
+             * 1->0 NOR simulator, 32-slot append / A-B ping-pong / torn-write / VAULT survival,
+             * SENSe:RIPPle:CALibration, and CALibration:STORe / LOAD / STATus? / OEM? */
+            {
+                assert(sizeof(t3_nvcal_rec_t) == 128U);
+                g_pass++;
+
+                /* 1. Hard address-bounds guard: reject < 0x1F0000, 0x1F2000..0x1FDFFF, >= 0x1FF000 */
+                nor_sim_t sim;
+                nor_sim_init(&sim);
+                uint8_t dummy[16] = { 0 };
+                assert(!t3_nvcal_range_valid(0x000000U, 16U));
+                assert(!t3_nvcal_range_valid(0x005000U, 128U));
+                assert(!t3_nvcal_range_valid(0x138000U, 128U));
+                assert(!t3_nvcal_range_valid(0x1EFF80U, 128U));
+                assert(!t3_nvcal_range_valid(0x1F1F81U, 128U)); /* crosses 0x1F2000 */
+                assert(!t3_nvcal_range_valid(0x1F2000U, 16U));  /* BTIF */
+                assert(!t3_nvcal_range_valid(0x1F4000U, 16U));  /* OEM DATA KV00 */
+                assert(!t3_nvcal_range_valid(0x1FEFF8U, 16U));  /* crosses 0x1FF000 */
+                assert(!t3_nvcal_range_valid(0x1FF000U, 16U));  /* key_mac */
+                assert(t3_nvcal_range_valid(0x1F0000U, 4096U));
+                assert(t3_nvcal_range_valid(0x1F1000U, 4096U));
+                assert(t3_nvcal_range_valid(0x1FE000U, 4096U));
+                assert(!t3_nvcal_erase_addr_valid(0x138000U));
+                assert(!t3_nvcal_erase_addr_valid(0x1F0080U));
+                assert(!t3_nvcal_erase_addr_valid(0x1F4000U));
+                assert(!t3_nvcal_erase_addr_valid(0x1FF000U));
+                assert(nor_sim_read_cb(&sim, 0x1F4000U, dummy, 16U) == -1);
+                assert(nor_sim_write_cb(&sim, 0x1FF000U, dummy, 16U) == -1);
+                assert(nor_sim_erase_4k_cb(&sim, 0x1F4000U) == -1);
+                assert(sim.oob_rejects == 3U);
+                g_pass++;
+
+                /* Verify strict 1->0 NOR bit-AND behavior in simulator */
+                uint8_t pat_a = 0xAAU, pat_5 = 0x55U, rb1 = 0U;
+                assert(nor_sim_write_cb(&sim, 0x1F0000U, &pat_a, 1U) == 0);
+                assert(nor_sim_read_cb(&sim, 0x1F0000U, &rb1, 1U) == 0 && rb1 == 0xAAU);
+                assert(nor_sim_write_cb(&sim, 0x1F0000U, &pat_5, 1U) == 0);
+                assert(nor_sim_read_cb(&sim, 0x1F0000U, &rb1, 1U) == 0 && rb1 == 0x00U);
+                assert(nor_sim_erase_4k_cb(&sim, 0x1F0000U) == 0);
+                assert(nor_sim_read_cb(&sim, 0x1F0000U, &rb1, 1U) == 0 && rb1 == 0xFFU);
+                g_pass++;
+
+                /* 2. Blank 0xFF boot -> VALID=0,SEQ=0,MASK=0x00,SRC=NONE */
+                nor_sim_init(&sim);
+                t3_nvcal_engine_t eng;
+                t3_nvcal_init(&eng, &k_nor_sim_ops, &sim);
+                t3_att_cal_t    limu;
+                t3_ripple_cal_t lripp;
+                t3_trim_cal_t   ltrim;
+                assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                assert(eng.persisted.valid == 0U && eng.persisted.seq == 0U);
+                char stbuf[128];
+                assert(t3_nvcal_format_status(&eng.persisted, stbuf, sizeof(stbuf)) == 0);
+                assert(strcmp(stbuf, "VALID=0,SEQ=0,MASK=0x00,SRC=NONE,IMU_TS=0,RIPP_TS=0,TRIM_TS=0") == 0);
+                assert(limu.ox == 0.0f && limu.gx == 1.0f);
+                assert(lripp.vpp_gain == 1.0f && lripp.vpp_off_mv == 0.0f);
+                assert(ltrim.v_gain_mul == 1.0f && ltrim.v_off_mv == 0.0f);
+                g_pass++;
+
+                /* 3. 32 sequential append saves in Sector A (0 erases!), 33rd ping-pongs to B,
+                 *    65th erases Sector A and ping-pongs back while preserving monotonic seq */
+                for (uint32_t s = 1U; s <= 32U; s++) {
+                    t3_att_cal_t c_imu = { (float)s, -2.0f, 50.0f, 1.001f, 0.999f, 1.002f };
+                    t3_ripple_cal_t c_rip = { 1.10f + 0.01f * (float)s, -3.5f, 50.0f, 200000.0f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)(T3_NVCAL_MASK_IMU | T3_NVCAL_MASK_RIPPLE),
+                                         &c_imu, 1700000000U + s,
+                                         &c_rip, 1700001000U + s,
+                                         NULL, 0U) == 0);
+                    assert(eng.persisted.valid == 1U);
+                    assert(eng.persisted.seq == s);
+                    assert(eng.persisted.src == (uint8_t)T3_NVCAL_SRC_A);
+                    assert(sim.erase_calls == 0U);
+                }
+                assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                assert(eng.persisted.seq == 32U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_A);
+                assert(fabsf(limu.ox - 32.0f) < 1e-4f);
+                g_pass++;
+
+                /* 33rd save: Sector A full -> ping-pongs to virgin Sector B (0 A/B erases, 1 Vault erase) */
+                {
+                    t3_att_cal_t c_imu = { 33.0f, -2.0f, 50.0f, 1.001f, 0.999f, 1.002f };
+                    t3_ripple_cal_t c_rip = { 1.50f, -4.0f, 60.0f, 250000.0f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)(T3_NVCAL_MASK_IMU | T3_NVCAL_MASK_RIPPLE),
+                                         &c_imu, 1700000033U, &c_rip, 1700001033U, NULL, 0U) == 0);
+                    assert(eng.persisted.seq == 33U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_B);
+                    assert(sim.erase_a_calls == 0U && sim.erase_b_calls == 0U && sim.erase_v_calls == 1U);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                    assert(eng.persisted.seq == 33U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_B);
+                    assert(fabsf(limu.ox - 33.0f) < 1e-4f);
+                }
+                g_pass++;
+
+                /* Saves 34..64 fill Sector B (0 additional erases); 65th save erases Sector A & ping-pongs back */
+                for (uint32_t s = 34U; s <= 64U; s++) {
+                    t3_att_cal_t c_imu = { (float)s, -2.0f, 50.0f, 1.001f, 0.999f, 1.002f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)T3_NVCAL_MASK_IMU,
+                                         &c_imu, 1700000000U + s, NULL, 0U, NULL, 0U) == 0);
+                    assert(eng.persisted.seq == s && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_B);
+                    assert(sim.erase_a_calls == 0U && sim.erase_b_calls == 0U && sim.erase_v_calls == 1U);
+                }
+                {
+                    t3_att_cal_t c_imu = { 65.0f, 1.25f, -12.5f, 1.003f, 0.997f, 1.004f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)T3_NVCAL_MASK_IMU,
+                                         &c_imu, 1700000065U, NULL, 0U, NULL, 0U) == 0);
+                    assert(sim.erase_a_calls == 1U && sim.erase_b_calls == 0U && sim.erase_v_calls == 2U);
+                    assert(eng.persisted.seq == 65U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_A);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                    assert(eng.persisted.seq == 65U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_A);
+                    assert(fabsf(limu.ox - 65.0f) < 1e-4f);
+                }
+                g_pass++;
+
+                /* 4. Simulated mid-write power loss: write 124 B payload, fail before 4 B trailing CRC-32 */
+                sim.fail_write_after = (int)sim.write_calls + 1;
+                {
+                    t3_att_cal_t c_torn = { 99.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)T3_NVCAL_MASK_IMU,
+                                         &c_torn, 1700000099U, NULL, 0U, NULL, 0U) < 0);
+                }
+                sim.fail_write_after = -1;
+                /* Trailing CRC-32 bytes in slot A[1] must still be 0xFF and load falls back to seq=65 */
+                assert(sim.sec_a[128 + 124] == 0xFFU && sim.sec_a[128 + 127] == 0xFFU);
+                assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                assert(eng.persisted.seq == 65U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_A);
+                assert(fabsf(limu.ox - 65.0f) < 1e-4f);
+                /* Next save skips torn slot A[1] and appends cleanly to A[2] with seq=66 (0 erases) */
+                {
+                    t3_att_cal_t c66 = { 66.0f, -5.0f, 40.0f, 1.005f, 0.995f, 1.001f };
+                    t3_ripple_cal_t r66 = { 1.35f, -2.25f, 120.0f, 300000.0f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)(T3_NVCAL_MASK_IMU | T3_NVCAL_MASK_RIPPLE),
+                                         &c66, 1700000066U, &r66, 1700001066U, NULL, 0U) == 0);
+                    assert(eng.persisted.seq == 66U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_A);
+                    assert(sim.erase_a_calls == 1U);
+                }
+                g_pass++;
+
+                /* 5. Corrupt BOTH Sector A and Sector B -> automatic recovery from Survival Vault (0x1FE000) */
+                memset(sim.sec_a, 0x00, sizeof(sim.sec_a));
+                memset(sim.sec_b, 0x00, sizeof(sim.sec_b));
+                assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                assert(eng.persisted.valid == 1U && eng.persisted.seq == 66U);
+                assert(eng.persisted.src == (uint8_t)T3_NVCAL_SRC_VAULT);
+                assert(fabsf(limu.ox - 66.0f) < 1e-4f && fabsf(lripp.vpp_gain - 1.35f) < 1e-4f);
+                /* Subsequent save heals primary A/B cleanly with seq=67 */
+                {
+                    t3_att_cal_t c67 = { 67.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)T3_NVCAL_MASK_IMU,
+                                         &c67, 1700000067U, NULL, 0U, NULL, 0U) == 0);
+                    assert(eng.persisted.seq == 67U && eng.persisted.src == (uint8_t)T3_NVCAL_SRC_B);
+                }
+                g_pass++;
+
+                /* 6. Full SCPI round-trip: CAL:STAT?, CAL:OEM?, SENS:RIPP:CAL, MEAS:VOLT:RIPP?,
+                 *    *RST survival, CAL:STOR, RAM mutation, CAL:LOAD restore, and error codes */
+                nor_sim_init(&mock.nor_sim);
+                t3_nvcal_init(&mock.nvcal, &k_nor_sim_ops, &mock.nor_sim);
+                t3_att_cal_init(&mock.acc_cal);
+                t3_ripple_cal_init(&mock.ripp_cal);
+                t3_trim_cal_init(&mock.trim_cal);
+                mock.cal_ram_mask = 0U;
+                mock.cal_imu_ts = mock.cal_ripp_ts = mock.cal_trim_ts = 0U;
+                t3_evlog_clear(&mock.evlog);
+
+                send_and_expect(&ch, &cap, "CAL:STAT?\n",
+                                "VALID=0,SEQ=0,MASK=0x00,SRC=NONE,IMU_TS=0,RIPP_TS=0,TRIM_TS=0\n");
+                send_and_expect(&ch, &cap, "CAL:OEM?\n",
+                                "VALID=1,VGAIN=0.999085,IGAIN=0.996016,VOFF_V=0.009665,IZERO_A=0.000500\n");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL?\n", "1.0000,0.00,0.0,0.0\n");
+
+                /* Raw ripple = 40.0 mV (40000 uV); apply 2-arg & 4-arg SENS:RIPP:CAL */
+                mock.snap.ripple_valid  = 1U;
+                mock.snap.ripple_vpp_uv = 40000U;
+                send_and_expect(&ch, &cap, "MEAS:VOLT:RIPP?\n", "0.040000\n");
+                send_and_expect(&ch, &cap, "SYST:TIME:EPOCH 1700000500.000\n", "");
+                t3_evlog_clear(&mock.evlog);
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL 1.25,-5.0\n", "");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL?\n", "1.2500,-5.00,0.0,0.0\n");
+                /* 40.0 * 1.25 - 5.0 = 45.0 mV -> 0.045000 V */
+                send_and_expect(&ch, &cap, "MEAS:VOLT:RIPP?\n", "0.045000\n");
+                /* Clamp non-negative when offset exceeds scaled raw Vpp, and keep 0 raw -> 0 */
+                mock.snap.ripple_vpp_uv = 2000U; /* 2.0 * 1.25 - 5.0 = -2.5 -> 0.000000 */
+                send_and_expect(&ch, &cap, "MEAS:VOLT:RIPP?\n", "0.000000\n");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL 1.5000,10.00,100.0,250000.0\n", "");
+                mock.snap.ripple_vpp_uv = 0U; /* raw 0 stays 0 even with +10 mV offset */
+                send_and_expect(&ch, &cap, "MEAS:VOLT:RIPP?\n", "0.000000\n");
+                mock.snap.ripple_vpp_uv = 40000U; /* 40 * 1.5 + 10 = 70 mV */
+                send_and_expect(&ch, &cap, "MEAS:VOLT:RIPP?\n", "0.070000\n");
+
+                /* Set 6-pose IMU cal and verify both survive *RST */
+                send_and_expect(&ch, &cap, "SENS:ACC:CAL 23.08,-2.17,81.08,1.0008,1.0022,1.0018\n", "");
+                send_and_expect(&ch, &cap, "*RST\n", "");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL?\n", "1.5000,10.00,100.0,250000.0\n");
+                send_and_expect(&ch, &cap, "SENS:ACC:CAL?\n", "23.08,-2.17,81.08,1.0008,1.0022,1.0018\n");
+
+                /* Persist to on-device flash via CAL:STOR */
+                t3_evlog_clear(&mock.evlog);
+                send_and_expect(&ch, &cap, "CAL:STOR\n", "");
+                send_and_expect(&ch, &cap, "CAL:STAT?\n",
+                                "VALID=1,SEQ=1,MASK=0x03,SRC=A,IMU_TS=1700000500,RIPP_TS=1700000500,TRIM_TS=0\n");
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                assert(strstr(cap.buf, ",SYS,NVCAL_SAVE,1,3\n") != NULL);
+
+                /* Mutate RAM to identity, then CAL:LOAD restores saved flash values */
+                send_and_expect(&ch, &cap, "SENS:ACC:CAL:CLE\n", "");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL:CLE\n", "");
+                send_and_expect(&ch, &cap, "SENS:ACC:CAL?\n", "0.00,0.00,0.00,1.0000,1.0000,1.0000\n");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL?\n", "1.0000,0.00,0.0,0.0\n");
+                t3_evlog_clear(&mock.evlog);
+                send_and_expect(&ch, &cap, "CAL:LOAD\n", "");
+                send_and_expect(&ch, &cap, "SENS:ACC:CAL?\n", "23.08,-2.17,81.08,1.0008,1.0022,1.0018\n");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL?\n", "1.5000,10.00,100.0,250000.0\n");
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                assert(strstr(cap.buf, ",SYS,NVCAL_LOAD,1,3\n") != NULL);
+
+                /* Out-of-range (-222), 3-arg missing param (-109), non-numeric (-104), flash write error (-200) */
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL 0.05,0\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL 1.0,150.0\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL 1.0,0.0,100.0\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-109,\"Missing parameter\"\n");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL BAD,0\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-104,\"Data type error\"\n");
+
+                mock.nor_sim.fail_write_after = 0;
+                send_and_expect(&ch, &cap, "CAL:STOR\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
+                mock.nor_sim.fail_write_after = -1;
+
+                send_and_expect(&ch, &cap, "SENS:ACC:CAL:CLE\n", "");
+                send_and_expect(&ch, &cap, "SENS:RIPP:CAL:CLE\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
                 g_pass++;
             }
         }
