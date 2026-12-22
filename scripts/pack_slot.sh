@@ -51,4 +51,5 @@ fi
 echo "[pack_slot] Packing ${APP_BIN} ($(sha256sum "${APP_BIN}" | awk '{print $1}'))..."
 mkdir -p "$(dirname "${OUT_SLOT}")"
 python3 "${REF_DIR}/scripts/pack_t3_slot.py" --self-test --template "${TEMPLATE}" --app "${APP_BIN}" --out "${OUT_SLOT}"
+python3 "${REPO_ROOT}/scripts/patch_slot_header.py" --slot "${OUT_SLOT}"
 echo "[pack_slot] Packed slot SHA-256: $(sha256sum "${OUT_SLOT}")"

@@ -34,6 +34,7 @@ uboot_common = _load_script("t3_uboot_common", "t3_uboot_common.py")
 t3_backup = _load_script("t3_backup", "t3_backup.py")
 t3_flash_slot = _load_script("t3_flash_slot", "t3_flash_slot.py")
 t3_restore_stock = _load_script("t3_restore_stock", "t3_restore_stock.py")
+patch_slot_header = _load_script("patch_slot_header", "patch_slot_header.py")
 
 
 def _build_synthetic_2mb_backup(mac6_le: bytes = b"\x01\x00\x00\x00\x00\x02",
@@ -73,9 +74,13 @@ def _build_synthetic_2mb_backup(mac6_le: bytes = b"\x01\x00\x00\x00\x00\x02",
     plain_slot = bytearray(b"\xff" * (0x100 + len(app_payload)))
     plain_slot[0x100 : 0x100 + len(app_payload)] = app_payload
     dcrc1 = t3_restore_stock.crc16_xmodem(app_payload)
-    plain_slot[32:64] = make_entry(dcrc1, 0x100, len(app_payload), 0x02, 1, b"app.bin")
+    plain_slot[32:64] = make_entry(dcrc1, 0x100, len(app_payload), 0x82, 0, b"app.bin")
+    plain_slot[64:96] = make_entry(0xFFFF, 0x00138000, 0x000BA000, 0x12, 0, b"VM")
+    plain_slot[96:128] = make_entry(0xFFFF, 0x00000000, 0x00138000, 0x92, 0, b"PRCT")
+    plain_slot[128:160] = make_entry(0xFFFF, 0x001F2000, 0x00001000, 0x92, 0, b"BTIF")
+    plain_slot[160:192] = make_entry(0xFFFF, 0x001F3000, 0x00001000, 0x92, 1, b"EXIF")
     dcrc0 = t3_restore_stock.crc16_xmodem(bytes(plain_slot[0x20 : 0x100 + len(app_payload)]))
-    plain_slot[0:32] = make_entry(dcrc0, 0x0C000100, 0x100 + len(app_payload), 0x07, 0, b"app_area_head")
+    plain_slot[0:32] = make_entry(dcrc0, 0x0C000100, 0x100 + len(app_payload), 0x83, 0, b"app_area_head")
     for rel in range(0, len(plain_slot), 32):
         img[0x5000 + rel : 0x5000 + rel + 32] = t3_restore_stock.jl_lfsr_crypt(
             bytes(plain_slot[rel : rel + 32]), (0x8D07 ^ (rel >> 2)) & 0xFFFF
@@ -355,6 +360,53 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                 )
             self.assertEqual(rc_bad, 6)
             self.assertFalse(any(c[-1] == "reset" for c in bad_rb_cmds))
+
+    def test_patch_slot_header_vm_32k_and_crc_integrity(self) -> None:
+        import struct as st
+
+        full_bkp = _build_synthetic_2mb_backup(app_payload=b"\xa5" * 128)
+        # Extract 4 KiB-padded scrambled slot (0x100 header + 128 B app + OEM res + 0xFF pad)
+        raw_slot = bytes(full_bkp[0x5000 : 0x5000 + 4096])
+
+        with tempfile.TemporaryDirectory() as td:
+            slot_p = pathlib.Path(td) / "packed_slot.bin"
+            slot_p.write_bytes(raw_slot)
+
+            # Before patch: VM length is stock 0x0BA000 (744 KiB)
+            head_pre = patch_slot_header.transform_slot_prefix(slot_p.read_bytes(), 0x100)
+            self.assertEqual(st.unpack_from("<I", head_pre, 64 + 8)[0], 0x000BA000)
+
+            # Patch in-place to default 0x008000 (32 KiB)
+            self.assertEqual(patch_slot_header.main(["--slot", str(slot_p)]), 0)
+            patched = slot_p.read_bytes()
+            self.assertEqual(len(patched), len(raw_slot))
+            # Payload past 0x100 (app.bin + OEM res) must be byte-for-byte untouched
+            self.assertEqual(patched[0x100:], raw_slot[0x100:])
+
+            plain_post = patch_slot_header.transform_slot_prefix(patched, 0x100 + 128)
+            app_len, dcrc0, dcrc1, vm_len = patch_slot_header.verify_plain_header_and_app(plain_post)
+            self.assertEqual(app_len, 128)
+            self.assertEqual(vm_len, 0x00008000)
+            self.assertEqual(dcrc1, patch_slot_header.crc16_xmodem(b"\xa5" * 128))
+            self.assertEqual(dcrc0, patch_slot_header.crc16_xmodem(plain_post[0x20 : 0x100 + 128]))
+
+            # Idempotency: running patch_slot_header a second time produces identical bytes
+            self.assertEqual(patch_slot_header.main(["--slot", str(slot_p)]), 0)
+            self.assertEqual(slot_p.read_bytes(), patched)
+
+            # Corrupt entry[2] name or dcrc1 must fail closed (exit 1)
+            bad_plain = bytearray(plain_post)
+            bad_plain[64 + 16 : 64 + 20] = b"NOPE"
+            hcrc2_bad = patch_slot_header.crc16_xmodem(bad_plain[66:96])
+            st.pack_into("<H", bad_plain, 64, hcrc2_bad)
+            dcrc0_bad = patch_slot_header.crc16_xmodem(bad_plain[0x20 : 0x100 + 128])
+            st.pack_into("<H", bad_plain, 2, dcrc0_bad)
+            st.pack_into("<H", bad_plain, 0, patch_slot_header.crc16_xmodem(bad_plain[2:32]))
+            bad_slot = bytearray(patched)
+            bad_slot[0 : 0x100 + 128] = patch_slot_header.transform_slot_prefix(bad_plain, 0x100 + 128)
+            bad_p = pathlib.Path(td) / "bad_vm_name.bin"
+            bad_p.write_bytes(bad_slot)
+            self.assertEqual(patch_slot_header.main(["--slot", str(bad_p)]), 1)
 
 
 if __name__ == "__main__":
