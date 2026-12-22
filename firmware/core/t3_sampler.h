@@ -114,6 +114,10 @@ void t3_sampler_log_event(uint8_t sev, uint8_t src, const char *tag, int32_t v1,
 int  t3_sampler_evlog_peek(t3_evlog_entry_t *out, t3_evlog_peek_tok_t *tok);
 void t3_sampler_evlog_consume(const t3_evlog_peek_tok_t *tok, uint8_t delivered);
 
+/* v0.6.0 Phase 3: LittleFS boot mount & Priority-4 background flush pump (t3_scpi task) */
+void t3_sampler_fs_boot_init(void);
+void t3_sampler_fs_flush_tick(uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,7 +11,7 @@
 | Command | Response / Action |
 |---|---|
 | `*IDN?` | `ATORCH,T3,<SERIAL>,0.5.3-scpi` — `<SERIAL>` is the Bluetooth MAC as 12 uppercase hex digits, or `000001` if the MAC is all-zero/all-FF. Single unified firmware build (`0.5.3-scpi`). |
-| `*RST` | Device reset (error queue, ESR, ESE, SRE, and STATus enables unchanged). Sets INA226 AVG to `4`, `CTIMe` to `1100,1100`, `DEADband` to `1.00 mA`, and `SAMPling:RATE` to `100 Hz`; performs `SENS:ACC:RES` (Ah, Wh, load runtime, session time, session extrema and peak timestamps, graph history, loop watermark, sampled heap floor; logs `ACC_RESET`); hard-aborts any audio capture and disarms local `REC ARM` (`REC_DISARM`, `v2=2`); sets `SENS:MIC:STAT OFF`; resets `SENS:MIC:SRAT`/`DCC`/`FFT:SIZE`/`FFT:WIND` to `16000`/`8`/`256`/`HANN` (each change logs `CFG_MIC_*`, `v2=0`); clears the orientation tare (`REL0`); closes any `DISPlay:TEXT` popup and resets `ACK=0` (logs `POPUP_CLR`, `v1=1`, only if a popup was open); aborts any active I²C stress, audio bench, or wake probe; re-locks `SYSTem:DIAGnostic` to `0` (`DIAG_MODE`, `v1=0,v2=1` if previously unlocked), clears explicit `SYSTem:LOCK` (`REM_LOCK`, `v1=0,v2=1` if previously locked), clears any advisory popup, and resets `SYSTem:DEBug:LEVel` to `0` (`CFG_DBG_LVL`, `v1=0,v2=1` if non-zero). Unchanged: `SENS:VIB:STAT`/`RANG`/`THR`, `SENS:MIC:GAIN`/`LIM`/`HYST`/`DWEL`, `AUD:CAP:MODE`/`FORM`/`DUR`, `SENS:ACC:CAL` & `SENS:RIPP:CAL` (active RAM + persisted `T3C1` flash), current-zero offset, QNH reference, display rotation, `HOME` layout, wall clock, event log. Failures log `RST_CAP_ERR` / `RST_MIC_ERR`. |
+| `*RST` | Device reset (error queue, ESR, ESE, SRE, and STATus enables unchanged). Sets INA226 AVG to `4`, `CTIMe` to `1100,1100`, `DEADband` to `1.00 mA`, and `SAMPling:RATE` to `100 Hz`; performs `SENS:ACC:RES` (Ah, Wh, load runtime, session time, session extrema and peak timestamps, graph history, loop watermark, sampled heap floor; logs `ACC_RESET`); hard-aborts any audio capture and disarms local `REC ARM` (`REC_DISARM`, `v2=2`); sets `SENS:MIC:STAT OFF`; resets `SENS:MIC:SRAT`/`DCC`/`FFT:SIZE`/`FFT:WIND` to `16000`/`8`/`256`/`HANN` (each change logs `CFG_MIC_*`, `v2=0`); clears the orientation tare (`REL0`); closes any `DISPlay:TEXT` popup and resets `ACK=0` (logs `POPUP_CLR`, `v1=1`, only if a popup was open); aborts any active I²C stress, audio bench, or wake probe; re-locks `SYSTem:DIAGnostic` to `0` (`DIAG_MODE`, `v1=0,v2=1` if previously unlocked), clears explicit `SYSTem:LOCK` (`REM_LOCK`, `v1=0,v2=1` if previously locked), clears any advisory popup, resets `SYSTem:DEBug:LEVel` to `0` (`CFG_DBG_LVL`, `v1=0,v2=1` if non-zero), stops any active `DATA:LOG` session (flushing staged records and logging `LOG_STOP`, `v2=2`), and resets `DATA:LOG:EVENts OFF` (`CFG_LOG_EVT`, `v1=0,v2=1` if previously `ON`). Unchanged: `SENS:VIB:STAT`/`RANG`/`THR`, `SENS:MIC:GAIN`/`LIM`/`HYST`/`DWEL`, `AUD:CAP:MODE`/`FORM`/`DUR`, `DATA:LOG:INTerval`/`MODE`/`MAXSize` and saved `/log/*` files on LittleFS, `SENS:ACC:CAL` & `SENS:RIPP:CAL` (active RAM + persisted `T3C1` flash), current-zero offset, QNH reference, display rotation, `HOME` layout, wall clock, event log. Failures log `RST_CAP_ERR` / `RST_MIC_ERR`. |
 | `*CLS` | Clear error queue, ESR, and OPER/QUES event registers of this channel; ESE/SRE unchanged |
 | `*ESE <n>` / `*ESE?` | Standard Event Status Enable register (`0..255`, `-222` outside; power-on `0` on the BLE channel) |
 | `*ESR?` | Standard Event Status Register (read & clear) |
@@ -162,7 +162,7 @@ Sign convention: positive current (`+A`) = **Top USB-C (IN) → Bottom USB-C (OU
 
 ### Sensor Config Audit & Persistence
 - **Unified write path & audit events:** SCPI and touch UI (`CFG_VIB`, `CFG_MIC`, `CFG_AUD`) write through the same `t3_sampler_*` functions serialized under `s_cfg_mutex`. THR, FFT size/window, limits, hysteresis, and dwell update directly under `s_snap_mutex`. VIB state/range and MIC state/gain/sample-rate/DCC are handed to the `t3_sampler` task with bounded waits (`250 ms` pickup, `400 ms` for `SRATe`, plus `500 ms` max busy-drain) and confirmed by readback (state: software; range/gain/rate/DCC: software and hardware). On mismatch or handoff timeout the command returns `-240` and logs `VIB_HW_ERR`/`MIC_HW_ERR` (`v2 = actual` on mismatch, `-2` = `MIC` rate-restart failure, `-3` = `500 ms` busy-wait timeout, `-4` = cancelled while a prior timed-out op was still busy, `-6` = unstarted pickup timeout when hardware does not already hold the requested value). If pickup timed out (`CANCELLED`) while hardware already holds the requested value, the command returns `0` and logs `CFG_*`. If a timed-out op later finishes in `t3_sampler`, the sampler logs a late-completion audit event: `CFG_*` with `v2 = src | 0x80` (`128` SCPI, `129` UI) on late apply, or `VIB_HW_ERR`/`MIC_HW_ERR` with `v2 = -5` on late failure. On normal success a `SYS` event is logged — `CFG_VIB_EN`, `CFG_VIB_RNG`, `CFG_VIB_THR`, `CFG_MIC_EN`, `CFG_MIC_GN`, `CFG_MIC_SR`, `CFG_MIC_DC`, `CFG_MIC_FS`, `CFG_MIC_FW`, `CFG_MIC_LO`, `CFG_MIC_HI`, `CFG_MIC_HY`, `CFG_MIC_DW` — with `v1 = confirmed value` and `v2 = 0` (SCPI/`*RST`) or `1` (UI). A range change that clamps THR also logs `CFG_VIB_THR`.
-- **Persistence:** All vibration, microphone, and audio-capture settings (`STATe`, `RANGe`, `THReshold`, `GAIN`, `SRATe`, `DCC`, `FFT:*`, `LOW`, `HIGH`, `HYST`, `DWELl`, `REC ARM`, `AUD:CAP:*`) are **RAM-only / session-volatile**. On-device flash writes are restricted strictly to `CALibration:STORe` (`T3C1` sectors `0x1F0000..0x1F1FFF` and `0x1FE000..0x1FEFFF`; OEM factory `0x1F4000..0x1FDFFF` and `0x1FF000..0x1FFFFF` `key_mac` are permanently read-only). The microphone always boots `OFF`, resets `OFF` on `*RST`, and is never persisted.
+- **Persistence:** All vibration, microphone, and audio-capture settings (`STATe`, `RANGe`, `THReshold`, `GAIN`, `SRATe`, `DCC`, `FFT:*`, `LOW`, `HIGH`, `HYST`, `DWELl`, `REC ARM`, `AUD:CAP:*`) are **RAM-only / session-volatile**. On-device flash writes are restricted strictly to `704 KiB` LittleFS (`0x140000..0x1EFFFF`, `MMEMory:*` / `DATA:LOG:*`) and `CALibration:STORe` (`T3C1` sectors `0x1F0000..0x1F1FFF` and `0x1FE000..0x1FEFFF`; OEM factory `0x1F4000..0x1FDFFF` and `0x1FF000..0x1FFFFF` `key_mac` are permanently read-only). The microphone always boots `OFF`, resets `OFF` on `*RST`, and is never persisted.
 
 ---
 
@@ -178,6 +178,31 @@ Audio capture streams mic audio over dedicated BLE Notify characteristic **`6E40
 | `AUDio:CAPture:STARt` | — | Start audio capture; requires `SENS:MIC:STAT ON`, local `REC ARM` active (`CFG_AUD` touch only; auto-disarms on boot, BLE disconnect, `*RST`, or 30 min timeout), `6E400005` CCCD subscribed, `MTU - 3 >= 238`, runtime free heap `>= need + 32 KiB`, and (in `STREAM` mode) rate/codec `<= 14,000 B/s` (`8..24 kHz ADPCM`; `32–48 kHz` and `PCM16` use `ONESHOT`). Errors: `-221` not armed / MIC OFF / CCCD off / MTU too small / stream ceiling / already active, `-222` `ONESHOT` buffer `> 53,248 B` at current rate/codec/duration, `-200` low heap or allocation failure. Shows bright red `REC` badge, fires 150 ms blanked haptic pulse, logs `AUDCAP_STRT`. `STREAM` stops itself after `300 s`. Locks `SENS:MIC:SRAT`/`FFT:SIZE`/`GAIN`/`STAT OFF` and `AUD:CAP:MODE`/`FORM`/`DUR` (`-221`) until `IDLE`; `DCC`, `FFT:WIND`, limits, hysteresis, and dwell stay writable. |
 | `AUDio:CAPture:STOP` | — | Stop active capture/transfer cleanly: in `REC`, finishes and sends `END`; in `ONESHOT SENDING`, cuts remaining payload and emits `END\|ABORT` (2 s hard-abort fallback deadline); in `STREAM SENDING`, flushes queued trailer (2 s deadline); logs `AUDCAP_STOP` and returns to `IDLE` |
 | `AUDio:CAPture:STATus?` | CSV (10 fields) | `STATE,MODE,CODEC,RATE,ARM,ARM_REM_S,BYTES,SAMPLES,DROPS,XFER_MS` (`STATE` = `IDLE\|REC\|SENDING`) |
+
+---
+
+## 4a2. Mass Memory & Standalone Flash Logger Commands (`MMEMory` & `DATA:LOG`)
+
+`v0.6.0` mounts a zero-heap (`-DLFS_NO_MALLOC`), wear-leveled **`704 KiB` LittleFS (`v2.11.3`) partition** across `0x140000..0x1EFFFF` (`176 × 4,096 B` blocks). At boot, `t3_scpi` mounts the partition automatically; if superblock sectors `0` and `1` (`0x140000..0x141FFF`) are `100%` blank `0xFF`, it auto-formats once and creates `/log` (`FS_FORMAT,0,0` + `FS_MOUNT`). If superblocks contain non-`0xFF` bytes that fail to mount, firmware **never** silently wipes user data — it leaves `MOUNTED=0` and logs `FS_ERR` until an explicit `SYSTem:DIAGnostic ON`-gated `MMEMory:FORMat` is issued.
+
+**Zero-jitter real-time logging:** `t3_sampler` (`100–500 Hz`) performs **zero flash I/O**; it stages compact **`24-byte` little-endian binary records** (`t3_log_rec_t`: `uint64 ts_ms`, `int32 vbus_uv`, `int32 ibus_ua`, `uint32 power_uw`, `int16 temp_deci_c`, `uint8 flags` `[bit0=synced, bit1=ina_valid, bit2=temp_valid]`, `uint8 crc8` `[poly 0x07, init 0x00 over bytes 0..22]`) into a `32`-slot RAM ring (`768 B`), while `t3_scpi` flushes asynchronously (every `>= 8` records or `>= 2 s`, even while BLE is disconnected; paused during active `AUDio:CAPture` or `DIAG:AUDio:BENCh`) to `/log/meas.bin` (`84.4 KiB/hr` at default `1 Hz` → `> 8 hours` in `704 KiB`).
+
+| Command | Parameter / Response | Action / Error Codes |
+|---|---|---|
+| `MMEMory:STATus?` | `MOUNTED=<0\|1>,USED_BLK=<u32>,TOTAL_BLK=176,FREE_B=<u32>,TOTAL_B=720896` | Query LittleFS mount state, allocated blocks, and free/total bytes |
+| `MMEMory:CATalog? ["<dir>"]` | `<used_b>,<free_b>[,"<name>,<F\|D>,<size_b>",...]` | Single-line PyVISA-safe directory listing (default `"/log"`, e.g. `MMEM:CAT? "/"` lists `"log,D,0"`; truncates cleanly on a complete entry boundary `< 250` chars). Errors: `-200` unmounted, `-256` directory not found, `-224` invalid path |
+| `MMEMory:DATA:HEX? "<path>",<offset>,<len>` | `<read_len>,<eof 0\|1>,<UPPERCASE_HEX>` | Read `1..96` raw bytes from `<path>` starting at `<offset>` (`>= 0`); returns `0,1,` at/past EOF. Errors: `-200` unmounted, `-256` file not found / directory, `-222` `<offset> < 0` or `<len>` outside `1..96`, `-224` invalid path |
+| `MMEMory:DELete "<path>"` | — | Delete regular file on LittleFS (`-200` unmounted, `-256` missing, `-221` directory or active log target while `DATA:LOG` / `EVENts` is active, `-224` invalid path) |
+| `MMEMory:FORMat` | — | **Unlock-gated (`SYSTem:DIAGnostic ON`, ID `24`)**; formats `0x140000..0x1EFFFF`, recreates `/log`, mounts cleanly, and logs `FS_FORMAT` (`v1=1`). Errors: `-221` locked (`DIAG_LOCKED,24`) or `DATA:LOG` active, `-200` flash I/O error |
+| `DATA:LOG:INTerval <ms>` / `?` | `100..60000` ms (`MIN\|MAX\|DEF` = `100\|60000\|1000`) | Set/query standalone measurement logging cadence (logs `CFG_LOG_INT` on change; `-222` out of range) |
+| `DATA:LOG:MODE <mode>` / `?` | `CIRCular\|CIRC \| STOP` (default `CIRC`; `?` → `CIRC` or `STOP`) | Select full-file behavior at `MAXSize`: `CIRC` renames `/log/meas.bin` → `/log/meas.old` (`LOG_ROTATE`) and continues; `STOP` stops logging (`LOG_STOP`, `v2=1`). Logs `CFG_LOG_MOD` (`-224` invalid) |
+| `DATA:LOG:MAXSize <bytes>` / `?` | `16384..655360` B (`MIN\|MAX\|DEF` = `16384\|655360\|524288`) | Set/query `/log/meas.bin` size cap before rotation or stop (logs `CFG_LOG_MAX`; `-222` out of range) |
+| `DATA:LOG:EVENts <ON\|OFF\|1\|0>` / `?` | `0 \| 1` (default `0`; resets to `0` on `*RST`) | Mirror firmware event-log entries into `/log/events.csv` (`64 KiB` cap, rotating to `/log/events.old`) via an independent `16`-slot ring without consuming from `SYST:LOG:POP?` or `6E400004` (`-200` unmounted, `-224` invalid) |
+| `DATA:LOG:STARt` | — | Start standalone flash measurement logging (`LOG_START`, `v1=interval_ms,v2=mode`); survives BLE disconnect. Errors: `-200` unmounted, `-221` already active or `/log/meas.bin` already at `MAXSize` in `STOP` mode |
+| `DATA:LOG:STOP` | — | Stop active logging, flush all staged records to `/log/meas.bin`, and log `LOG_STOP` (`v1=total_recs,v2=0`) |
+| `DATA:LOG:CLEar` | — | Remove `/log/meas.bin`, `/log/meas.old`, `/log/events.csv`, and `/log/events.old` (`LOG_CLEAR`, `v1=removed_count`; `-200` unmounted, `-221` while `DATA:LOG` active) |
+| `DATA:LOG:STATus?` | `ACTIVE=<0\|1>,INT_MS=<u32>,MODE=<CIRC\|STOP>,RECS=<u32>,BYTES=<u32>,DROPS=<u32>,EVENTS=<0\|1>` | Flush pending staged records and return active `/log/meas.bin` record/byte counts and ring drop counter |
+| `DATA:LOG:READ? <start_idx>,<count>` | `<ret_n>,<total_recs>[;<idx>,<ts_ms>,<synced>,<V %.4f>,<A %.4f>,<W %.4f>,<C %.1f>]...` | Read `1..3` CRC-8-verified records from `/log/meas.bin` in a single `< 245`-char line (`9.91E37` for `<C>` on NTC fault; `0,<total_recs>` at/past end). Errors: `-200` unmounted / CRC-8 error, `-222` `<start_idx> < 0` or `<count>` outside `1..3` |
 
 ---
 
@@ -209,7 +234,7 @@ Events emitted over `SYSTem:LOG:POP?` and BLE Notify `6E400004` use the CSV form
 <ts_ms>,<synced>,<sev 0..7>,<SYS|PWR|VIB|MIC>,<tag>,<v1>,<v2>
 ```
 
-Tags are at most 11 characters. All 57 tags in firmware:
+Tags are at most 11 characters. All 68 tags in firmware:
 
 | Tag | Src | Sev | `v1` | `v2` |
 |---|---:|---:|---|---|
@@ -258,13 +283,24 @@ Tags are at most 11 characters. All 57 tags in firmware:
 | `RST_CAP_ERR` | `SYS` | `3` | `1` | `0` |
 | `RST_MIC_ERR` | `SYS` | `3` | error code | step `1..5` |
 | `DIAG_MODE` | `SYS` | `5` | `0`=locked, `1`=unlocked | `0`=SCPI, `1`=`*RST` |
-| `DIAG_LOCKED` | `SYS` | `4` | blocked command ID (`1..23`) | `0` |
+| `DIAG_LOCKED` | `SYS` | `4` | blocked command ID (`1..24`) | `0` |
 | `CFG_DBG_LVL` | `SYS` | `6` | debug level (`0..3`) | `0`=SCPI, `1`=`*RST` |
 | `CFG_IMU_CAL` | `SYS` | `6` | `1`=set, `0`=clear | `0` |
 | `CFG_RIP_CAL` | `SYS` | `6` | `1`=set, `0`=clear | `0` |
 | `NVCAL_LOAD` | `SYS` | `6` | loaded `seq` | loaded `valid_mask` |
 | `NVCAL_SAVE` | `SYS` | `6` | saved `seq` | saved `valid_mask` |
 | `NVCAL_ERR` | `SYS` | `3` | error code | `0`=load, `1`=store |
+| `FS_MOUNT` | `SYS` | `6` | allocated blocks (`USED_BLK`) | total blocks (`176`) |
+| `FS_FORMAT` | `SYS` | `5` | `0`=blank-flash auto-boot, `1`=`MMEM:FORM` | `0` |
+| `FS_ERR` | `SYS` | `3` | LittleFS / I/O error code | step (`0`=mount, `1`=format, `2`=rotate, `3..4`=meas, `5`=events, `6`=CRC-8) |
+| `LOG_START` | `SYS` | `5` | interval (ms) | `0`=CIRC, `1`=STOP |
+| `LOG_STOP` | `SYS` | `5` | records in `/log/meas.bin` | `0`=`STOP`, `1`=`STOP`-mode full, `2`=`*RST` |
+| `LOG_ROTATE` | `SYS` | `5` | session rotation count | rotated file bytes |
+| `LOG_CLEAR` | `SYS` | `6` | removed file count (`0..4`) | `0` |
+| `CFG_LOG_INT` | `SYS` | `6` | interval (ms) | `0`=SCPI |
+| `CFG_LOG_MOD` | `SYS` | `6` | `0`=CIRC, `1`=STOP | `0`=SCPI |
+| `CFG_LOG_MAX` | `SYS` | `6` | max `/log/meas.bin` bytes | `0`=SCPI |
+| `CFG_LOG_EVT` | `SYS` | `6` | `0`=OFF, `1`=ON | `0`=SCPI, `1`=`*RST` |
 | `CFG_HOME` | `SYS` | `6` | `0`=MINMAX, `1`=HERO | `0`=SCPI, `1`=UI |
 | `USB_HID_ADV` | `SYS` | `5` | `0`=boot, `1`=live attach | `0` (`usb_otg_online(0) == SLAVE_MODE`) |
 | `REM_LOCK` | `SYS` | `5` | `1`=locked, `0`=unlocked | `0`=SCPI, `1`=`*RST`, `2`=local 3 s hold, `3`=BLE disc |
@@ -277,7 +313,7 @@ Tags are at most 11 characters. All 57 tags in firmware:
 
 All `DIAG:*` commands and `PAGE_DIAG` are compiled into the single unified `0.5.3-scpi` firmware:
 - **8 read-only queries** (`Read-only` below) and **`PAGE_DIAG`** are always available with zero unlock required.
-- **23 disruptive commands** (`Unlock` below) boot **locked**, returning **`-221,"Settings conflict"`** and logging a `WARN` `DIAG_LOCKED` event (`v1 = cmd_id 1..23`). Send **`SYSTem:DIAGnostic ON`** to unlock at runtime, and **`SYSTem:DIAGnostic OFF`** (or `*RST`) to re-lock. Unlocking logs `DIAG_MODE`, displays a C2-isolated 3-second advisory popup (never clobbers an active `DISPlay:TEXT` operator popup or touches `ACK`), and illuminates a persistent amber **`DG`** pill in the top bar. Re-locking (`SYSTem:DIAGnostic OFF`) and `*RST` automatically abort active I²C stress, audio throughput bench, and wake probes, and restore persistent DIAG side effects: backlight (`DIAG:MIC:BL` → `100%`), mic `0 dB` bypass (`DIAG:MIC:PREG` → `0`), I²C backends (`DIAG:I2C:MODE` → `BUS0=SOFT,100`, `BUS1=HW0,400`), and temporary rotation (`DIAG:ROTate` → configured `DISPlay:ROTation`).
+- **24 disruptive commands** (`23` `DIAG:*` marked `Unlock` below plus `MMEMory:FORMat` as ID `24` in §4a2) boot **locked**, returning **`-221,"Settings conflict"`** and logging a `WARN` `DIAG_LOCKED` event (`v1 = cmd_id 1..24`). Send **`SYSTem:DIAGnostic ON`** to unlock at runtime, and **`SYSTem:DIAGnostic OFF`** (or `*RST`) to re-lock. Unlocking logs `DIAG_MODE`, displays a C2-isolated 3-second advisory popup (never clobbers an active `DISPlay:TEXT` operator popup or touches `ACK`), and illuminates a persistent amber **`DG`** pill in the top bar. Re-locking (`SYSTem:DIAGnostic OFF`) and `*RST` automatically abort active I²C stress, audio throughput bench, and wake probes, and restore persistent DIAG side effects: backlight (`DIAG:MIC:BL` → `100%`), mic `0 dB` bypass (`DIAG:MIC:PREG` → `0`), I²C backends (`DIAG:I2C:MODE` → `BUS0=SOFT,100`, `BUS1=HW0,400`), and temporary rotation (`DIAG:ROTate` → configured `DISPlay:ROTation`).
 - **Soak test reset procedure:** To reset I²C statistics and `LMAX` before a soak test, run `SYST:DIAG ON` → `DIAG:I2C:STAT:RES` → `SYST:DIAG OFF` (always re-lock in a `finally:` block) → `SENS:ACC:RES` immediately before `t = 0`.
 
 | Command | Gate | Parameter / Response | Action |

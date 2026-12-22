@@ -193,6 +193,7 @@ static void scpi_task(void *priv)
 {
     (void)priv;
     t3_scpi_chan_init(&s_ble_chan, 0, ble_nus_write, NULL);
+    t3_sampler_fs_boot_init();
 
     uint32_t last_log_tx_ms = t3_now_ms() - 100U;
     uint8_t  skip_pend      = 0U;
@@ -366,6 +367,11 @@ static void scpi_task(void *priv)
         }
         else {
             aud_burst = 0U;
+            /* Priority 4: async LittleFS logger flush (runs even when BLE is disconnected;
+             * skipped during active audio capture or benchmark to avoid erase latency). */
+            if (!t3_audio_cap_is_active()) {
+                t3_sampler_fs_flush_tick(t3_now_ms());
+            }
         }
     }
 }

@@ -1154,6 +1154,27 @@ typedef struct {
     /* v0.5.3 D14 selectable HOME layout (1 = HERO default, 0 = MINMAX; preserved across *RST) */
     int  (*set_home_layout)(void *user_ctx, uint8_t layout, uint8_t src);
     int  (*get_home_layout)(void *user_ctx, uint8_t *layout);
+
+    /* v0.6.0 Phase 3: 704 KiB LittleFS (MMEMory:*) & standalone logger (DATA:LOG:*) */
+    int  (*fs_get_status)(void *user_ctx, char *buf, size_t cap);
+    int  (*fs_catalog)(void *user_ctx, const char *dir, char *buf, size_t cap);
+    int  (*fs_read_hex)(void *user_ctx, const char *path, int32_t offset, int32_t len,
+                        char *buf, size_t cap);
+    int  (*fs_delete)(void *user_ctx, const char *path);
+    int  (*fs_format)(void *user_ctx);
+    int  (*dlog_set_interval)(void *user_ctx, int32_t interval_ms);
+    int  (*dlog_get_interval)(void *user_ctx, uint32_t *interval_ms);
+    int  (*dlog_set_mode)(void *user_ctx, uint8_t mode);
+    int  (*dlog_get_mode)(void *user_ctx, uint8_t *mode);
+    int  (*dlog_set_maxsize)(void *user_ctx, int32_t max_size_b);
+    int  (*dlog_get_maxsize)(void *user_ctx, uint32_t *max_size_b);
+    int  (*dlog_set_events)(void *user_ctx, uint8_t enable);
+    int  (*dlog_get_events)(void *user_ctx, uint8_t *enabled);
+    int  (*dlog_start)(void *user_ctx);
+    int  (*dlog_stop)(void *user_ctx);
+    int  (*dlog_clear)(void *user_ctx);
+    int  (*dlog_get_status)(void *user_ctx, char *buf, size_t cap);
+    int  (*dlog_read)(void *user_ctx, int32_t start_idx, int32_t count, char *buf, size_t cap);
 } t3_meas_ops_t;
 
 #ifdef __cplusplus

@@ -8,7 +8,9 @@ SHIP_INC = $(OUT_DIR)/scpi_inc
 
 BASE_CPPFLAGS = -I$(SHIP_INC) -DscpiCHAN_MAX=1 \
                 -DscpiLINE_MAX=256 -DscpiREPLY_MAX=256 \
+                -DLFS_NAME_MAX=63 -DLFS_NO_MALLOC -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
                 -I../../third_party/scpi/include \
+                -I../../vendor/littlefs \
                 -I../../firmware/core \
                 -I../../firmware/proto \
                 -I../../firmware/transport \
@@ -24,6 +26,8 @@ SCPI_SRCS = \
 	../../third_party/scpi/scpi.c \
 	../../third_party/scpi/scpi_ieee.c \
 	../../third_party/scpi/scpi_line.c \
+	../../vendor/littlefs/lfs.c \
+	../../vendor/littlefs/lfs_util.c \
 	../../firmware/core/t3_i2c_diag.c \
 	../../firmware/core/t3_mem_diag.c \
 	../../firmware/core/t3_time.c \
@@ -34,6 +38,7 @@ SCPI_SRCS = \
 	../../firmware/core/t3_audio_cap.c \
 	../../firmware/core/t3_att.c \
 	../../firmware/core/t3_nvcal.c \
+	../../firmware/core/t3_fs.c \
 	../../firmware/core/t3_popup.c \
 	../../firmware/proto/t3_scpi.c \
 	../../firmware/transport/t3_rx_ring.c \

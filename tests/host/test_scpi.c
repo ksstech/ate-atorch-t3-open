@@ -24,13 +24,19 @@
 #include "t3_gfx_strip.h"
 #include "t3_att.h"
 #include "t3_nvcal.h"
+#include "t3_fs.h"
+
+/* Static 704 KiB backing store for LittleFS 1 -> 0 NOR simulator (0x140000..0x1EFFFF). */
+static uint8_t s_lfs_nor_mem[T3_FS_SIZE_BYTES];
 
 /* Realistic 1 -> 0 NOR flash simulator covering ONLY:
+ *   - LittleFS: 0x140000..0x1EFFFF (704 KiB = 176 x 4 KiB)
  *   - Sector A: 0x1F0000..0x1F0FFF (4 KiB)
  *   - Sector B: 0x1F1000..0x1F1FFF (4 KiB)
  *   - Vault:    0x1FE000..0x1FEFFF (4 KiB)
  * Rejects any read/write/erase outside those bounds; writes perform flash[i] &= src[i]. */
 typedef struct {
+    uint8_t *lfs_mem;
     uint8_t  sec_a[T3_NVCAL_SECTOR_BYTES];
     uint8_t  sec_b[T3_NVCAL_SECTOR_BYTES];
     uint8_t  sec_v[T3_NVCAL_SECTOR_BYTES];
@@ -40,6 +46,9 @@ typedef struct {
     uint32_t erase_a_calls;
     uint32_t erase_b_calls;
     uint32_t erase_v_calls;
+    uint32_t lfs_read_calls;
+    uint32_t lfs_prog_calls;
+    uint32_t lfs_erase_calls;
     uint32_t oob_rejects;
     int      fail_write_after; /* -1 = off; >= 0 = fail once write_calls reaches limit */
     int      fail_read;
@@ -49,6 +58,8 @@ typedef struct {
 static void nor_sim_init(nor_sim_t *sim)
 {
     memset(sim, 0, sizeof(*sim));
+    sim->lfs_mem = s_lfs_nor_mem;
+    memset(sim->lfs_mem, 0xFF, T3_FS_SIZE_BYTES);
     memset(sim->sec_a, 0xFF, sizeof(sim->sec_a));
     memset(sim->sec_b, 0xFF, sizeof(sim->sec_b));
     memset(sim->sec_v, 0xFF, sizeof(sim->sec_v));
@@ -139,6 +150,70 @@ static const t3_nvcal_ops_t k_nor_sim_ops = {
     .erase_4k = nor_sim_erase_4k_cb,
 };
 
+static int lfs_sim_check_abs(nor_sim_t *sim, uint32_t rel_off, uint32_t len, uint32_t *out_abs)
+{
+    if (!sim || !sim->lfs_mem || !t3_fs_rel_range_valid(rel_off, len)) {
+        if (sim) sim->oob_rejects++;
+        return -1;
+    }
+    uint32_t abs_addr = T3_FS_BASE_ADDR + rel_off;
+    if (abs_addr < T3_FS_BASE_ADDR || abs_addr > (T3_FS_END_ADDR - len)) {
+        sim->oob_rejects++;
+        return -1;
+    }
+    *out_abs = abs_addr;
+    return 0;
+}
+
+static int lfs_nor_sim_read_cb(void *ctx, uint32_t rel_off, uint8_t *buf, uint32_t len)
+{
+    nor_sim_t *sim = (nor_sim_t *)ctx;
+    uint32_t abs_addr = 0U;
+    if (!buf || lfs_sim_check_abs(sim, rel_off, len, &abs_addr) != 0) {
+        return -1;
+    }
+    if (sim->fail_read) return -1;
+    memcpy(buf, &sim->lfs_mem[abs_addr - T3_FS_BASE_ADDR], len);
+    sim->lfs_read_calls++;
+    return 0;
+}
+
+static int lfs_nor_sim_prog_cb(void *ctx, uint32_t rel_off, const uint8_t *buf, uint32_t len)
+{
+    nor_sim_t *sim = (nor_sim_t *)ctx;
+    uint32_t abs_addr = 0U;
+    if (!buf || lfs_sim_check_abs(sim, rel_off, len, &abs_addr) != 0) {
+        return -1;
+    }
+    if (sim->fail_write_after >= 0 && (int)sim->lfs_prog_calls >= sim->fail_write_after) {
+        return -1;
+    }
+    uint8_t *dst = &sim->lfs_mem[abs_addr - T3_FS_BASE_ADDR];
+    for (uint32_t i = 0U; i < len; i++) {
+        dst[i] = (uint8_t)(dst[i] & buf[i]); /* strict 1 -> 0 NOR flash bit-AND */
+    }
+    sim->lfs_prog_calls++;
+    return 0;
+}
+
+static int lfs_nor_sim_erase_4k_cb(void *ctx, uint32_t rel_off)
+{
+    nor_sim_t *sim = (nor_sim_t *)ctx;
+    if (!sim || !sim->lfs_mem || !t3_fs_rel_erase_valid(rel_off)) {
+        if (sim) sim->oob_rejects++;
+        return -1;
+    }
+    uint32_t abs_addr = T3_FS_BASE_ADDR + rel_off;
+    if (abs_addr < T3_FS_BASE_ADDR || abs_addr >= T3_FS_END_ADDR) {
+        sim->oob_rejects++;
+        return -1;
+    }
+    if (sim->fail_erase) return -1;
+    memset(&sim->lfs_mem[rel_off], 0xFF, T3_FS_BLOCK_SIZE);
+    sim->lfs_erase_calls++;
+    return 0;
+}
+
 typedef struct {
     t3_meas_snapshot_t snap;
     t3_ble_link_info_t ble;
@@ -184,6 +259,8 @@ typedef struct {
     uint32_t           cal_trim_ts;
     nor_sim_t          nor_sim;
     t3_nvcal_engine_t  nvcal;
+    t3_fs_engine_t     fs;
+    uint32_t           fs_wake_calls;
     t3_popup_state_t   popup;
     t3_curr_db_t       curr_db;
     uint16_t           ina_vbus_ct_us;
@@ -402,6 +479,7 @@ static int mock_reset_def(void *ctx)
     }
     m->dbg_level     = 0U;
     g_t3_dbg_level   = 0U;
+    t3_fs_log_on_rst(&m->fs, m->now_raw_ms);
     return 0;
 }
 
@@ -640,6 +718,152 @@ static void mock_diag_log_locked(void *ctx, int32_t cmd_id)
     m->diag_last_locked_cmd = cmd_id;
 }
 
+static void mock_emit_event(mock_state_t *m, uint8_t sev, uint8_t src,
+                            const char *tag, int32_t v1, int32_t v2)
+{
+    uint64_t ts_ms = 0ULL;
+    uint8_t synced = 0U;
+    t3_time_now(&m->time_st, m->now_raw_ms, &ts_ms, &synced);
+    (void)t3_evlog_push(&m->evlog, ts_ms, synced, sev, src, tag, v1, v2);
+    if (m->fs.events_enabled) {
+        t3_evlog_entry_t mev;
+        memset(&mev, 0, sizeof(mev));
+        mev.ts_ms  = ts_ms;
+        mev.v1     = v1;
+        mev.v2     = v2;
+        mev.synced = synced ? 1U : 0U;
+        mev.sev    = (sev > 7U) ? 7U : sev;
+        mev.src    = (src > 3U) ? 0U : src;
+        size_t i = 0U;
+        const char *st = (tag && tag[0]) ? tag : "EVENT";
+        while (st[i] != '\0' && i < (T3_EVLOG_TAG_MAX - 1U)) {
+            unsigned char c = (unsigned char)st[i];
+            mev.tag[i] = (c < 0x21U || c > 0x7EU || c == ',') ? '_' : (char)c;
+            i++;
+        }
+        mev.tag[i] = '\0';
+        t3_fs_stage_event(&m->fs, &mev);
+    }
+}
+
+static int mock_fs_read_cb(void *ctx, uint32_t rel_off, uint8_t *buf, uint32_t len)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return lfs_nor_sim_read_cb(&m->nor_sim, rel_off, buf, len);
+}
+static int mock_fs_prog_cb(void *ctx, uint32_t rel_off, const uint8_t *buf, uint32_t len)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return lfs_nor_sim_prog_cb(&m->nor_sim, rel_off, buf, len);
+}
+static int mock_fs_erase_cb(void *ctx, uint32_t rel_off)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return lfs_nor_sim_erase_4k_cb(&m->nor_sim, rel_off);
+}
+static void mock_fs_wake_cb(void *ctx)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    m->fs_wake_calls++;
+}
+static void mock_fs_event_cb(void *ctx, uint8_t sev, uint8_t src, const char *tag,
+                             int32_t v1, int32_t v2)
+{
+    mock_emit_event((mock_state_t *)ctx, sev, src, tag, v1, v2);
+}
+
+static const t3_fs_ops_t k_mock_fs_ops = {
+    .read       = mock_fs_read_cb,
+    .prog       = mock_fs_prog_cb,
+    .erase_4k   = mock_fs_erase_cb,
+    .lock       = NULL,
+    .unlock     = NULL,
+    .wake_flush = mock_fs_wake_cb,
+    .on_event   = mock_fs_event_cb,
+};
+
+static int mock_fs_get_status(void *ctx, char *buf, size_t cap)
+{
+    return t3_fs_format_status(&((mock_state_t *)ctx)->fs, buf, cap);
+}
+static int mock_fs_catalog(void *ctx, const char *dir, char *buf, size_t cap)
+{
+    return t3_fs_catalog(&((mock_state_t *)ctx)->fs, dir, buf, cap);
+}
+static int mock_fs_read_hex(void *ctx, const char *path, int32_t off, int32_t len,
+                            char *buf, size_t cap)
+{
+    return t3_fs_read_hex(&((mock_state_t *)ctx)->fs, path, off, len, buf, cap);
+}
+static int mock_fs_delete(void *ctx, const char *path)
+{
+    return t3_fs_delete(&((mock_state_t *)ctx)->fs, path);
+}
+static int mock_fs_format(void *ctx)
+{
+    return t3_fs_format(&((mock_state_t *)ctx)->fs);
+}
+static int mock_dlog_set_interval(void *ctx, int32_t ms)
+{
+    return t3_fs_log_set_interval(&((mock_state_t *)ctx)->fs, ms, 0U);
+}
+static int mock_dlog_get_interval(void *ctx, uint32_t *ms)
+{
+    *ms = t3_fs_log_get_interval(&((mock_state_t *)ctx)->fs);
+    return 0;
+}
+static int mock_dlog_set_mode(void *ctx, uint8_t mode)
+{
+    return t3_fs_log_set_mode(&((mock_state_t *)ctx)->fs, mode, 0U);
+}
+static int mock_dlog_get_mode(void *ctx, uint8_t *mode)
+{
+    *mode = t3_fs_log_get_mode(&((mock_state_t *)ctx)->fs);
+    return 0;
+}
+static int mock_dlog_set_maxsize(void *ctx, int32_t bytes)
+{
+    return t3_fs_log_set_maxsize(&((mock_state_t *)ctx)->fs, bytes, 0U);
+}
+static int mock_dlog_get_maxsize(void *ctx, uint32_t *bytes)
+{
+    *bytes = t3_fs_log_get_maxsize(&((mock_state_t *)ctx)->fs);
+    return 0;
+}
+static int mock_dlog_set_events(void *ctx, uint8_t en)
+{
+    return t3_fs_log_set_events(&((mock_state_t *)ctx)->fs, en, 0U);
+}
+static int mock_dlog_get_events(void *ctx, uint8_t *en)
+{
+    *en = t3_fs_log_get_events(&((mock_state_t *)ctx)->fs);
+    return 0;
+}
+static int mock_dlog_start(void *ctx)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return t3_fs_log_start(&m->fs, m->now_raw_ms);
+}
+static int mock_dlog_stop(void *ctx)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return t3_fs_log_stop(&m->fs, m->now_raw_ms, 0);
+}
+static int mock_dlog_clear(void *ctx)
+{
+    return t3_fs_log_clear(&((mock_state_t *)ctx)->fs);
+}
+static int mock_dlog_get_status(void *ctx, char *buf, size_t cap)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return t3_fs_log_status(&m->fs, m->now_raw_ms, buf, cap);
+}
+static int mock_dlog_read(void *ctx, int32_t start_idx, int32_t count, char *buf, size_t cap)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return t3_fs_log_read(&m->fs, m->now_raw_ms, start_idx, count, buf, cap);
+}
+
 static int mock_dbg_set_level(void *ctx, uint8_t level, uint8_t src)
 {
     mock_state_t *m = (mock_state_t *)ctx;
@@ -870,9 +1094,10 @@ static int mock_diag_log_burst(void *ctx, uint32_t count)
     uint64_t ts = 0; uint8_t syn = 0;
     t3_time_now(&m->time_st, m->now_raw_ms, &ts, &syn);
     for (uint32_t i = 1U; i <= count; i++) {
-        (void)t3_evlog_push(&m->evlog, ts, syn, T3_EVSEV_DEBUG, T3_EVSRC_SYS,
-                            "DIAG_BURST", (int32_t)i, (int32_t)count);
+        mock_emit_event(m, T3_EVSEV_DEBUG, T3_EVSRC_SYS,
+                        "DIAG_BURST", (int32_t)i, (int32_t)count);
     }
+    (void)ts; (void)syn;
     return 0;
 }
 
@@ -1359,6 +1584,24 @@ static const t3_meas_ops_t s_mock_ops = {
     .diag_lcd_probe       = mock_diag_lcd_probe,
     .set_home_layout      = mock_set_home_layout,
     .get_home_layout      = mock_get_home_layout,
+    .fs_get_status        = mock_fs_get_status,
+    .fs_catalog           = mock_fs_catalog,
+    .fs_read_hex          = mock_fs_read_hex,
+    .fs_delete            = mock_fs_delete,
+    .fs_format            = mock_fs_format,
+    .dlog_set_interval    = mock_dlog_set_interval,
+    .dlog_get_interval    = mock_dlog_get_interval,
+    .dlog_set_mode        = mock_dlog_set_mode,
+    .dlog_get_mode        = mock_dlog_get_mode,
+    .dlog_set_maxsize     = mock_dlog_set_maxsize,
+    .dlog_get_maxsize     = mock_dlog_get_maxsize,
+    .dlog_set_events      = mock_dlog_set_events,
+    .dlog_get_events      = mock_dlog_get_events,
+    .dlog_start           = mock_dlog_start,
+    .dlog_stop            = mock_dlog_stop,
+    .dlog_clear           = mock_dlog_clear,
+    .dlog_get_status      = mock_dlog_get_status,
+    .dlog_read            = mock_dlog_read,
 };
 
 static int cap_write(const void *data, int len, void *ud)
@@ -1443,6 +1686,7 @@ static void init_mock_defaults(mock_state_t *m)
     m->oem_cal_valid      = 1U;
     nor_sim_init(&m->nor_sim);
     t3_nvcal_init(&m->nvcal, &k_nor_sim_ops, &m->nor_sim);
+    t3_fs_init(&m->fs, &k_mock_fs_ops, m);
     t3_curr_db_init(&m->curr_db);
     m->ina_vbus_ct_us   = T3_INA_CT_DEF_US;
     m->ina_vshunt_ct_us = T3_INA_CT_DEF_US;
@@ -6122,6 +6366,317 @@ int main(void)
 
                 send_and_expect(&ch, &cap, "SENS:ACC:CAL:CLE\n", "");
                 send_and_expect(&ch, &cap, "SENS:RIPP:CAL:CLE\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+                g_pass++;
+            }
+
+            /* 52 (v0.6.0 Phase 3): 704 KiB LittleFS (0x140000..0x1EFFFF) & standalone logger
+             * (MMEMory:* & DATA:LOG:* SCPI, 1->0 NOR physics, blank auto-format vs corrupt
+             * superblock protection, power-cycle remount, STOP ceiling, CIRC rotation,
+             * non-stealing event mirroring, and DIAG_LOCKED,24 gate on MMEMory:FORMat). */
+            {
+                assert(sizeof(t3_log_rec_t) == 24U);
+                g_pass++;
+
+                /* 1. Hard address-bounds guard across 0x140000..0x1EFFFF (rel 0..0x000B0000) */
+                nor_sim_init(&mock.nor_sim);
+                uint8_t b16[16] = { 0 };
+                assert(!t3_fs_rel_range_valid(0U, 0U));
+                assert(!t3_fs_rel_range_valid(T3_FS_SIZE_BYTES, 1U));
+                assert(!t3_fs_rel_range_valid(T3_FS_SIZE_BYTES - 8U, 16U));
+                assert(!t3_fs_rel_erase_valid(0x100U));
+                assert(!t3_fs_rel_erase_valid(T3_FS_SIZE_BYTES));
+                assert(t3_fs_rel_range_valid(0U, T3_FS_SIZE_BYTES));
+                assert(t3_fs_rel_erase_valid(0U));
+                assert(t3_fs_rel_erase_valid(T3_FS_SIZE_BYTES - 4096U));
+                assert(lfs_nor_sim_read_cb(&mock.nor_sim, T3_FS_SIZE_BYTES, b16, 16U) == -1);
+                assert(lfs_nor_sim_prog_cb(&mock.nor_sim, T3_FS_SIZE_BYTES - 8U, b16, 16U) == -1);
+                assert(lfs_nor_sim_erase_4k_cb(&mock.nor_sim, T3_FS_SIZE_BYTES) == -1);
+                assert(lfs_nor_sim_erase_4k_cb(&mock.nor_sim, 0x0800U) == -1);
+                assert(mock.nor_sim.oob_rejects == 4U);
+                g_pass++;
+
+                /* 2. Corrupted non-0xFF superblocks -> t3_fs_boot_mount MUST NOT wipe flash!
+                 *    Leaves MOUNTED=0, logs FS_ERR, refuses MMEM:CAT? / DATA:LOG:STAR with -200,
+                 *    and blocks MMEM:FORM (-221 + DIAG_LOCKED,24) until SYST:DIAG ON. */
+                nor_sim_init(&mock.nor_sim);
+                mock.nor_sim.lfs_mem[0]    = 0xdeadbeefU & 0xFFU;
+                mock.nor_sim.lfs_mem[4096] = 0x55U;
+                t3_fs_init(&mock.fs, &k_mock_fs_ops, &mock);
+                t3_evlog_clear(&mock.evlog);
+                assert(t3_fs_boot_mount(&mock.fs) < 0);
+                assert(mock.fs.mounted == 0U);
+                assert(mock.nor_sim.lfs_erase_calls == 0U);
+                assert(mock.nor_sim.lfs_mem[4096] == 0x55U); /* untouched! */
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                assert(strstr(cap.buf, ",3,SYS,FS_ERR,") != NULL);
+
+                send_and_expect(&ch, &cap, "MMEM:STAT?\n",
+                                "MOUNTED=0,USED_BLK=0,TOTAL_BLK=176,FREE_B=0,TOTAL_B=720896\n");
+                send_and_expect(&ch, &cap, "MMEM:CAT?\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
+
+                /* MMEM:FORM blocked when SYST:DIAG OFF (cmd_id = 24) */
+                send_and_expect(&ch, &cap, "SYST:DIAG OFF\n", "");
+                mock.diag_locked_calls = 0;
+                mock.diag_last_locked_cmd = 0;
+                send_and_expect(&ch, &cap, "MMEM:FORM\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+                assert(mock.diag_locked_calls == 1 && mock.diag_last_locked_cmd == 24);
+                assert(mock.fs.mounted == 0U);
+
+                /* Unlock diagnostics -> MMEM:FORM recovers partition and creates /log */
+                send_and_expect(&ch, &cap, "SYST:DIAG ON\n", "");
+                t3_evlog_clear(&mock.evlog);
+                send_and_expect(&ch, &cap, "MMEM:FORM\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+                assert(mock.fs.mounted == 1U);
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                assert(strstr(cap.buf, ",5,SYS,FS_FORMAT,1,0\n") != NULL);
+                send_and_expect(&ch, &cap, "SYST:DIAG OFF\n", "");
+                g_pass++;
+
+                /* 3. Blank 0xFF boot -> auto-formats 0x140000..0x1EFFFF, creates /log,
+                 *    emits FS_FORMAT(0,0) + FS_MOUNT(used,176) */
+                nor_sim_init(&mock.nor_sim);
+                t3_fs_init(&mock.fs, &k_mock_fs_ops, &mock);
+                t3_evlog_clear(&mock.evlog);
+                assert(t3_fs_boot_mount(&mock.fs) == 0);
+                assert(mock.fs.mounted == 1U);
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                assert(strstr(cap.buf, ",5,SYS,FS_FORMAT,0,0\n") != NULL);
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                assert(strstr(cap.buf, ",6,SYS,FS_MOUNT,") != NULL && strstr(cap.buf, ",176\n") != NULL);
+
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:STAT?\n", 11);
+                assert(strncmp(cap.buf, "MOUNTED=1,USED_BLK=", 19) == 0);
+                assert(strstr(cap.buf, ",TOTAL_BLK=176,FREE_B=") != NULL);
+                assert(strstr(cap.buf, ",TOTAL_B=720896\n") != NULL);
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:CAT? \"/\"\n", 14);
+                assert(strstr(cap.buf, ",\"log,D,0\"\n") != NULL);
+                send_and_expect(&ch, &cap, "MMEM:CAT? \"/no_such_dir\"\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-256,\"File name not found\"\n");
+                send_and_expect(&ch, &cap, "MMEM:DATA:HEX? \"/log/missing.bin\",0,16\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-256,\"File name not found\"\n");
+                send_and_expect(&ch, &cap, "MMEM:DATA:HEX? \"/log/meas.bin\",0,97\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
+                send_and_expect(&ch, &cap, "MMEM:DATA:HEX? \"../bad\",0,16\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-224,\"Illegal parameter value\"\n");
+                g_pass++;
+
+                /* 4. Standalone logger round-trip: config -> DATA:LOG:STARt -> zero-flash staging
+                 *    -> async flush -> simulated power-cycle remount -> STAT?, READ?, HEX? */
+                send_and_expect(&ch, &cap, "DATA:LOG:INT?\n", "1000\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:MODE?\n", "CIRC\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:MAXS?\n", "524288\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:EVEN?\n", "0\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:READ? 0,3\n", "0,0\n");
+
+                send_and_expect(&ch, &cap, "DATA:LOG:INT MIN\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:INT?\n", "100\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:INT 500\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:INT?\n", "500\n");
+                send_and_expect(&ch, &cap, "SYST:TIME:EPOCH 1700002000.000\n", "");
+                t3_evlog_clear(&mock.evlog);
+
+                mock.now_raw_ms = 200000U;
+                send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
+                /* Second STARt while active -> -221; MMEM:FORM while active -> -221 */
+                send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+                send_and_expect(&ch, &cap, "SYST:DIAG ON\n", "");
+                send_and_expect(&ch, &cap, "MMEM:FORM\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+                send_and_expect(&ch, &cap, "SYST:DIAG OFF\n", "");
+                /* Deleting active /log/meas.bin or DATA:LOG:CLEar while active -> -221 */
+                send_and_expect(&ch, &cap, "MMEM:DEL \"/log/meas.bin\"\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:CLE\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+
+                /* Stage 10 samples at 500 ms interval: verify ZERO flash progs during sampler_tick! */
+                uint32_t progs_before = mock.nor_sim.lfs_prog_calls;
+                for (uint32_t i = 0U; i < 10U; i++) {
+                    uint32_t t_raw = 200000U + i * 500U;
+                    mock.now_raw_ms = t_raw;
+                    uint64_t ts_ms = 0ULL; uint8_t syn = 0U;
+                    t3_time_now(&mock.time_st, t_raw, &ts_ms, &syn);
+                    t3_fs_sampler_tick(&mock.fs, t_raw, ts_ms, syn,
+                                       1U,
+                                       5000000 + (int32_t)(i * 10000U), /* 5.00..5.09 V */
+                                       1200000 + (int32_t)(i * 5000U),  /* 1.200..1.245 A */
+                                       6000000LL + (int64_t)(i * 50000ULL),
+                                       (i == 2U) ? 0U : 1U,             /* sample 2 tests NTC fault */
+                                       (int16_t)(250 + (int16_t)i));    /* 25.0..25.9 C */
+                }
+                assert(mock.nor_sim.lfs_prog_calls == progs_before); /* 0 flash I/O in sampler! */
+                assert(mock.fs_wake_calls >= 1U);                    /* woke scpi_task at >= 8 */
+
+                /* Background Priority-4 flush on scpi_task commits all 10 records (240 B) */
+                assert(t3_fs_flush(&mock.fs, mock.now_raw_ms, 0U) == 0);
+                assert(mock.nor_sim.lfs_prog_calls > progs_before);
+                send_and_expect(&ch, &cap, "DATA:LOG:STOP\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:STAT?\n",
+                                "ACTIVE=0,INT_MS=500,MODE=CIRC,RECS=10,BYTES=240,DROPS=0,EVENTS=0\n");
+
+                /* Simulated power-cycle: wipe RAM engine & remount from 704 KiB NOR flash */
+                t3_fs_init(&mock.fs, &k_mock_fs_ops, &mock);
+                assert(t3_fs_boot_mount(&mock.fs) == 0);
+                send_and_expect(&ch, &cap, "DATA:LOG:STAT?\n",
+                                "ACTIVE=0,INT_MS=1000,MODE=CIRC,RECS=10,BYTES=240,DROPS=0,EVENTS=0\n");
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:CAT?\n", 10);
+                assert(strstr(cap.buf, ",\"meas.bin,F,240\"\n") != NULL);
+
+                /* Verify DATA:LOG:READ? values, NTC-fault 9.91E37, and < 245 char line limit */
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"DATA:LOG:READ? 0,3\n", 19);
+                assert(strlen(cap.buf) < 245U);
+                assert(strncmp(cap.buf, "3,10;0,", 7) == 0);
+                assert(strstr(cap.buf, ",1,5.0000,1.2000,6.0000,25.0;") != NULL);
+                assert(strstr(cap.buf, ",1,5.0100,1.2050,6.0500,25.1;") != NULL);
+                assert(strstr(cap.buf, ",1,5.0200,1.2100,6.1000,9.91E37\n") != NULL);
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"DATA:LOG:READ? 9,3\n", 19);
+                assert(strncmp(cap.buf, "1,10;9,", 7) == 0);
+                assert(strstr(cap.buf, ",1,5.0900,1.2450,6.4500,25.9\n") != NULL);
+                send_and_expect(&ch, &cap, "DATA:LOG:READ? 10,3\n", "0,10\n");
+
+                /* Verify MMEM:DATA:HEX? bit-exact 24 B record + CRC-8 + EOF flags */
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:DATA:HEX? \"/log/meas.bin\",0,24\n", 36);
+                assert(strncmp(cap.buf, "24,0,", 5) == 0 && strlen(cap.buf) == 5U + 48U + 1U);
+                {
+                    uint8_t raw0[24];
+                    const char *hx = cap.buf + 5;
+                    for (size_t bi = 0U; bi < 24U; bi++) {
+                        unsigned byte_v = 0U;
+                        int nscan = sscanf(hx + bi * 2U, "%2X", &byte_v);
+                        assert(nscan == 1);
+                        raw0[bi] = (uint8_t)byte_v;
+                    }
+                    t3_log_rec_t dec0;
+                    assert(t3_log_rec_deserialize(raw0, &dec0) == 0);
+                    assert(dec0.vbus_uv == 5000000 && dec0.ibus_ua == 1200000);
+                    assert(dec0.power_uw == 6000000U && dec0.temp_deci_c == 250);
+                }
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:DATA:HEX? \"log/meas.bin\",216,24\n", 37);
+                assert(strncmp(cap.buf, "24,1,", 5) == 0); /* exact EOF at byte 240 */
+                send_and_expect(&ch, &cap, "MMEM:DATA:HEX? \"/log/meas.bin\",240,24\n", "0,1,\n");
+                g_pass++;
+
+                /* 5. STOP mode ceiling vs CIRC mode /log/meas.bin -> /log/meas.old rotation
+                 *    at MAXSize = 16384 B (682 x 24 B = 16,368 B) */
+                send_and_expect(&ch, &cap, "DATA:LOG:CLE\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:MAXS 16384\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:MODE STOP\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:MODE?\n", "STOP\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:INT 100\n", "");
+                t3_evlog_clear(&mock.evlog);
+                mock.now_raw_ms = 300000U;
+                send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
+                for (uint32_t i = 0U; i < 690U; i++) {
+                    uint32_t t_raw = 300000U + i * 100U;
+                    mock.now_raw_ms = t_raw;
+                    t3_fs_sampler_tick(&mock.fs, t_raw, (uint64_t)t_raw, 0U,
+                                       1U, 5000000, 500000, 2500000LL, 1U, 250);
+                    if ((i & 7U) == 7U) {
+                        assert(t3_fs_flush(&mock.fs, t_raw, 0U) == 0);
+                    }
+                }
+                assert(t3_fs_flush(&mock.fs, mock.now_raw_ms, 1U) == 0);
+                /* STOP mode MUST stop cleanly at 682 records (16,368 B <= 16,384 B) */
+                send_and_expect(&ch, &cap, "DATA:LOG:STAT?\n",
+                                "ACTIVE=0,INT_MS=100,MODE=STOP,RECS=682,BYTES=16368,DROPS=0,EVENTS=0\n");
+                /* Re-starting in STOP mode when already at MAXSize -> -221 */
+                send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+
+                /* Switch to CIRCular mode -> rotates 16,368 B /log/meas.bin -> /log/meas.old
+                 * and continues writing seamlessly across TWO rotations! */
+                send_and_expect(&ch, &cap, "DATA:LOG:MODE CIRCular\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:MODE?\n", "CIRC\n");
+                mock.now_raw_ms = 400000U;
+                send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
+                for (uint32_t i = 0U; i < 690U; i++) {
+                    uint32_t t_raw = 400000U + i * 100U;
+                    mock.now_raw_ms = t_raw;
+                    t3_fs_sampler_tick(&mock.fs, t_raw, (uint64_t)t_raw, 0U,
+                                       1U, 9000000, 1000000, 9000000LL, 1U, 300);
+                    if ((i & 7U) == 7U) {
+                        assert(t3_fs_flush(&mock.fs, t_raw, 0U) == 0);
+                    }
+                }
+                send_and_expect(&ch, &cap, "DATA:LOG:STOP\n", "");
+                /* 1st sample triggered rotation #1 (0->1 rec), 682 filled meas.bin, 683rd triggered
+                 * rotation #2 (replacing meas.old!), leaving 8 records (192 B) in active meas.bin */
+                assert(mock.fs.rotations == 2U);
+                send_and_expect(&ch, &cap, "DATA:LOG:STAT?\n",
+                                "ACTIVE=0,INT_MS=100,MODE=CIRC,RECS=8,BYTES=192,DROPS=0,EVENTS=0\n");
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:CAT? \"/log\"\n", 17);
+                assert(strstr(cap.buf, "\"meas.old,F,16368\"") != NULL);
+                assert(strstr(cap.buf, "\"meas.bin,F,192\"") != NULL);
+                send_and_expect(&ch, &cap, "MMEM:DEL \"/log/meas.old\"\n", "");
+                send_and_expect(&ch, &cap, "MMEM:DEL \"/log/meas.old\"\n", "");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-256,\"File name not found\"\n");
+                g_pass++;
+
+                /* 6. DATA:LOG:EVENts ON mirrors events to /log/events.csv WITHOUT stealing from
+                 *    SYST:LOG:POP?, and *RST stops active DATA:LOG + resets EVENts OFF while
+                 *    keeping saved /log/ files intact on flash! */
+                send_and_expect(&ch, &cap, "DATA:LOG:CLE\n", "");
+                t3_evlog_clear(&mock.evlog);
+                send_and_expect(&ch, &cap, "DATA:LOG:EVEN ON\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:EVEN?\n", "1\n");
+                send_and_expect(&ch, &cap, "SYST:DIAG ON\n", "");
+                send_and_expect(&ch, &cap, "DIAG:LOG:BURS 3\n", "");
+                send_and_expect(&ch, &cap, "SYST:DIAG OFF\n", "");
+                assert(t3_fs_flush(&mock.fs, mock.now_raw_ms + 2500U, 0U) == 0);
+
+                /* SYST:LOG:POP? MUST still receive every single event (CFG_LOG_EVT + 3x DIAG_BURST)! */
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                assert(strstr(cap.buf, ",SYS,CFG_LOG_EVT,1,0\n") != NULL);
+                for (int bi = 1; bi <= 3; bi++) {
+                    char exp_tag[32];
+                    snprintf(exp_tag, sizeof(exp_tag), ",7,SYS,DIAG_BURST,%d,3\n", bi);
+                    cap_clear(&cap);
+                    t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:LOG:POP?\n", 14);
+                    assert(strstr(cap.buf, exp_tag) != NULL);
+                }
+                send_and_expect(&ch, &cap, "SYST:LOG:POP?\n", "EMPTY\n");
+
+                /* And /log/events.csv on flash holds the mirrored CSV lines! */
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:CAT?\n", 10);
+                assert(strstr(cap.buf, "\"events.csv,F,") != NULL);
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"MMEM:DATA:HEX? \"/log/events.csv\",0,96\n", 38);
+                assert(strncmp(cap.buf, "96,", 3) == 0 || strstr(cap.buf, ",1,") != NULL);
+
+                /* Start DATA:LOG, stage 2 samples, then issue *RST:
+                 * MUST flush & stop DATA:LOG (LOG_STOP v2=2), reset EVENts=0, and keep files! */
+                mock.now_raw_ms = 500000U;
+                send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
+                t3_fs_sampler_tick(&mock.fs, 500000U, 500000ULL, 0U,
+                                   1U, 5100000, 250000, 1275000LL, 1U, 260);
+                t3_fs_sampler_tick(&mock.fs, 500200U, 500200ULL, 0U,
+                                   1U, 5110000, 260000, 1328600LL, 1U, 261);
+                mock.now_raw_ms = 500250U;
+                send_and_expect(&ch, &cap, "*RST\n", "");
+                send_and_expect(&ch, &cap, "DATA:LOG:EVEN?\n", "0\n");
+                send_and_expect(&ch, &cap, "DATA:LOG:STAT?\n",
+                                "ACTIVE=0,INT_MS=100,MODE=CIRC,RECS=2,BYTES=48,DROPS=0,EVENTS=0\n");
                 send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
                 g_pass++;
             }

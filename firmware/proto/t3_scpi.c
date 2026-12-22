@@ -11,6 +11,7 @@
 #include "t3_audio_cap.h"
 #include "t3_evlog.h"
 #include "t3_mem_diag.h"
+#include "t3_fs.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -36,6 +37,17 @@ static int scpi_hw_rc(scpi_t *x, int rc)
         return 0;
     }
     return scpi_norm_rc(rc);
+}
+
+static int scpi_fs_rc(scpi_t *x, int rc)
+{
+    if (rc == 0) return 0;
+    if (rc == -256) {
+        x->nReply = 0;
+        vScpiError(x, -256, "File name not found");
+        return 0;
+    }
+    return scpi_hw_rc(x, rc);
 }
 
 static int scpi_call_void(int (*fn)(void *))
@@ -105,6 +117,15 @@ static int scpi_reply_u16_op(scpi_t *x, int (*fn)(void *, uint16_t *))
 {
     if (!fn) return -200;
     uint16_t val = 0U;
+    if (fn(s_ops_ctx, &val) != 0) return -200;
+    vScpiReply(x, "%u", (unsigned)val);
+    return 0;
+}
+
+static int scpi_reply_u32_op(scpi_t *x, int (*fn)(void *, uint32_t *))
+{
+    if (!fn) return -200;
+    uint32_t val = 0U;
     if (fn(s_ops_ctx, &val) != 0) return -200;
     vScpiReply(x, "%u", (unsigned)val);
     return 0;
@@ -756,7 +777,8 @@ enum {
     DIAG_CMD_AUD_BENCH_SET  = 20,
     DIAG_CMD_AUD_DROP       = 21,
     DIAG_CMD_AUD_EXPIRE     = 22,
-    DIAG_CMD_LCD_BENCH      = 23
+    DIAG_CMD_LCD_BENCH      = 23,
+    DIAG_CMD_MMEM_FORMAT    = 24
 };
 
 static int scpi_diag_unlocked(int32_t cmd_id)
@@ -1801,6 +1823,161 @@ static int fn_aud_cap_stat_q(scpi_t *x, const scpi_val_t *v, int n)
     return scpi_reply_str_op_strict(x, SCPI_OP(aud_cap_status), 128U);
 }
 
+/* --- v0.6.0 Phase 3 MMEMory:* & DATA:LOG:* handlers --- */
+static int fn_mmem_stat_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(fs_get_status), 128U);
+}
+
+static int fn_mmem_cat_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    if (!SCPI_OP(fs_catalog)) return -200;
+    const char *dir = bScpiGiven(x, 0) ? v[0].s : NULL;
+    char buf[256];
+    buf[0] = '\0';
+    int rc = s_ops->fs_catalog(s_ops_ctx, dir, buf, sizeof(buf));
+    if (rc != 0) return scpi_fs_rc(x, rc);
+    vScpiReply(x, "%s", buf);
+    return 0;
+}
+
+static int fn_mmem_hex_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    if (!SCPI_OP(fs_read_hex)) return -200;
+    if (v[1].i < 0 || v[2].i < 1 || v[2].i > (int32_t)T3_FS_HEX_MAX_LEN) {
+        return -222;
+    }
+    char buf[256];
+    buf[0] = '\0';
+    int rc = s_ops->fs_read_hex(s_ops_ctx, v[0].s, v[1].i, v[2].i, buf, sizeof(buf));
+    if (rc != 0) return scpi_fs_rc(x, rc);
+    vScpiReply(x, "%s", buf);
+    return 0;
+}
+
+static int fn_mmem_del(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    if (!SCPI_OP(fs_delete)) return -200;
+    int rc = s_ops->fs_delete(s_ops_ctx, v[0].s);
+    return scpi_fs_rc(x, rc);
+}
+
+static int fn_mmem_form(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    if (!scpi_diag_unlocked(DIAG_CMD_MMEM_FORMAT)) return -221;
+    if (!SCPI_OP(fs_format)) return -200;
+    return scpi_norm_rc(s_ops->fs_format(s_ops_ctx));
+}
+
+static int fn_dlog_int(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    return scpi_call_i32(SCPI_OP(dlog_set_interval), v[0].i);
+}
+
+static int fn_dlog_int_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_u32_op(x, SCPI_OP(dlog_get_interval));
+}
+
+static int fn_dlog_mode(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    if (!v[0].s || !SCPI_OP(dlog_set_mode)) return -200;
+    uint8_t mode = 0U;
+    if (str_eq_ci_any(v[0].s, "CIRC") || str_eq_ci_any(v[0].s, "CIRCULAR")) {
+        mode = (uint8_t)T3_LOG_MODE_CIRC;
+    } else if (str_eq_ci_any(v[0].s, "STOP")) {
+        mode = (uint8_t)T3_LOG_MODE_STOP;
+    } else {
+        return -224;
+    }
+    return scpi_norm_rc(s_ops->dlog_set_mode(s_ops_ctx, mode));
+}
+
+static int fn_dlog_mode_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    if (!SCPI_OP(dlog_get_mode)) return -200;
+    uint8_t mode = 0U;
+    if (s_ops->dlog_get_mode(s_ops_ctx, &mode) != 0) return -200;
+    vScpiReply(x, "%s", (mode == (uint8_t)T3_LOG_MODE_STOP) ? "STOP" : "CIRC");
+    return 0;
+}
+
+static int fn_dlog_maxsize(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    return scpi_call_i32(SCPI_OP(dlog_set_maxsize), v[0].i);
+}
+
+static int fn_dlog_maxsize_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_u32_op(x, SCPI_OP(dlog_get_maxsize));
+}
+
+static int fn_dlog_events(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    uint8_t en = 0U;
+    int err = parse_on_off(v[0].s, &en);
+    if (err != 0) return err;
+    if (!SCPI_OP(dlog_set_events)) return -200;
+    return scpi_norm_rc(s_ops->dlog_set_events(s_ops_ctx, en));
+}
+
+static int fn_dlog_events_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_u8_op(x, SCPI_OP(dlog_get_events), 1);
+}
+
+static int fn_dlog_start(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    return scpi_call_void(SCPI_OP(dlog_start));
+}
+
+static int fn_dlog_stop(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    return scpi_call_void(SCPI_OP(dlog_stop));
+}
+
+static int fn_dlog_clear(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    return scpi_call_void(SCPI_OP(dlog_clear));
+}
+
+static int fn_dlog_stat_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(dlog_get_status), 160U);
+}
+
+static int fn_dlog_read_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    if (!SCPI_OP(dlog_read)) return -200;
+    if (v[0].i < 0 || v[1].i < 1 || v[1].i > (int32_t)T3_LOG_READ_MAX_CNT) {
+        return -222;
+    }
+    char buf[256];
+    buf[0] = '\0';
+    int rc = s_ops->dlog_read(s_ops_ctx, v[0].i, v[1].i, buf, sizeof(buf));
+    if (rc != 0) return scpi_norm_rc(rc);
+    vScpiReply(x, "%s", buf);
+    return 0;
+}
+
 /* FETCh? -> V,A,W,Ah,Wh,D+,D-,C */
 static int fn_fetch_q(scpi_t *x, const scpi_val_t *v, int n)
 {
@@ -1957,6 +2134,33 @@ static const scpi_par_t pDiagVibMotor[] = {
     { "blank", scpiT_INT, 0, NULL, 0, 0, 0, NULL },
 };
 
+static const scpi_par_t pMmemDirOpt[] = {
+    { "dir", scpiT_STR, scpiPF_OPT, NULL, 0, 0, 0, NULL },
+};
+
+static const scpi_par_t pMmemPath[] = {
+    { "path", scpiT_STR, 0, NULL, 0, 0, 0, NULL },
+};
+
+static const scpi_par_t pMmemHex[] = {
+    { "path",   scpiT_STR, 0, NULL, 0, 0, 0, NULL },
+    { "offset", scpiT_INT, 0, NULL, 0, 0, 0, NULL },
+    { "len",    scpiT_INT, 0, NULL, 0, 0, 0, NULL },
+};
+
+static const scpi_par_t pDlogInt[] = {
+    { "ms", scpiT_INT, scpiPF_MMD, NULL, 100, 60000, 1000, NULL },
+};
+
+static const scpi_par_t pDlogMaxSize[] = {
+    { "bytes", scpiT_INT, scpiPF_MMD, NULL, 16384, 655360, 524288, NULL },
+};
+
+static const scpi_par_t pDlogRead[] = {
+    { "start_idx", scpiT_INT, 0, NULL, 0, 0, 0, NULL },
+    { "count",     scpiT_INT, 0, NULL, 0, 0, 0, NULL },
+};
+
 static int fn_syst_info_url_q(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)v; (void)n;
@@ -2055,6 +2259,20 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "AUDio:CAPture:STARt",           0, NULL,      0, fn_aud_cap_start,  NULL, 0, NULL,                "start armed audio capture (requires local REC ARM & 6E400005)" },
     { "AUDio:CAPture:STOP",            0, NULL,      0, fn_aud_cap_stop,   NULL, 0, NULL,                "stop active audio capture / transfer cleanly" },
     { "AUDio:CAPture:STATus",          0, NULL,      0, NULL,              NULL, 0, fn_aud_cap_stat_q,   "CSV: STATE,MODE,CODEC,RATE,ARM,ARM_REM,BYTES,SAMPLES,DROPS,XFER_MS" },
+    { "MMEMory:STATus",                0, NULL,      0, NULL,              NULL, 0, fn_mmem_stat_q,      "LittleFS status: MOUNTED,USED_BLK,TOTAL_BLK,FREE_B,TOTAL_B" },
+    { "MMEMory:CATalog",               0, NULL,      0, NULL,              pMmemDirOpt, 1, fn_mmem_cat_q,"catalog directory (default /log): used_b,free_b[,\"name,F|D,size_b\"]" },
+    { "MMEMory:DATA:HEX",              0, NULL,      0, NULL,              pMmemHex, 3, fn_mmem_hex_q,   "read 1..96 bytes as uppercase hex: read_len,eof,HEX" },
+    { "MMEMory:DELete",                0, pMmemPath, 1, fn_mmem_del,       NULL, 0, NULL,                "delete file on LittleFS (-256 missing, -221 active log)" },
+    { "MMEMory:FORMat",                0, NULL,      0, fn_mmem_form,      NULL, 0, NULL,                "format 704 KiB LittleFS partition (requires SYST:DIAG ON)" },
+    { "DATA:LOG:INTerval",             0, pDlogInt,  1, fn_dlog_int,       NULL, 0, fn_dlog_int_q,       "standalone logger interval in ms (100..60000, DEF 1000)" },
+    { "DATA:LOG:MODE",                 0, pMicStr,   1, fn_dlog_mode,      NULL, 0, fn_dlog_mode_q,      "standalone logger full policy: CIRCular|CIRC|STOP (DEF CIRC)" },
+    { "DATA:LOG:MAXSize",              0, pDlogMaxSize, 1, fn_dlog_maxsize,NULL, 0, fn_dlog_maxsize_q,   "max /log/meas.bin size in bytes (16384..655360, DEF 524288)" },
+    { "DATA:LOG:EVENts",               0, pOnOff,    1, fn_dlog_events,    NULL, 0, fn_dlog_events_q,    "mirror event log to /log/events.csv ON|OFF|1|0 (resets OFF on *RST)" },
+    { "DATA:LOG:STARt",                0, NULL,      0, fn_dlog_start,     NULL, 0, NULL,                "start standalone flash measurement logger" },
+    { "DATA:LOG:STOP",                 0, NULL,      0, fn_dlog_stop,      NULL, 0, NULL,                "stop standalone flash measurement logger and flush staged records" },
+    { "DATA:LOG:CLEar",                0, NULL,      0, fn_dlog_clear,     NULL, 0, NULL,                "remove /log/meas.{bin,old} and /log/events.{csv,old} (-221 while active)" },
+    { "DATA:LOG:STATus",               0, NULL,      0, NULL,              NULL, 0, fn_dlog_stat_q,      "logger status: ACTIVE,INT_MS,MODE,RECS,BYTES,DROPS,EVENTS" },
+    { "DATA:LOG:READ",                 0, NULL,      0, NULL,              pDlogRead, 2, fn_dlog_read_q, "read 1..3 logged records: ret_n,total[;idx,ts_ms,syn,V,A,W,C]" },
     { "FETCh",                         0, NULL, 0, NULL,            NULL, 0, fn_fetch_q,           "CSV: V,A,W,Ah,Wh,D+,D-,C" },
     { "DIAG:TOUCh:TAP",                0, pDiagTap,   2, fn_diag_tap,   NULL, 0, NULL,             "DIAG (unlock): inject logical touch tap x,y" },
     { "DIAG:TOUCh:SWIPe",              0, pDiagSwipe, 4, fn_diag_swipe, NULL, 0, NULL,             "DIAG (unlock): inject logical touch swipe" },

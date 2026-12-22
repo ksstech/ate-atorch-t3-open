@@ -13,6 +13,7 @@
 #include "system/spinlock.h"
 #include "usb/otg.h"
 #include "t3_sampler.h"
+#include "t3_fs.h"
 #include "t3_dbg.h"
 #include "t3_time.h"
 #include "t3_audio.h"
@@ -217,6 +218,46 @@ static const t3_nvcal_ops_t s_bsp_nvcal_ops = {
     .read     = bsp_nvcal_read_cb,
     .write    = bsp_nvcal_write_cb,
     .erase_4k = bsp_nvcal_erase_cb,
+};
+
+static OS_MUTEX          s_fs_mutex;
+static spinlock_t        s_fs_lock;
+static t3_fs_engine_t    s_fs;
+static volatile uint8_t  s_fs_ready = 0U;
+
+static int bsp_fs_read_cb(void *ctx, uint32_t rel_off, uint8_t *buf, uint32_t len)
+{
+    (void)ctx;
+    return t3_bsp_lfs_read((u32)rel_off, (u8 *)buf, (u32)len);
+}
+static int bsp_fs_prog_cb(void *ctx, uint32_t rel_off, const uint8_t *buf, uint32_t len)
+{
+    (void)ctx;
+    return t3_bsp_lfs_prog((u32)rel_off, (const u8 *)buf, (u32)len);
+}
+static int bsp_fs_erase_cb(void *ctx, uint32_t rel_off)
+{
+    (void)ctx;
+    return t3_bsp_lfs_erase_4k((u32)rel_off);
+}
+static void bsp_fs_lock_cb(void *ctx)   { (void)ctx; spin_lock(&s_fs_lock); }
+static void bsp_fs_unlock_cb(void *ctx) { (void)ctx; spin_unlock(&s_fs_lock); }
+static void bsp_fs_wake_cb(void *ctx)   { (void)ctx; t3_ble_scpi_wake_tx(); }
+static void bsp_fs_event_cb(void *ctx, uint8_t sev, uint8_t src, const char *tag,
+                            int32_t v1, int32_t v2)
+{
+    (void)ctx;
+    t3_sampler_log_event(sev, src, tag, v1, v2);
+}
+
+static const t3_fs_ops_t s_bsp_fs_ops = {
+    .read       = bsp_fs_read_cb,
+    .prog       = bsp_fs_prog_cb,
+    .erase_4k   = bsp_fs_erase_cb,
+    .lock       = bsp_fs_lock_cb,
+    .unlock     = bsp_fs_unlock_cb,
+    .wake_flush = bsp_fs_wake_cb,
+    .on_event   = bsp_fs_event_cb,
 };
 
 static uint32_t cal_now_epoch_s(void)
@@ -1131,6 +1172,24 @@ static void sampler_task(void *priv)
             }
         }
 
+        /* 2b. Zero-jitter standalone logger staging (32-slot RAM ring only; zero flash I/O) */
+        if (s_fs_ready && s_fs.log_active) {
+            uint64_t l_ts  = 0ULL;
+            uint8_t  l_syn = 0U;
+            time_now_locked(&l_ts, &l_syn);
+            os_mutex_pend(&s_snap_mutex, 0);
+            uint8_t l_ina_ok = s_snap.ina_valid;
+            int32_t l_v_uv   = s_snap.vbus_uv;
+            int32_t l_i_ua   = s_snap.ibus_ua;
+            int64_t l_p_uw   = s_snap.power_uw;
+            uint8_t l_tmp_ok = s_snap.temp_valid;
+            int16_t l_tmp_dc = s_snap.temp_deci_c;
+            os_mutex_post(&s_snap_mutex);
+            t3_fs_sampler_tick(&s_fs, now_ms, l_ts, l_syn,
+                               l_ina_ok, l_v_uv, l_i_ua, l_p_uw,
+                               l_tmp_ok, l_tmp_dc);
+        }
+
         /* 3. 5 Hz (200 ms drift-free cadence) history ring buffer + SC7A20 (R1-15, R2-03) */
         if ((uint32_t)(now_ms - last_hist_ms) >= 200U) {
             last_hist_ms += 200U;
@@ -1335,8 +1394,31 @@ int t3_sampler_start(void)
     t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "BOOT", 0, 0);
     os_mutex_create(&s_snap_mutex);
     os_mutex_create(&s_cfg_mutex);
+    os_mutex_create(&s_fs_mutex);
+    spin_lock_init(&s_fs_lock);
+    t3_fs_init(&s_fs, &s_bsp_fs_ops, NULL);
+    s_fs_ready = 1U;
     os_sem_create(&s_sampler_sem, 0);
     return task_create(sampler_task, NULL, "t3_sampler");
+}
+
+void t3_sampler_fs_boot_init(void)
+{
+    if (!s_fs_ready) return;
+    os_mutex_pend(&s_fs_mutex, 0);
+    (void)t3_fs_boot_mount(&s_fs);
+    os_mutex_post(&s_fs_mutex);
+}
+
+void t3_sampler_fs_flush_tick(uint32_t now_ms)
+{
+    if (!s_fs_ready || !s_fs.mounted) return;
+    if (s_fs.meas_head == s_fs.meas_tail && s_fs.ev_head == s_fs.ev_tail) {
+        return;
+    }
+    os_mutex_pend(&s_fs_mutex, 0);
+    (void)t3_fs_flush(&s_fs, now_ms, 0U);
+    os_mutex_post(&s_fs_mutex);
 }
 
 void t3_sampler_log_event(uint8_t sev, uint8_t src, const char *tag, int32_t v1, int32_t v2)
@@ -1346,6 +1428,25 @@ void t3_sampler_log_event(uint8_t sev, uint8_t src, const char *tag, int32_t v1,
     uint8_t  synced = 0U;
     time_now_locked(&ts_ms, &synced);
     (void)t3_evlog_push(&s_evlog, ts_ms, synced, sev, src, tag, v1, v2);
+    if (s_fs_ready && s_fs.events_enabled) {
+        t3_evlog_entry_t mev;
+        memset(&mev, 0, sizeof(mev));
+        mev.ts_ms  = ts_ms;
+        mev.v1     = v1;
+        mev.v2     = v2;
+        mev.synced = synced ? 1U : 0U;
+        mev.sev    = (sev > 7U) ? 7U : sev;
+        mev.src    = (src > 3U) ? 0U : src;
+        size_t i = 0U;
+        const char *st = (tag && tag[0]) ? tag : "EVENT";
+        while (st[i] != '\0' && i < (T3_EVLOG_TAG_MAX - 1U)) {
+            unsigned char c = (unsigned char)st[i];
+            mev.tag[i] = (c < 0x21U || c > 0x7EU || c == ',') ? '_' : (char)c;
+            i++;
+        }
+        mev.tag[i] = '\0';
+        t3_fs_stage_event(&s_fs, &mev);
+    }
 }
 
 int t3_sampler_evlog_peek(t3_evlog_entry_t *out, t3_evlog_peek_tok_t *tok)
@@ -1659,6 +1760,11 @@ void t3_sampler_reset_defaults(void)
     if (g_t3_dbg_level != (uint8_t)T3_DBG_OFF) {
         g_t3_dbg_level = (uint8_t)T3_DBG_OFF;
         t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_DBG_LVL", 0, 1);
+    }
+    if (s_fs_ready && (s_fs.log_active || s_fs.events_enabled)) {
+        os_mutex_pend(&s_fs_mutex, 0);
+        t3_fs_log_on_rst(&s_fs, t3_now_ms());
+        os_mutex_post(&s_fs_mutex);
     }
 }
 
@@ -3206,7 +3312,8 @@ static int ops_diag_get_mem(void *ctx, char *buf, size_t cap)
                               sizeof(s_vib) + sizeof(s_mic) +
                               sizeof(s_hfast) + sizeof(s_hslow) + sizeof(s_ripple_buf) +
                               sizeof(s_i2c_stress) + sizeof(s_acc_cal) + sizeof(s_ripp_cal) +
-                              sizeof(s_trim_cal) + sizeof(s_oem_cal) + sizeof(s_nvcal)) +
+                              sizeof(s_trim_cal) + sizeof(s_oem_cal) + sizeof(s_nvcal) +
+                              sizeof(s_fs_mutex) + sizeof(s_fs)) +
                    t3_audio_static_ram_bytes();
     mc.ui_b      = t3_ui_static_ram_bytes();
     mc.ble_b     = t3_ble_scpi_static_ram_bytes();
@@ -3442,6 +3549,173 @@ static int ops_diag_lcd_probe(void *ctx, char *buf, size_t cap)
     return t3_ui_diag_lcd_probe(buf, cap);
 }
 
+static int ops_fs_get_status(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_format_status(&s_fs, buf, cap);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_fs_catalog(void *ctx, const char *dir, char *buf, size_t cap)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_catalog(&s_fs, dir, buf, cap);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_fs_read_hex(void *ctx, const char *path, int32_t offset, int32_t len,
+                           char *buf, size_t cap)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_read_hex(&s_fs, path, offset, len, buf, cap);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_fs_delete(void *ctx, const char *path)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_delete(&s_fs, path);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_fs_format(void *ctx)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_format(&s_fs);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_set_interval(void *ctx, int32_t interval_ms)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_set_interval(&s_fs, interval_ms, T3_CFG_SRC_SCPI);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_get_interval(void *ctx, uint32_t *interval_ms)
+{
+    (void)ctx;
+    if (!interval_ms) return -200;
+    os_mutex_pend(&s_fs_mutex, 0);
+    *interval_ms = t3_fs_log_get_interval(&s_fs);
+    os_mutex_post(&s_fs_mutex);
+    return 0;
+}
+
+static int ops_dlog_set_mode(void *ctx, uint8_t mode)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_set_mode(&s_fs, mode, T3_CFG_SRC_SCPI);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_get_mode(void *ctx, uint8_t *mode)
+{
+    (void)ctx;
+    if (!mode) return -200;
+    os_mutex_pend(&s_fs_mutex, 0);
+    *mode = t3_fs_log_get_mode(&s_fs);
+    os_mutex_post(&s_fs_mutex);
+    return 0;
+}
+
+static int ops_dlog_set_maxsize(void *ctx, int32_t max_size_b)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_set_maxsize(&s_fs, max_size_b, T3_CFG_SRC_SCPI);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_get_maxsize(void *ctx, uint32_t *max_size_b)
+{
+    (void)ctx;
+    if (!max_size_b) return -200;
+    os_mutex_pend(&s_fs_mutex, 0);
+    *max_size_b = t3_fs_log_get_maxsize(&s_fs);
+    os_mutex_post(&s_fs_mutex);
+    return 0;
+}
+
+static int ops_dlog_set_events(void *ctx, uint8_t enable)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_set_events(&s_fs, enable, T3_CFG_SRC_SCPI);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_get_events(void *ctx, uint8_t *enabled)
+{
+    (void)ctx;
+    if (!enabled) return -200;
+    os_mutex_pend(&s_fs_mutex, 0);
+    *enabled = t3_fs_log_get_events(&s_fs);
+    os_mutex_post(&s_fs_mutex);
+    return 0;
+}
+
+static int ops_dlog_start(void *ctx)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_start(&s_fs, t3_now_ms());
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_stop(void *ctx)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_stop(&s_fs, t3_now_ms(), 0);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_clear(void *ctx)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_clear(&s_fs);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_get_status(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_status(&s_fs, t3_now_ms(), buf, cap);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
+static int ops_dlog_read(void *ctx, int32_t start_idx, int32_t count, char *buf, size_t cap)
+{
+    (void)ctx;
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_fs_log_read(&s_fs, t3_now_ms(), start_idx, count, buf, cap);
+    os_mutex_post(&s_fs_mutex);
+    return rc;
+}
+
 static const t3_meas_ops_t s_sampler_ops = {
     .get_snapshot       = ops_get_snap,
     .reset_accumulators = ops_reset_acc,
@@ -3567,6 +3841,24 @@ static const t3_meas_ops_t s_sampler_ops = {
     .diag_lcd_probe       = ops_diag_lcd_probe,
     .set_home_layout      = ops_set_home_layout,
     .get_home_layout      = ops_get_home_layout,
+    .fs_get_status        = ops_fs_get_status,
+    .fs_catalog           = ops_fs_catalog,
+    .fs_read_hex          = ops_fs_read_hex,
+    .fs_delete            = ops_fs_delete,
+    .fs_format            = ops_fs_format,
+    .dlog_set_interval    = ops_dlog_set_interval,
+    .dlog_get_interval    = ops_dlog_get_interval,
+    .dlog_set_mode        = ops_dlog_set_mode,
+    .dlog_get_mode        = ops_dlog_get_mode,
+    .dlog_set_maxsize     = ops_dlog_set_maxsize,
+    .dlog_get_maxsize     = ops_dlog_get_maxsize,
+    .dlog_set_events      = ops_dlog_set_events,
+    .dlog_get_events      = ops_dlog_get_events,
+    .dlog_start           = ops_dlog_start,
+    .dlog_stop            = ops_dlog_stop,
+    .dlog_clear           = ops_dlog_clear,
+    .dlog_get_status      = ops_dlog_get_status,
+    .dlog_read            = ops_dlog_read,
 };
 
 const t3_meas_ops_t *t3_sampler_get_meas_ops(void)

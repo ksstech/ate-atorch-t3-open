@@ -23,6 +23,8 @@
  *              and runtime BR35 mic analog PGA gain (0..5, ADA_CON1[26:24]) + reg readback.
  *   - v0.6 P2: add task-context and address-bounded T3C1 NOR flash read/write/erase hooks
  *              (0x1F0000..0x1F1FFF & 0x1FE000..0x1FEFFF, ble_busy_wait_idle + tzflash_origin_read).
+ *   - v0.6 P3: add task-context and address-bounded 704 KiB LittleFS NOR flash hooks
+ *              (0x140000..0x1EFFFF, 176 x 4 KiB sectors, ble_busy_wait_idle + tzflash_origin_read).
  */
 #include "app_config.h"
 #include "system/includes.h"
@@ -1602,6 +1604,62 @@ int t3_bsp_nvcal_erase_4k(u32 addr)
     /* Wait for BLE radio idle before ~30-50 ms IRQ-disabled 4 KiB sector erase (bt.c @ 0xc06712c). */
     ble_busy_wait_idle(0);
     return (tzflash_ioctl(IOCTL_ERASE_SECTOR, addr) == 0) ? 0 : -1;
+}
+
+/* --- Bounded 704 KiB LittleFS NOR Flash Hooks (0x140000..0x1EFFFF, 176 x 4 KiB) --- */
+
+#define T3_BSP_LFS_BASE_ADDR  0x00140000U
+#define T3_BSP_LFS_SIZE_BYTES 0x000B0000U
+#define T3_BSP_LFS_END_ADDR   0x001F0000U
+
+static int lfs_check_task_and_range(u32 rel_off, u32 len, u32 *out_abs_addr)
+{
+    if (cpu_in_irq() || cpu_irq_disabled()) {
+        return -1;
+    }
+    if (len == 0U || len > T3_BSP_LFS_SIZE_BYTES || rel_off > (T3_BSP_LFS_SIZE_BYTES - len)) {
+        return -1;
+    }
+    u32 abs_addr = T3_BSP_LFS_BASE_ADDR + rel_off;
+    if (abs_addr < T3_BSP_LFS_BASE_ADDR || abs_addr > (T3_BSP_LFS_END_ADDR - len)) {
+        return -1;
+    }
+    *out_abs_addr = abs_addr;
+    return 0;
+}
+
+int t3_bsp_lfs_read(u32 rel_off, u8 *buf, u32 len)
+{
+    u32 abs_addr = 0U;
+    if (!buf || lfs_check_task_and_range(rel_off, len, &abs_addr) != 0) {
+        return -1;
+    }
+    return (tzflash_origin_read(buf, abs_addr, len) == (int)len) ? 0 : -1;
+}
+
+int t3_bsp_lfs_prog(u32 rel_off, const u8 *buf, u32 len)
+{
+    u32 abs_addr = 0U;
+    if (!buf || lfs_check_task_and_range(rel_off, len, &abs_addr) != 0) {
+        return -1;
+    }
+    return (tzflash_write(buf, len, abs_addr) == (int)len) ? 0 : -1;
+}
+
+int t3_bsp_lfs_erase_4k(u32 rel_off)
+{
+    if (cpu_in_irq() || cpu_irq_disabled()) {
+        return -1;
+    }
+    if (rel_off >= T3_BSP_LFS_SIZE_BYTES || (rel_off & 0xFFFU) != 0U) {
+        return -1;
+    }
+    u32 abs_addr = T3_BSP_LFS_BASE_ADDR + rel_off;
+    if (abs_addr < T3_BSP_LFS_BASE_ADDR || abs_addr >= T3_BSP_LFS_END_ADDR) {
+        return -1;
+    }
+    ble_busy_wait_idle(0);
+    return (tzflash_ioctl(IOCTL_ERASE_SECTOR, abs_addr) == 0) ? 0 : -1;
 }
 
 /* --- On-Demand Internal Audio ADC (dB Meter & 16-Band Spectrum) --- */
