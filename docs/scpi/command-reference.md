@@ -71,6 +71,11 @@
 | `SYSTem:LOG:POP?` | Pop next event (`<ts_ms>,<synced>,<sev>,<src>,<tag>,<v1>,<v2>`) or `EMPTY` (overwrite-oldest 64-slot ring; after evictions, `<ts_ms>,<synced>,4,SYS,EVLOG_DROP,<dropped_count>,0` is emitted first; shared consumer with `6E400004` notify) | `-200` |
 | `SYSTem:LOG:CLEar` | Clear buffered events and drop counters | `-200` |
 | `SYSTem:COMMunicate:BLE:STATe?` | `CONNECTED,MTU=517,NOTIFY=1` or `DISCONNECTED` | `-200` |
+| `SYSTem:COMMunicate:BLE:PEER?` | `"<AA:BB:CC:DD:EE:FF>",<addr_type>` when connected, or `"NONE",-1` when disconnected | `-200` |
+| `SYSTem:COMMunicate:BLE:ACL?` | `STATE=<0\|1>,COUNT=<0..4>,DENIED=<u32>,PEER="<mac\|NONE>",LIST="<mac0>[;<mac1>...]"` | `-200` |
+| `SYSTem:COMMunicate:BLE:ACL:ADD "<mac>"\|"PEER"` | Add up to `4` central MACs (`AA:BB:CC:DD:EE:FF` or `"PEER"` for active central) and persist to `/cfg/ble_acl.bin` | `-221` locked (`27`), `-222` full (`4`), `-224` bad MAC/no peer |
+| `SYSTem:COMMunicate:BLE:ACL:STATe <ON\|OFF\|1\|0>` | Enable/disable persistent BLE peer-MAC allowlist (refuses `ON` with `-221` if `COUNT == 0` or active peer not in list) | `-221` locked/conflict, `-224` bad token |
+| `SYSTem:COMMunicate:BLE:ACL:CLEar` | Disable ACL, clear allowlist, remove `/cfg/ble_acl.bin` (also recoverable locally on `PAGE_SETTINGS` when disconnected) | `-221` locked (`27`) |
 
 ---
 

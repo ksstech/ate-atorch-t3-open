@@ -27,6 +27,7 @@
 #include "t3_fs.h"
 #include "t3_help.h"
 #include "t3_ota.h"
+#include "t3_ble_acl.h"
 
 /* Static 704 KiB backing store for LittleFS 1 -> 0 NOR simulator (0x140000..0x1EFFFF). */
 static uint8_t s_lfs_nor_mem[T3_FS_SIZE_BYTES];
@@ -2150,6 +2151,14 @@ static void ota_test_build_slot(uint8_t *slot_out, uint32_t *out_slot_len,
     *out_slot_len = padded;
     free(plain);
 }
+
+static t3_ble_acl_t s_test_acl;
+static int test_acl_peer_q(void *c, char *b, size_t n) { (void)c; return t3_ble_acl_get_peer(&s_test_acl, b, n); }
+static int test_acl_q(void *c, char *b, size_t n)      { (void)c; return t3_ble_acl_get_status(&s_test_acl, b, n); }
+static int test_acl_add(void *c, const char *a)        { (void)c; return t3_ble_acl_add(&s_test_acl, a); }
+static int test_acl_set(void *c, uint8_t e)            { (void)c; return t3_ble_acl_set_state(&s_test_acl, e); }
+static int test_acl_clr(void *c)                       { (void)c; return t3_ble_acl_clear(&s_test_acl); }
+static void acl_scpi_diag_log_locked(void *ctx, int32_t cid) { (void)ctx; assert(cid == 27); }
 
 int main(int argc, char **argv)
 {
@@ -5351,7 +5360,7 @@ int main(int argc, char **argv)
          * isolation, and top_sig DG pill repaint-cache trigger */
         {
             /* 40a: Single version string & boot defaults */
-            assert(strcmp(T3_FW_VERSION, "0.5.3-scpi") == 0);
+            assert(strcmp(T3_FW_VERSION, "0.6.0-scpi") == 0);
             send_and_expect(&ch, &cap, "*RST\n", "");
             send_and_expect(&ch, &cap, "SYST:DIAG?\n", "0\n");
             send_and_expect(&ch, &cap, "SYST:DIAG:STAT?\n", "0\n");
@@ -7302,6 +7311,101 @@ int main(int argc, char **argv)
         free(new_app);
         free(oem_res);
         free(old_app);
+        g_pass += 4;
+    }
+
+    /* ======================================================================
+     * v0.6.0 Phase 6: BLE Central Peer-MAC Allowlist (Section 55)
+     * ====================================================================== */
+    {
+        memset(&s_osim, 0, sizeof(s_osim));
+        s_osim.mem = s_nor2m;
+        memset(s_osim.mem, 0xFF, 0x200000U);
+        static const t3_fs_ops_t k_acl_fs_ops = {
+            .read = ota_sim_fs_read, .prog = ota_sim_fs_prog, .erase_4k = ota_sim_fs_erase,
+        };
+        t3_fs_init(&s_osim.fs, &k_acl_fs_ops, &s_osim);
+        assert(t3_fs_boot_mount(&s_osim.fs) == 0);
+        t3_ble_acl_init(&s_test_acl, &s_osim.fs, NULL, NULL);
+        assert(t3_ble_acl_load(&s_test_acl) == 0);
+
+        t3_meas_ops_t acl_ops = s_mock_ops;
+        s_osim.diag_unlocked = 0U;
+        acl_ops.diag_set_unlocked = ota_scpi_diag_set;
+        acl_ops.diag_get_unlocked = ota_scpi_diag_get;
+        acl_ops.diag_log_locked = acl_scpi_diag_log_locked;
+        acl_ops.ble_peer_q = test_acl_peer_q;
+        acl_ops.ble_acl_q = test_acl_q;
+        acl_ops.ble_acl_add = test_acl_add;
+        acl_ops.ble_acl_set_state = test_acl_set;
+        acl_ops.ble_acl_clear = test_acl_clr;
+
+        t3_scpi_config_t acfg = {
+            .serial = "000001", .fw_version = T3_FW_VERSION,
+            .num_chans = 1, .meas_ops = &acl_ops, .meas_ctx = &s_osim,
+        };
+        assert(t3_scpi_global_init(&acfg) == 0);
+        t3_scpi_chan_t ach;
+        tx_capture_t acap;
+        cap_clear(&acap);
+        t3_scpi_chan_init(&ach, 0, cap_write, &acap);
+
+        /* 1. Default-open state & disconnected PEER? */
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:PEER?\n", "\"NONE\",-1\n");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL?\n",
+                        "STATE=0,COUNT=0,DENIED=0,PEER=\"NONE\",LIST=\"\"\n");
+
+        /* 2. Mutations locked when SYST:DIAG OFF */
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:ADD \"11:22:33:44:55:66\"\n", "");
+        send_and_expect(&ach, &acap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+
+        /* 3. Connect peer AA:BB:CC:DD:EE:FF (HCI LE = FF,EE,DD,CC,BB,AA), type=1 */
+        const uint8_t peer1_le[6] = { 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA };
+        assert(t3_ble_acl_on_connect(&s_test_acl, 1U, peer1_le) == 0);
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:PEER?\n", "\"AA:BB:CC:DD:EE:FF\",1\n");
+
+        /* 4. Unlock DIAG, test self-lockout refusal (STAT ON with COUNT=0 or peer not in list) */
+        send_and_expect(&ach, &acap, "SYST:DIAG ON\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:STAT ON\n", "");
+        send_and_expect(&ach, &acap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:ADD \"11:22:33:44:55:66\"\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:STAT ON\n", "");
+        send_and_expect(&ach, &acap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+
+        /* 5. Add "PEER" + idempotent duplicate + up to 4 MACs + reject 5th (-222) */
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:ADD \"PEER\"\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:ADD \"aa:bb:cc:dd:ee:ff\"\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:STAT ON\n", "");
+        send_and_expect(&ach, &acap, "SYST:ERR?\n", "0,\"No error\"\n");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:ADD \"22:33:44:55:66:77\"\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:ADD \"33:44:55:66:77:88\"\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:ADD \"44:55:66:77:88:99\"\n", "");
+        send_and_expect(&ach, &acap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
+
+        /* 6. Unauthorized peer rejected (DENIED=1), authorized peer allowed */
+        t3_ble_acl_on_disconnect(&s_test_acl);
+        const uint8_t bad_le[6] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
+        assert(t3_ble_acl_on_connect(&s_test_acl, 0U, bad_le) == -1);
+        t3_ble_acl_on_disconnect(&s_test_acl);
+        assert(t3_ble_acl_on_connect(&s_test_acl, 1U, peer1_le) == 0);
+        cap_clear(&acap);
+        t3_scpi_chan_feed(&ach, (const uint8_t *)"SYST:COMM:BLE:ACL?\n", 19);
+        assert(strstr(acap.buf, "STATE=1,COUNT=4,DENIED=1,PEER=\"AA:BB:CC:DD:EE:FF\"") != NULL);
+
+        /* 7. Power-cycle persistence across LittleFS remount */
+        t3_fs_init(&s_osim.fs, &k_acl_fs_ops, &s_osim);
+        assert(t3_fs_boot_mount(&s_osim.fs) == 0);
+        t3_ble_acl_init(&s_test_acl, &s_osim.fs, NULL, NULL);
+        assert(t3_ble_acl_load(&s_test_acl) == 0);
+        assert(t3_ble_acl_is_enabled(&s_test_acl) == 1U);
+        assert(t3_ble_acl_on_connect(&s_test_acl, 0U, bad_le) == -1);
+        assert(t3_ble_acl_on_connect(&s_test_acl, 1U, peer1_le) == 0);
+
+        /* 8. Clear ACL */
+        send_and_expect(&ach, &acap, "SYST:DIAG ON\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL:CLE\n", "");
+        send_and_expect(&ach, &acap, "SYST:COMM:BLE:ACL?\n",
+                        "STATE=0,COUNT=0,DENIED=0,PEER=\"AA:BB:CC:DD:EE:FF\",LIST=\"\"\n");
         g_pass += 4;
     }
 

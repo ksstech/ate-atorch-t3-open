@@ -31,6 +31,7 @@ static OS_SEM s_rx_sem;
 static OS_SEM s_tx_sem;
 
 static volatile uint8_t  s_connected     = 0;
+static volatile uint8_t  s_acl_denied    = 0;
 static volatile uint16_t s_mtu           = 23;
 static volatile uint8_t  s_nus_notify_en = 0;
 static volatile uint8_t  s_log_notify_en = 0;
@@ -53,8 +54,19 @@ static t3_scpi_chan_t s_ble_chan;
 
 /* --- btstack task callbacks (must be fast & non-blocking) --- */
 
-void t3_ble_scpi_on_connect(uint16_t con_handle)
+int t3_ble_scpi_on_connect_ex(uint16_t con_handle, uint8_t addr_type, const uint8_t peer_le6[6])
 {
+    if (peer_le6 && t3_sampler_ble_acl_on_connect(addr_type, peer_le6) != 0) {
+        s_acl_denied    = 1;
+        s_connected     = 0;
+        s_nus_notify_en = 0;
+        s_log_notify_en = 0;
+        s_aud_notify_en = 0;
+        t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "BLE_ACL_DENY",
+                             (int32_t)addr_type, (int32_t)con_handle);
+        return -1;
+    }
+    s_acl_denied    = 0;
     s_connected     = 1;
     s_mtu           = 23;
     s_nus_notify_en = 0;
@@ -64,10 +76,17 @@ void t3_ble_scpi_on_connect(uint16_t con_handle)
     t3_rx_ring_mark_reset(&s_rx_ring);
     t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "BLE_CONN", (int32_t)con_handle, 0);
     os_sem_post(&s_rx_sem);
+    return 0;
+}
+
+void t3_ble_scpi_on_connect(uint16_t con_handle)
+{
+    (void)t3_ble_scpi_on_connect_ex(con_handle, 0U, NULL);
 }
 
 void t3_ble_scpi_on_disconnect(void)
 {
+    s_acl_denied    = 0;
     s_connected     = 0;
     s_mtu           = 23;
     s_nus_notify_en = 0;
@@ -80,6 +99,7 @@ void t3_ble_scpi_on_disconnect(void)
     t3_ui_disarm_ota();
     t3_audio_on_ble_disconnect();
     t3_sampler_on_ble_disconnect();
+    t3_sampler_ble_acl_on_disconnect();
     t3_rx_ring_mark_reset(&s_rx_ring);
     t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "BLE_DISC", 0, 0);
     os_sem_post(&s_rx_sem);
@@ -95,11 +115,13 @@ void t3_ble_scpi_on_mtu(uint16_t mtu)
 
 void t3_ble_scpi_on_cccd(uint8_t enabled)
 {
+    if (s_acl_denied) return;
     s_nus_notify_en = enabled ? 1U : 0U;
 }
 
 void t3_ble_scpi_on_log_cccd(uint8_t enabled)
 {
+    if (s_acl_denied) return;
     s_log_notify_en = enabled ? 1U : 0U;
     if (s_log_notify_en) {
         os_sem_post(&s_rx_sem);
@@ -108,6 +130,7 @@ void t3_ble_scpi_on_log_cccd(uint8_t enabled)
 
 void t3_ble_scpi_on_aud_cccd(uint8_t enabled)
 {
+    if (s_acl_denied) return;
     s_aud_notify_en = enabled ? 1U : 0U;
     if (s_aud_notify_en) {
         os_sem_post(&s_rx_sem);
@@ -131,7 +154,7 @@ uint8_t t3_ble_scpi_aud_ready(uint16_t *out_mtu)
 
 void t3_ble_scpi_on_rx(const uint8_t *data, uint16_t len)
 {
-    if (!data || len == 0) return;
+    if (s_acl_denied || !data || len == 0) return;
     size_t pushed = t3_rx_ring_push(&s_rx_ring, data, len);
     s_rx_bytes += (uint32_t)pushed;
     os_sem_post(&s_rx_sem);

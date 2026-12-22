@@ -6,7 +6,7 @@
 #ifndef T3_VERSION_H
 #define T3_VERSION_H
 
-#define T3_FW_VERSION   "0.5.3-scpi"
+#define T3_FW_VERSION   "0.6.0-scpi"
 #define T3_SOURCE_URL   "https://github.com/ksstech/ate-atorch-t3-open"
 #define T3_SOURCE_UPPER "GITHUB.COM/KSSTECH/ATE-ATORCH-T3-OPEN"
 

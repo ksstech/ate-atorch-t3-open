@@ -118,6 +118,12 @@ void t3_sampler_evlog_consume(const t3_evlog_peek_tok_t *tok, uint8_t delivered)
 void t3_sampler_fs_boot_init(void);
 void t3_sampler_fs_flush_tick(uint32_t now_ms);
 
+/* v0.6.0 Phase 6: BLE central peer-MAC allowlist hooks */
+int     t3_sampler_ble_acl_on_connect(uint8_t addr_type, const uint8_t peer_le6[6]);
+void    t3_sampler_ble_acl_on_disconnect(void);
+uint8_t t3_sampler_ble_acl_is_enabled(void);
+void    t3_sampler_ble_acl_clear_local(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -116,6 +116,7 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "core" / "t3_fs.h",
         REPO_ROOT / "firmware" / "core" / "t3_help.h",
         REPO_ROOT / "firmware" / "core" / "t3_ota.h",
+        REPO_ROOT / "firmware" / "core" / "t3_ble_acl.h",
         REPO_ROOT / "firmware" / "core" / "t3_popup.h",
         REPO_ROOT / "firmware" / "core" / "t3_meas.h",
         REPO_ROOT / "firmware" / "core" / "t3_version.h",
@@ -159,6 +160,7 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "core" / "t3_fs.c",
         REPO_ROOT / "firmware" / "core" / "t3_help.c",
         REPO_ROOT / "firmware" / "core" / "t3_ota.c",
+        REPO_ROOT / "firmware" / "core" / "t3_ble_acl.c",
         REPO_ROOT / "firmware" / "core" / "t3_popup.c",
         REPO_ROOT / "firmware" / "core" / "t3_sampler.c",
         REPO_ROOT / "firmware" / "proto" / "t3_scpi.c",
@@ -394,7 +396,7 @@ def main() -> int:
         txt,
         "static void can_send_now_wakeup(void)\n{\n    putchar('E');",
         "extern void t3_ble_scpi_on_can_send(void);\n"
-        "extern void t3_ble_scpi_on_connect(u16 con_handle);\n"
+        "extern int t3_ble_scpi_on_connect_ex(u16 con_handle, u8 addr_type, const u8 *peer_le6);\n"
         "extern void t3_ble_scpi_on_disconnect(void);\n"
         "extern void t3_ble_scpi_on_mtu(u16 mtu);\n"
         "extern void t3_ble_scpi_on_cccd(u8 enabled);\n"
@@ -421,7 +423,16 @@ def main() -> int:
         txt,
         "                hci_con_handle_t con_handle = little_endian_read_16(packet, 4);",
         "                hci_con_handle_t con_handle = little_endian_read_16(packet, 4);\n"
-        "                t3_ble_scpi_on_connect(con_handle);",
+        "                log_info(\"HCI_SUBEVENT_LE_CONNECTION_COMPLETE: %0x\\n\", con_handle);\n"
+        "                bt_rcsp_set_conn_info(con_handle, NULL, true);\n"
+        "                if (t3_ble_scpi_on_connect_ex(con_handle, packet[7], &packet[8]) != 0) {\n"
+        "                    if (app_ble_get_hdl_con_handle(rcsp_server_ble_hdl) == con_handle) {\n"
+        "                        app_ble_disconnect(rcsp_server_ble_hdl);\n"
+        "                    } else if (app_ble_get_hdl_con_handle(rcsp_server_ble_hdl1) == con_handle) {\n"
+        "                        app_ble_disconnect(rcsp_server_ble_hdl1);\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }",
         "ble_rcsp_server.c (connect)",
     )
     txt = replace_once(

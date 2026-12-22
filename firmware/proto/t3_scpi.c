@@ -781,7 +781,8 @@ enum {
     DIAG_CMD_LCD_BENCH      = 23,
     DIAG_CMD_MMEM_FORMAT    = 24,
     DIAG_CMD_OTA_BEGIN      = 25,
-    DIAG_CMD_OTA_SPIPROBE   = 26
+    DIAG_CMD_OTA_SPIPROBE   = 26,
+    DIAG_CMD_BLE_ACL        = 27
 };
 
 static int scpi_diag_unlocked(int32_t cmd_id)
@@ -2082,6 +2083,47 @@ static int fn_diag_ota_spiprobe_q(scpi_t *x, const scpi_val_t *v, int n)
     return scpi_reply_str_op_strict(x, SCPI_OP(diag_ota_spiprobe), 128U);
 }
 
+/* --- v0.6.0 Phase 6 SYSTem:COMMunicate:BLE:{PEER?,ACL*} handlers --- */
+static int fn_syst_ble_peer_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(ble_peer_q), 64U);
+}
+
+static int fn_syst_ble_acl_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(ble_acl_q), 192U);
+}
+
+static int fn_syst_ble_acl_add(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    if (!scpi_diag_unlocked(DIAG_CMD_BLE_ACL)) return -221;
+    if (!SCPI_OP(ble_acl_add)) return -200;
+    if (!v[0].s || !v[0].s[0]) return -224;
+    return scpi_norm_rc(s_ops->ble_acl_add(s_ops_ctx, v[0].s));
+}
+
+static int fn_syst_ble_acl_state(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    if (!scpi_diag_unlocked(DIAG_CMD_BLE_ACL)) return -221;
+    if (!SCPI_OP(ble_acl_set_state)) return -200;
+    uint8_t en = 0U;
+    int err = parse_on_off(v[0].s, &en);
+    if (err != 0) return err;
+    return scpi_norm_rc(s_ops->ble_acl_set_state(s_ops_ctx, en));
+}
+
+static int fn_syst_ble_acl_clear(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    if (!scpi_diag_unlocked(DIAG_CMD_BLE_ACL)) return -221;
+    if (!SCPI_OP(ble_acl_clear)) return -200;
+    return scpi_norm_rc(s_ops->ble_acl_clear(s_ops_ctx));
+}
+
 /* FETCh? -> V,A,W,Ah,Wh,D+,D-,C */
 static int fn_fetch_q(scpi_t *x, const scpi_val_t *v, int n)
 {
@@ -2304,6 +2346,11 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:LOG:POP",                0, NULL, 0, NULL,            NULL, 0, fn_syst_log_pop_q,    "pop oldest event log line or EMPTY" },
     { "SYSTem:LOG:CLEar",              0, NULL, 0, fn_syst_log_clear, NULL, 0, NULL,               "clear buffered event log and drop counters" },
     { "SYSTem:COMMunicate:BLE:STATe",  0, NULL, 0, NULL,            NULL, 0, fn_syst_ble_state_q,  "BLE link state, MTU, notify" },
+    { "SYSTem:COMMunicate:BLE:PEER",   0, NULL, 0, NULL,            NULL, 0, fn_syst_ble_peer_q,   "connected central peer MAC and address type" },
+    { "SYSTem:COMMunicate:BLE:ACL",    0, NULL, 0, NULL,            NULL, 0, fn_syst_ble_acl_q,    "BLE peer-MAC allowlist status" },
+    { "SYSTem:COMMunicate:BLE:ACL:ADD",0, pMicStr, 1, fn_syst_ble_acl_add, NULL, 0, NULL,         "add MAC or PEER to BLE allowlist (DIAG ON)" },
+    { "SYSTem:COMMunicate:BLE:ACL:STATe",0, pOnOff, 1, fn_syst_ble_acl_state, NULL, 0, NULL,       "enable/disable BLE peer-MAC allowlist (DIAG ON)" },
+    { "SYSTem:COMMunicate:BLE:ACL:CLEar",0, NULL, 0, fn_syst_ble_acl_clear, NULL, 0, NULL,         "clear and disable BLE peer-MAC allowlist (DIAG ON)" },
     { "MEASure:VOLTage[:DC]",          0, NULL, 0, NULL,            NULL, 0, fn_meas_volt_q,       "VBUS voltage in V" },
     { "MEASure:CURRent[:DC]",          0, NULL, 0, NULL,            NULL, 0, fn_meas_curr_q,       "IBUS current in A (signed)" },
     { "MEASure:POWer",                 0, NULL, 0, NULL,            NULL, 0, fn_meas_pow_q,        "power in W" },

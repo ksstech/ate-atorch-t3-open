@@ -16,6 +16,7 @@
 #include "t3_fs.h"
 #include "t3_help.h"
 #include "t3_ota.h"
+#include "t3_ble_acl.h"
 #include "t3_dbg.h"
 #include "t3_time.h"
 #include "t3_audio.h"
@@ -226,6 +227,12 @@ static OS_MUTEX          s_fs_mutex;
 static OS_MUTEX          s_help_mutex;
 static OS_MUTEX          s_ota_mutex;
 static t3_ota_t          s_ota;
+static spinlock_t        s_acl_lock;
+static t3_ble_acl_t      s_ble_acl;
+static uint8_t           s_acl_ready = 0U;
+static void acl_lock_cb(void *ctx)   { (void)ctx; spin_lock(&s_acl_lock); }
+static void acl_unlock_cb(void *ctx) { (void)ctx; spin_unlock(&s_acl_lock); }
+static const t3_ble_acl_ops_t s_acl_ops = { .lock = acl_lock_cb, .unlock = acl_unlock_cb };
 static spinlock_t        s_fs_lock;
 static t3_fs_engine_t    s_fs;
 static volatile uint8_t  s_fs_ready = 0U;
@@ -1407,8 +1414,11 @@ int t3_sampler_start(void)
     os_mutex_create(&s_help_mutex);
     os_mutex_create(&s_ota_mutex);
     spin_lock_init(&s_fs_lock);
+    spin_lock_init(&s_acl_lock);
     t3_fs_init(&s_fs, &s_bsp_fs_ops, NULL);
     s_fs_ready = 1U;
+    t3_ble_acl_init(&s_ble_acl, &s_fs, &s_acl_ops, NULL);
+    s_acl_ready = 1U;
     (void)t3_help_init(help_diag_cb, help_lock_cb, help_unlock_cb, &s_help_mutex);
     os_sem_create(&s_sampler_sem, 0);
     return task_create(sampler_task, NULL, "t3_sampler");
@@ -1420,6 +1430,34 @@ void t3_sampler_fs_boot_init(void)
     os_mutex_pend(&s_fs_mutex, 0);
     (void)t3_fs_boot_mount(&s_fs);
     os_mutex_post(&s_fs_mutex);
+    if (s_acl_ready && s_fs.mounted) {
+        (void)t3_ble_acl_load(&s_ble_acl);
+    }
+}
+
+int t3_sampler_ble_acl_on_connect(uint8_t addr_type, const uint8_t peer_le6[6])
+{
+    if (!s_acl_ready) return 0;
+    return t3_ble_acl_on_connect(&s_ble_acl, addr_type, peer_le6);
+}
+
+void t3_sampler_ble_acl_on_disconnect(void)
+{
+    if (!s_acl_ready) return;
+    t3_ble_acl_on_disconnect(&s_ble_acl);
+}
+
+uint8_t t3_sampler_ble_acl_is_enabled(void)
+{
+    if (!s_acl_ready) return 0U;
+    return t3_ble_acl_is_enabled(&s_ble_acl);
+}
+
+void t3_sampler_ble_acl_clear_local(void)
+{
+    if (!s_acl_ready) return;
+    (void)t3_ble_acl_clear(&s_ble_acl);
+    t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "BLE_ACL_CLR", 0, 1);
 }
 
 void t3_sampler_fs_flush_tick(uint32_t now_ms)
@@ -3915,6 +3953,40 @@ static int ops_diag_ota_spiprobe(void *ctx, char *buf, size_t cap)
     return t3_bsp_ota_spiprobe(buf, (u32)cap);
 }
 
+static int ops_ble_peer_q(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    return s_acl_ready ? t3_ble_acl_get_peer(&s_ble_acl, buf, cap) : -200;
+}
+
+static int ops_ble_acl_q(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    return s_acl_ready ? t3_ble_acl_get_status(&s_ble_acl, buf, cap) : -200;
+}
+
+static int ops_ble_acl_add(void *ctx, const char *arg)
+{
+    (void)ctx;
+    return s_acl_ready ? t3_ble_acl_add(&s_ble_acl, arg) : -200;
+}
+
+static int ops_ble_acl_set_state(void *ctx, uint8_t enable)
+{
+    (void)ctx;
+    return s_acl_ready ? t3_ble_acl_set_state(&s_ble_acl, enable) : -200;
+}
+
+static int ops_ble_acl_clear(void *ctx)
+{
+    (void)ctx;
+    int rc = s_acl_ready ? t3_ble_acl_clear(&s_ble_acl) : -200;
+    if (rc == 0) {
+        t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "BLE_ACL_CLR", 0, 0);
+    }
+    return rc;
+}
+
 static const t3_meas_ops_t s_sampler_ops = {
     .get_snapshot       = ops_get_snap,
     .reset_accumulators = ops_reset_acc,
@@ -4068,6 +4140,11 @@ static const t3_meas_ops_t s_sampler_ops = {
     .ota_abort            = ops_ota_abort,
     .ota_status           = ops_ota_status,
     .diag_ota_spiprobe    = ops_diag_ota_spiprobe,
+    .ble_peer_q           = ops_ble_peer_q,
+    .ble_acl_q            = ops_ble_acl_q,
+    .ble_acl_add          = ops_ble_acl_add,
+    .ble_acl_set_state    = ops_ble_acl_set_state,
+    .ble_acl_clear        = ops_ble_acl_clear,
 };
 
 const t3_meas_ops_t *t3_sampler_get_meas_ops(void)

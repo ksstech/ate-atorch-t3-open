@@ -1,7 +1,7 @@
 # ATORCH T3 (JieLi AC707N / BR35) — Consolidated MCU & Hardware Technical Reference
 
 **Last Updated:** 2026-12-22  
-**Firmware Baseline:** `v0.5.3` (`0.5.3-scpi`, `ate-atorch-t3-open`)  
+**Firmware Baseline:** `v0.6.0` (`0.6.0-scpi`, `ate-atorch-t3-open`)  
 **Upstream SDK:** JieLi `e_badge_707_sdk_200` (pinned commit `d0167685d032`), `vendor/open-atorch-t3/` (`b60c326`)
 
 This document consolidates all verified **AC707N / BR35** silicon, peripheral, clock-tree, memory, display, audio, I²C, BLE, flash, and SDK runtime findings discovered through ELF/disassembly analysis and live hardware characterization on the ATORCH T3.

@@ -3230,10 +3230,12 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
 {
     uint32_t ota_rem = 0U;
     uint8_t ota_armed = t3_ui_is_ota_armed(&ota_rem);
+    uint8_t acl_esc = (t3_sampler_ble_acl_is_enabled() && !ble->connected) ? 1U : 0U;
     uint64_t bsig = ((uint64_t)(uint16_t)s_rot_cfg) |
                     ((uint64_t)(s_rot_active & 0x1FFU) << 16) |
                     ((uint64_t)snap->ina_avg_count << 32) |
-                    ((uint64_t)ota_armed << 48);
+                    ((uint64_t)ota_armed << 48) |
+                    ((uint64_t)acl_esc << 49);
     t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_SETTINGS,
                                        ui_top_sig(snap, ble), bsig,
                                        ota_armed ? (uint64_t)ota_rem : 0ULL, force_full);
@@ -3253,12 +3255,14 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     draw_compact_card(54,  "INA226 AVG",   sub,                          rgb565(255, 190, 48));
     draw_compact_card(86,  "ZERO CURRENT", "CAPTURE 0.0000A OFFSET",     rgb565(56, 240, 120));
     draw_compact_card(118, "RESET STATS",  "CLEAR AH, WH, TIME, GRAPHS", rgb565(255, 110, 90));
-    if (ota_armed) {
+    if (acl_esc) {
+        draw_compact_card(150, "OTA ARM", "ACL ON - TAP CLR ACL", rgb565(255, 190, 48));
+    } else if (ota_armed) {
         snprintf(sub, sizeof(sub), "ARMED (%uS) - TAP DISARM", (unsigned)ota_rem);
+        draw_compact_card(150, "OTA ARM", sub, rgb565(56, 240, 120));
     } else {
-        snprintf(sub, sizeof(sub), "DISARMED (TAP 5M ARM)");
+        draw_compact_card(150, "OTA ARM", "DISARMED (TAP 5M ARM)", rgb565(180, 195, 215));
     }
-    draw_compact_card(150, "OTA ARM",      sub,                          ota_armed ? rgb565(56, 240, 120) : rgb565(180, 195, 215));
     draw_compact_card(182, "DIAGNOSTICS",  "BLE, HEAP, SENSORS, TIMING", rgb565(255, 72, 72));
     draw_footer("MENU", "HOME", "NEXT");
 }
@@ -3712,15 +3716,21 @@ static void handle_tap(int16_t x, int16_t y)
         else if (y >= 86 && y < 118)  t3_sampler_zero_current();
         else if (y >= 118 && y < 150) t3_sampler_reset_accumulators();
         else if (y >= 150 && y < 182) {
-            uint32_t now = (uint32_t)jiffies_msec();
-            spin_lock(&s_arm_lock);
-            if (s_ota_armed && (uint32_t)(now - s_ota_arm_ms) < T3_OTA_ARM_MS) {
-                s_ota_armed = 0U;
+            t3_ble_link_info_t ble_now;
+            t3_ble_scpi_get_link_info(&ble_now);
+            if (t3_sampler_ble_acl_is_enabled() && !ble_now.connected) {
+                t3_sampler_ble_acl_clear_local();
             } else {
-                s_ota_armed = 1U;
-                s_ota_arm_ms = now;
+                uint32_t now = (uint32_t)jiffies_msec();
+                spin_lock(&s_arm_lock);
+                if (s_ota_armed && (uint32_t)(now - s_ota_arm_ms) < T3_OTA_ARM_MS) {
+                    s_ota_armed = 0U;
+                } else {
+                    s_ota_armed = 1U;
+                    s_ota_arm_ms = now;
+                }
+                spin_unlock(&s_arm_lock);
             }
-            spin_unlock(&s_arm_lock);
             t3_ui_cache_invalidate(&s_ui_cache);
             s_need_redraw = 1;
         } else if (y >= 182 && y < 214) set_page(PAGE_DIAG);

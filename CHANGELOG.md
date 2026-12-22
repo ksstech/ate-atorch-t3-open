@@ -7,7 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+---
+
+## [0.6.0] — 2026-12-22
+
+Release `0.6.0-scpi` (`app.bin = 1,031,488 B`, packed slot `1,089,536 B` / `0x10a000`, `86.3%` of `0x133000`; `.bss = 67,360 B`, `.data = 10,720 B`, `.data_code = 19,008 B`; `.t3ota = 618,595 B` / `60.0%`).
+
 ### Added
+- **Persistent BLE Central Peer-MAC Allowlist (`firmware/core/t3_ble_acl.{h,c}`, `firmware/transport/t3_ble_scpi.{h,c}`, `firmware/core/t3_sampler.c`, `firmware/proto/t3_scpi.c`, `firmware/ui/t3_ui_minimal.c`, `scripts/apply_f1_overlay.py`):**
+  - Added default-open, LittleFS-persisted (`36 B` IEEE CRC-32 `/cfg/ble_acl.bin`) `4`-entry central MAC allowlist (`t3_ble_acl_t`) surviving `*RST` and power-cycles.
+  - Enforces allowlist on `HCI_SUBEVENT_LE_CONNECTION_COMPLETE` (`t3_ble_scpi_on_connect_ex()` + `app_ble_disconnect()` + immediate `s_acl_denied` GATT drop), prevents self-lockout (`-221` if enabling with `COUNT == 0` or active peer missing), exposes `SYSTem:COMMunicate:BLE:{PEER?,ACL?,ACL:ADD,ACL:STATe,ACL:CLEar}` (`DIAG_CMD_BLE_ACL = 27`), and provides a local `PAGE_SETTINGS` anti-lockout tap-clear (`BLE_ACL_CLR,0,1`) when BLE is disconnected.
 - **Stage-Verify-Then-RAM-Commit BLE SCPI OTA Engine (`T3O1` + `LZMA1`, `firmware/core/t3_ota.{h,c}`, `vendor/open-atorch-t3/src/t3_bsp.c`, `firmware/proto/t3_scpi.c`, `firmware/ui/t3_ui_minimal.c`, `scripts/t3_ota_push.py`):**
   - Implemented `T3O1` (`64 B` LE header + `LZMA1` `FORMAT_ALONE` `preset=6` `32 KiB`-dict payload, compressing `1,026,912 B` `app.bin` to `616,285 B` = `60.0%`, leaving `> 104 KiB` free inside `704 KiB` LittleFS `/ota/stage.bin`) and raised BLE SCPI `RX_RING_SIZE` to `1024U` (`240 B`-safe `<= 238 B` Base64 `DATA` lines).
   - Added pre-flight `VERify?` using temporary `RAM0` `malloc()` workspace (`0 B` permanent `.bss`): validates `T3O1` CRCs, extracts raw LittleFS NOR `extents[]`, re-reads raw NOR via `extents[]`, and dry-runs the pure-C99 `AT(.data_code)` `LZMA1` decompressor (`app_len`, `app_crc32`, `app_dcrc1`, `dcrc0`).

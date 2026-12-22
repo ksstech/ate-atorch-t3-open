@@ -143,8 +143,8 @@ Build the unified packed slot image:
 scripts/build_f1.sh
 ```
 
-- **Expected v0.5.3 unified output:** `build/t3-f1-scpi-slot.bin`:
-  - **Single unified build (`0.5.3-scpi`):** `app.bin = 970,336 B`, packed slot **`1,028,096 B`** (`0xfb000`, **`81.8%`** of `0x133000`; `1,024,640 B` / `81.5%` unpadded payload). Read-only `DIAG:*` queries and `PAGE_DIAG` are always available; disruptive `DIAG:*` commands boot locked (`-221`) and unlock at runtime via `SYSTem:DIAGnostic ON` (cleared on boot/`*RST`).
+- **Expected v0.6.0 unified output:** `build/t3-f1-scpi-slot.bin`:
+  - **Single unified build (`0.6.0-scpi`):** `app.bin = 1,031,488 B`, packed slot **`1,089,536 B`** (`0x10a000`, **`86.3%`** of `0x133000`). Read-only `DIAG:*` queries and `PAGE_DIAG` are always available; disruptive `DIAG:*` commands boot locked (`-221`) and unlock at runtime via `SYSTem:DIAGnostic ON` (cleared on boot/`*RST`).
 - **Supported arguments & environment variables (`scripts/build_f1.sh --help`):**
   - Positional: `scripts/build_f1.sh [template] [out_slot]`
   - `PACK=0|1` — set `0` to stop after `app.bin` without slot packing (default `1`)

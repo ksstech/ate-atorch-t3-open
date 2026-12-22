@@ -21,6 +21,7 @@ int t3_ble_scpi_get_link_info(t3_ble_link_info_t *out);
 
 /* Hooks called by SDK ble_rcsp_server.c (from "btstack" task context). */
 void t3_ble_scpi_on_connect(uint16_t con_handle);
+int  t3_ble_scpi_on_connect_ex(uint16_t con_handle, uint8_t addr_type, const uint8_t peer_le6[6]);
 void t3_ble_scpi_on_disconnect(void);
 void t3_ble_scpi_on_mtu(uint16_t mtu);
 void t3_ble_scpi_on_cccd(uint8_t enabled);

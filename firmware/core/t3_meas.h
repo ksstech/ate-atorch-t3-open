@@ -1190,6 +1190,13 @@ typedef struct {
     int  (*ota_abort)(void *user_ctx);
     int  (*ota_status)(void *user_ctx, char *buf, size_t cap);
     int  (*diag_ota_spiprobe)(void *user_ctx, char *buf, size_t cap);
+
+    /* v0.6.0 Phase 6: Persistent BLE central peer-MAC allowlist */
+    int  (*ble_peer_q)(void *user_ctx, char *buf, size_t cap);
+    int  (*ble_acl_q)(void *user_ctx, char *buf, size_t cap);
+    int  (*ble_acl_add)(void *user_ctx, const char *arg);
+    int  (*ble_acl_set_state)(void *user_ctx, uint8_t enable);
+    int  (*ble_acl_clear)(void *user_ctx);
 } t3_meas_ops_t;
 
 #ifdef __cplusplus
