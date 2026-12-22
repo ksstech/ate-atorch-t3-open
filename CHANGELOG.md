@@ -8,6 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **On-Device `3×3` SCPI Help UI (`PAGE_HELP` / `PAGE_HELP_TOPIC`) & `SYSTem:HELP?` (`vendor/help/`, `firmware/core/t3_help.{h,c}`, `firmware/ui/t3_ui_minimal.c`, `firmware/proto/t3_scpi.c`, `firmware/core/t3_sampler.c`):**
+  - Vendored `ksstech/help` (`help.{h,c}`) with `#ifndef` embedded bounds (`helpMAX_TOPICS=16`, `helpMAX_OVERRIDE=4`, `helpBLOCK_TEXT=512`, `helpBLOCK_RUNS=24`) and `-DHELP_NO_MALLOC` (`0 B` heap), serialized across `t3_ui` and `t3_scpi` via `s_help_mutex`.
+  - Added `9`-topic XIP HTML SCPI help document and 37-column word-wrapper (`t3_help.{h,c}`) with live `SYSTem:DIAGnostic` `data-sec="diag"` filtering, `PAGE_HELP` `3×3` touch matrix (single-DMA `76×62 px` tiles, reachable from `ABOUT` → `HELP` and `DIAG:UI:PAGE HELP`), and scrollable color-coded `5×7` `PAGE_HELP_TOPIC` viewer (reusing `t3_ui_scratch_t` union, `+0 B` union `.bss`).
+  - Added single-line PyVISA-safe SCPI commands `SYSTem:HELP:TOPics?` and `SYSTem:HELP? ["<topic>"[,<start_line>]]`, verified in `tests/host/test_scpi.c`.
 - **On-Device `704 KiB` LittleFS (`v2.11.3`) & Zero-Jitter Standalone Measurement / Event Logger (`vendor/littlefs/`, `firmware/core/t3_fs.{h,c}`, `firmware/core/t3_sampler.c`, `firmware/transport/t3_ble_scpi.c`, `firmware/proto/t3_scpi.c`, `vendor/open-atorch-t3/src/t3_bsp.c`):**
   - Vendored upstream `littlefs-project/littlefs` `v2.11.3` (`6cb4e86540ec`, `BSD-3-Clause`) compiled with `-DLFS_NO_MALLOC` (`0 B` dynamic heap) over hard-bounded `[0x140000..0x1EFFFF]` (`176 × 4 KiB = 704 KiB`) BSP NOR hooks (`t3_bsp_lfs_{read,prog,erase_4k}` with task-context check, `ble_busy_wait_idle(0)`, and `tzflash_origin_read`).
   - Added safe boot mounting (`t3_fs_boot_mount()`): auto-formats and creates `/log` only when superblock sectors `0` and `1` (`0x140000..0x141FFF`) are `100%` blank `0xFF`, and refuses to wipe flash (`MOUNTED=0`, `FS_ERR`) on corrupted non-`0xFF` superblocks until an explicit `SYSTem:DIAGnostic ON`-gated `MMEMory:FORMat` (`DIAG_LOCKED` ID `24`).

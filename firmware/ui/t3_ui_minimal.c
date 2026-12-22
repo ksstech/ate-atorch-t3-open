@@ -25,6 +25,7 @@
 #include "t3_ble_scpi.h"
 #include "t3_gfx_strip.h"
 #include "t3_popup.h"
+#include "t3_help.h"
 
 #include "dbi.h"
 extern unsigned long jiffies_msec(void);
@@ -222,6 +223,8 @@ typedef enum {
     PAGE_CFG_AUD,
     PAGE_BARO,
     PAGE_ABOUT,
+    PAGE_HELP,
+    PAGE_HELP_TOPIC,
     PAGE_SETTINGS,
     PAGE_DIAG,
     PAGE_COUNT
@@ -230,7 +233,8 @@ typedef enum {
 static const char * const s_page_names[PAGE_COUNT] = {
     "HOME", "MENU", "GRAPHS", "VIBMENU", "GRAPH_VI", "GRAPH_VP", "GRAPH_IP",
     "GRAPH_USB", "GRAPH_RIPP", "GRAPH_VIB", "ATT", "GRAPH_MIC", "SPEC",
-    "CFG_VIB", "CFG_MIC", "CFG_AUD", "BARO", "ABOUT", "SETTINGS", "DIAG"
+    "CFG_VIB", "CFG_MIC", "CFG_AUD", "BARO", "ABOUT", "HELP", "HELP_TOPIC",
+    "SETTINGS", "DIAG"
 };
 
 static u16 s_strip[DISP_W * STRIP_H] __attribute__((aligned(4)));
@@ -301,7 +305,15 @@ typedef union {
         uint8_t         peak[SPEC_WF_BINS];                  /*    64 B */
         t3_fft_result_t fft;                                 /*    80 B */
     } spec;
+    struct {
+        char    lines[T3_HELP_MAX_LINES][T3_HELP_LINE_STRIDE]; /* 3,648 B */
+        uint8_t style[T3_HELP_MAX_LINES];                      /*    96 B */
+        uint8_t line_count;                                    /*     1 B */
+    } help;
 } t3_ui_scratch_t;
+
+static uint8_t s_help_topic_idx = 0U;
+static uint8_t s_help_scroll    = 0U;
 
 static t3_ui_scratch_t s_ui_scratch;
 #define s_ui_hist   (s_ui_scratch.hist)
@@ -2758,8 +2770,194 @@ static void render_about(const t3_meas_snapshot_t *snap, const t3_ble_link_info_
         strip_draw_str_med(24, 11, 22, "OPEN-ATORCH-T3 INSPIRED", rgb565(110, 130, 155));
         flush_strip(192, 22);
 
-        draw_footer("MENU", "HOME", "NEXT");
+        draw_footer("MENU", "HELP", "NEXT");
     }
+}
+
+/* --- Page: HELP (3x3 Touch Matrix) & HELP_TOPIC (Scrollable Leaf Viewer) --- */
+
+static const u16 s_help_accents[9] = {
+    0x2F5F, 0x3F8F, 0xFDE6,
+    0x7E9F, 0xFB6B, 0xFBDA,
+    0xFB1C, 0x47F2, 0x2F5F,
+};
+
+static void help_tile_rect_3x3(int idx, int *x0, int *y0)
+{
+    static const int xs[3] = { 4, 82, 160 };
+    static const int ys[3] = { 24, 88, 152 };
+    *x0 = xs[idx % 3];
+    *y0 = ys[(idx / 3) % 3];
+}
+
+static int help_hit_3x3(int x, int y)
+{
+    if (y < 24 || y >= 214) return -1;
+    int col = (x < 80) ? 0 : ((x < 158) ? 1 : 2);
+    int row = (y < 86) ? 0 : ((y < 150) ? 1 : 2);
+    return row * 3 + col;
+}
+
+static void draw_help_tile(int idx, int inverted)
+{
+    char id[16], title[24];
+    if (t3_help_topic_info(idx, id, sizeof(id), title, sizeof(title)) != 0) return;
+    int x0 = 0, y0 = 0;
+    help_tile_rect_3x3(idx, &x0, &y0);
+    const int TW = 76, TH = 62; /* 4,712 px <= 5,760 px s_strip: single DMA call */
+    u16 acc = s_help_accents[idx % 9];
+    u16 fill = inverted ? acc : rgb565(14, 24, 40);
+    u16 bdr  = inverted ? acc : rgb565(32, 48, 70);
+    u16 tcol = inverted ? rgb565(8, 14, 24) : rgb565(238, 244, 255);
+    u16 scol = inverted ? rgb565(16, 28, 44) : rgb565(140, 175, 205);
+
+    for (int i = 0; i < TW * TH; i++) s_strip[i] = fill;
+    strip_fill_rect_w(0, 0, TW, 1, TW, TH, bdr);
+    strip_fill_rect_w(0, TH - 1, TW, 1, TW, TH, bdr);
+    strip_fill_rect_w(0, 0, 1, TH, TW, TH, bdr);
+    strip_fill_rect_w(TW - 1, 0, 1, TH, TW, TH, bdr);
+    if (!inverted) {
+        strip_fill_rect_w(0, 0, TW, 4, TW, TH, acc);
+    }
+
+    char up_id[16];
+    size_t n = 0U;
+    for (; id[n] != '\0' && n < sizeof(up_id) - 1U; n++) {
+        char c = id[n];
+        up_id[n] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+    }
+    up_id[n] = '\0';
+
+    int iw = (int)n * 12 - 2;
+    int ix = (TW - iw) / 2;
+    if (ix < 3) ix = 3;
+    strip_draw_str_w(ix, 14, TW, TH, up_id, tcol, 2);
+
+    size_t tl = strlen(title);
+    if (tl > 11U) title[11] = '\0';
+    int tw = (int)strlen(title) * 6 - 1;
+    int tx = (TW - tw) / 2;
+    if (tx < 3) tx = 3;
+    strip_draw_str_w(tx, 39, TW, TH, title, scol, 1);
+
+    flush_rect_packed(x0, y0, TW, TH);
+}
+
+static void render_help(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+{
+    t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_HELP,
+                                       ui_top_sig(snap, ble), (uint64_t)s_rot_active, 0ULL, force_full);
+    if (d.draw_top) {
+        draw_top_bar("HELP", snap, ble);
+    }
+    if (!d.draw_body) return;
+    int cnt = t3_help_topic_count();
+    if (cnt > 9) cnt = 9;
+    for (int i = 0; i < cnt; i++) {
+        draw_help_tile(i, 0);
+    }
+    draw_footer("MENU", "HOME", "ABOUT");
+}
+
+static void help_load_active_topic(void)
+{
+    int n = t3_help_render_topic((int)s_help_topic_idx,
+                                 s_ui_scratch.help.lines,
+                                 s_ui_scratch.help.style,
+                                 T3_HELP_MAX_LINES,
+                                 T3_HELP_COLS);
+    s_ui_scratch.help.line_count = (n > 0) ? (uint8_t)n : 0U;
+    uint8_t max_scr = (s_ui_scratch.help.line_count > 12U)
+                          ? (uint8_t)(s_ui_scratch.help.line_count - 12U)
+                          : 0U;
+    if (s_help_scroll > max_scr) s_help_scroll = max_scr;
+}
+
+static void help_scroll_by(int delta)
+{
+    int tot = (int)s_ui_scratch.help.line_count;
+    int cur = (int)s_help_scroll;
+    int nxt = cur + delta;
+    int max_scr = (tot > 12) ? (tot - 12) : 0;
+    if (nxt < 0) nxt = 0;
+    if (nxt > max_scr) nxt = max_scr;
+    if (nxt != cur) {
+        s_help_scroll = (uint8_t)nxt;
+        t3_ui_cache_invalidate(&s_ui_cache);
+        s_need_redraw = 1;
+    }
+}
+
+static void render_help_topic(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+{
+    uint8_t diag_on = t3_sampler_diag_is_unlocked() ? 1U : 0U;
+    uint64_t bsig = ((uint64_t)s_help_topic_idx) |
+                    ((uint64_t)s_help_scroll << 8) |
+                    ((uint64_t)diag_on << 16);
+    t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_HELP_TOPIC,
+                                       ui_top_sig(snap, ble), bsig, 0ULL, force_full);
+    if (!d.draw_top && !d.draw_body) return;
+
+    if (d.draw_body) {
+        help_load_active_topic();
+    }
+
+    int tot   = (int)s_ui_scratch.help.line_count;
+    int pages = (tot + 11) / 12;
+    if (pages < 1) pages = 1;
+    int cur_p = ((int)s_help_scroll / 12) + 1;
+    if (cur_p > pages) cur_p = pages;
+
+    if (d.draw_top) {
+        char title[16];
+        char rbuf[16];
+        if (t3_help_topic_info((int)s_help_topic_idx, NULL, 0U, title, sizeof(title)) != 0) {
+            snprintf(title, sizeof(title), "HELP");
+        }
+        snprintf(rbuf, sizeof(rbuf), "%d/%d", cur_p, pages);
+        draw_top_bar_ext(title, rbuf, snap, ble);
+    }
+    if (!d.draw_body) return;
+
+    const u16 bg_even = rgb565(6, 12, 22);
+    const u16 bg_odd  = rgb565(10, 18, 32);
+    const u16 c_head  = rgb565(46, 232, 255);
+    const u16 c_code  = rgb565(255, 200, 80);
+    const u16 c_bold  = rgb565(245, 250, 255);
+    const u16 c_body  = rgb565(188, 204, 222);
+
+    int thumb_y0 = 24, thumb_h = 192;
+    if (tot > 12) {
+        thumb_h = (192 * 12) / tot;
+        if (thumb_h < 14) thumb_h = 14;
+        int max_scr = tot - 12;
+        thumb_y0 = 24 + ((192 - thumb_h) * (int)s_help_scroll) / max_scr;
+    }
+
+    for (int row = 0; row < 12; row++) {
+        int y = 24 + row * 16;
+        int lidx = (int)s_help_scroll + row;
+        u16 bg = (row & 1) ? bg_odd : bg_even;
+        strip_clear(bg, 16);
+        if (lidx < tot) {
+            uint8_t sty = s_ui_scratch.help.style[lidx];
+            u16 fg = (sty == T3_HELP_STY_HEAD) ? c_head
+                   : ((sty == T3_HELP_STY_CODE) ? c_code
+                   : ((sty == T3_HELP_STY_BOLD) ? c_bold : c_body));
+            strip_draw_str(6, 4, 16, s_ui_scratch.help.lines[lidx], fg, 1);
+        }
+        /* Subtle right-edge scroll thumb bar (x = 235..237) */
+        if (tot > 12) {
+            strip_fill_rect(235, 0, 3, 16, 16, rgb565(24, 38, 56));
+            int ov0 = (thumb_y0 > y) ? thumb_y0 : y;
+            int ov1 = (thumb_y0 + thumb_h < y + 16) ? (thumb_y0 + thumb_h) : (y + 16);
+            if (ov1 > ov0) {
+                strip_fill_rect(235, ov0 - y, 3, ov1 - ov0, 16, c_head);
+            }
+        }
+        flush_strip(y, 16);
+    }
+    draw_footer("TOPICS", "PREV", "NEXT");
 }
 
 /* --- Page: DIAG (Lab Diagnostics — DIAGS build only; 5x7 scale-1 text) --- */
@@ -3078,6 +3276,9 @@ static void set_page(ui_page_t p)
             s_spec_last_seq = 0U;
             s_spec_frame_cnt = 0U;
         }
+        if (p == PAGE_HELP_TOPIC) {
+            s_help_scroll = 0U;
+        }
         t3_ui_reset_timing_stats();
     }
 }
@@ -3097,7 +3298,7 @@ static void cycle_page(int delta)
     static const ui_page_t ring[] = {
         PAGE_HOME, PAGE_GRAPH_VI, PAGE_GRAPH_VP, PAGE_GRAPH_IP,
         PAGE_GRAPH_USB, PAGE_GRAPH_RIPP, PAGE_GRAPH_VIB, PAGE_ATT, PAGE_GRAPH_MIC,
-        PAGE_SPEC, PAGE_BARO, PAGE_ABOUT
+        PAGE_SPEC, PAGE_BARO, PAGE_ABOUT, PAGE_HELP
         , PAGE_DIAG
     };
     const int N = (int)(sizeof(ring) / sizeof(ring[0]));
@@ -3167,8 +3368,20 @@ static void handle_tap(int16_t x, int16_t y)
             if (zone == 0) set_page(PAGE_HOME);
             else if (zone == 1) set_page(PAGE_ABOUT);
             else cycle_page(+1);
+        } else if (s_page == PAGE_ABOUT) {
+            if (zone == 0) set_page(PAGE_MENU);
+            else if (zone == 1) set_page(PAGE_HELP);
+            else cycle_page(+1);
+        } else if (s_page == PAGE_HELP) {
+            if (zone == 0) set_page(PAGE_MENU);
+            else if (zone == 1) set_page(PAGE_HOME);
+            else set_page(PAGE_ABOUT);
+        } else if (s_page == PAGE_HELP_TOPIC) {
+            if (zone == 0) set_page(PAGE_HELP);
+            else if (zone == 1) help_scroll_by(-12);
+            else help_scroll_by(+12);
         } else if (s_page == PAGE_GRAPHS || s_page == PAGE_VIBMENU ||
-                   s_page == PAGE_SETTINGS || s_page == PAGE_ABOUT
+                   s_page == PAGE_SETTINGS
                    || s_page == PAGE_DIAG
                    ) {
             if (zone == 0) set_page(PAGE_MENU);
@@ -3466,6 +3679,17 @@ static void handle_tap(int16_t x, int16_t y)
                 s_need_redraw = 1;
             }
         }
+    } else if (s_page == PAGE_HELP) {
+        int idx = help_hit_3x3((int)x, (int)y);
+        if (idx >= 0 && idx < t3_help_topic_count()) {
+            t3_ui_cache_invalidate(&s_ui_cache);
+            unsigned long tf0 = jiffies_usec();
+            draw_help_tile(idx, 1);
+            s_tile_fb_us = ui_elapsed_us(tf0);
+            s_help_topic_idx = (uint8_t)idx;
+            s_help_scroll    = 0U;
+            set_page(PAGE_HELP_TOPIC);
+        }
     } else if (s_page == PAGE_SETTINGS) {
         if (y >= 22 && y < 60)        cycle_rotation_setting();
         else if (y >= 60 && y < 98)   cycle_avg_setting();
@@ -3499,6 +3723,10 @@ static void handle_swipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2)
     int16_t dy = y2 - y1;
     int16_t adx = (dx < 0) ? -dx : dx;
     int16_t ady = (dy < 0) ? -dy : dy;
+    if (s_page == PAGE_HELP_TOPIC && ady > 30 && ady > adx) {
+        help_scroll_by((dy < 0) ? +12 : -12);
+        return;
+    }
     if (adx > 40 && adx > ady) {
         cycle_page((dx < 0) ? +1 : -1);
     }
@@ -3509,11 +3737,17 @@ static void handle_key_event(uint8_t key_mask)
     if (key_mask == 3U) {
         t3_bsp_enter_uboot();
     } else if (key_mask == 1U) {
-        /* Left key: cycle screens or back to menu */
-        cycle_page(+1);
+        /* Left key: scroll up on HELP_TOPIC or cycle pages */
+        if (s_page == PAGE_HELP_TOPIC) {
+            help_scroll_by(-12);
+        } else {
+            cycle_page(+1);
+        }
     } else if (key_mask == 2U) {
-        /* Right key: context action (zero current on home, zero alt on baro, else home) */
-        if (s_page == PAGE_BARO) {
+        /* Right key: context action */
+        if (s_page == PAGE_HELP_TOPIC) {
+            help_scroll_by(+12);
+        } else if (s_page == PAGE_BARO) {
             t3_sampler_zero_altitude();
         } else if (s_page == PAGE_ATT) {
             t3_att_state_t att;
@@ -3831,6 +4065,8 @@ static void ui_task(void *priv)
                 case PAGE_CFG_AUD:    render_cfg_aud(&snap, &ble, static_chrome);     break;
                 case PAGE_BARO:       render_baro(&snap, &ble);                       break;
                 case PAGE_ABOUT:      render_about(&snap, &ble, static_chrome);       break;
+                case PAGE_HELP:       render_help(&snap, &ble, static_chrome);        break;
+                case PAGE_HELP_TOPIC: render_help_topic(&snap, &ble, static_chrome);  break;
                 case PAGE_SETTINGS:   render_settings(&snap, &ble, static_chrome);    break;
                 case PAGE_DIAG:       render_diag(&snap, &ble);                     break;
                 default:              render_home(&snap, &ble, home_chrome);        break;

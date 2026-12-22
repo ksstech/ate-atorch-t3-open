@@ -1175,6 +1175,11 @@ typedef struct {
     int  (*dlog_clear)(void *user_ctx);
     int  (*dlog_get_status)(void *user_ctx, char *buf, size_t cap);
     int  (*dlog_read)(void *user_ctx, int32_t start_idx, int32_t count, char *buf, size_t cap);
+
+    /* v0.6.0 Phase 4: On-device & SCPI help (ksstech/help) */
+    int  (*help_topics)(void *user_ctx, char *buf, size_t cap);
+    int  (*help_query)(void *user_ctx, const char *topic, int32_t start_line,
+                       char *buf, size_t cap);
 } t3_meas_ops_t;
 
 #ifdef __cplusplus

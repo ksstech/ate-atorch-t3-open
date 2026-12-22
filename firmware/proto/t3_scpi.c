@@ -1978,6 +1978,30 @@ static int fn_dlog_read_q(scpi_t *x, const scpi_val_t *v, int n)
     return 0;
 }
 
+/* --- v0.6.0 Phase 4 SYSTem:HELP:* handlers --- */
+static int fn_syst_help_topics_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(help_topics), 255U);
+}
+
+static int fn_syst_help_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    if (!bScpiGiven(x, 0)) {
+        return fn_syst_help_topics_q(x, v, 0);
+    }
+    if (!SCPI_OP(help_query)) return -200;
+    int32_t start = bScpiGiven(x, 1) ? v[1].i : 0;
+    if (start < 0) return -222;
+    char buf[256];
+    buf[0] = '\0';
+    int rc = s_ops->help_query(s_ops_ctx, v[0].s, start, buf, sizeof(buf));
+    if (rc != 0) return scpi_norm_rc(rc);
+    vScpiReply(x, "%s", buf);
+    return 0;
+}
+
 /* FETCh? -> V,A,W,Ah,Wh,D+,D-,C */
 static int fn_fetch_q(scpi_t *x, const scpi_val_t *v, int n)
 {
@@ -2161,6 +2185,11 @@ static const scpi_par_t pDlogRead[] = {
     { "count",     scpiT_INT, 0, NULL, 0, 0, 0, NULL },
 };
 
+static const scpi_par_t pSystHelp[] = {
+    { "topic",      scpiT_STR, scpiPF_OPT, NULL, 0, 0, 0, NULL },
+    { "start_line", scpiT_INT, scpiPF_OPT, NULL, 0, 0, 0, NULL },
+};
+
 static int fn_syst_info_url_q(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)v; (void)n;
@@ -2171,6 +2200,8 @@ static int fn_syst_info_url_q(scpi_t *x, const scpi_val_t *v, int n)
 static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:UPTime",                 0, NULL, 0, NULL,            NULL, 0, fn_syst_uptime_q,     "monotonic uptime in seconds" },
     { "SYSTem:INFo:URL",               0, NULL, 0, NULL,            NULL, 0, fn_syst_info_url_q,   "canonical source repository URL (AGPLv3 s13)" },
+    { "SYSTem:HELP:TOPics",            0, NULL, 0, NULL,            NULL, 0, fn_syst_help_topics_q,"list on-device SCPI help topics: count,\"id:title\",..." },
+    { "SYSTem:HELP",                   0, NULL, 0, NULL,            pSystHelp, 2, fn_syst_help_q,  "topic index or single-line paged help: id,start,ret,total|..." },
     { "SYSTem:DATE",                   0, pSystDate,  3, fn_syst_date,       NULL, 0, fn_syst_date_q,       "UTC calendar date yyyy,mm,dd" },
     { "SYSTem:TIME",                   0, pSystTime,  3, fn_syst_time,       NULL, 0, fn_syst_time_q,       "UTC wall-clock time hh,mm,ss" },
     { "SYSTem:TIME:EPOCH",             0, pSystEpoch, 1, fn_syst_time_epoch, NULL, 0, fn_syst_time_epoch_q, "UTC Unix epoch seconds[.mmm]" },

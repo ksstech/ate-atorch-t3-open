@@ -98,6 +98,7 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "third_party" / "scpi" / "include" / "scpi.h",
         REPO_ROOT / "vendor" / "littlefs" / "lfs.h",
         REPO_ROOT / "vendor" / "littlefs" / "lfs_util.h",
+        REPO_ROOT / "vendor" / "help" / "help.h",
         REPO_ROOT / "vendor" / "open-atorch-t3" / "include" / "t3_board.h",
         REPO_ROOT / "vendor" / "open-atorch-t3" / "include" / "t3_bsp.h",
         REPO_ROOT / "firmware" / "core" / "t3_i2c_diag.h",
@@ -113,6 +114,7 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "core" / "t3_att.h",
         REPO_ROOT / "firmware" / "core" / "t3_nvcal.h",
         REPO_ROOT / "firmware" / "core" / "t3_fs.h",
+        REPO_ROOT / "firmware" / "core" / "t3_help.h",
         REPO_ROOT / "firmware" / "core" / "t3_popup.h",
         REPO_ROOT / "firmware" / "core" / "t3_meas.h",
         REPO_ROOT / "firmware" / "core" / "t3_version.h",
@@ -140,6 +142,7 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "third_party" / "scpi" / "scpi_line.c",
         REPO_ROOT / "vendor" / "littlefs" / "lfs.c",
         REPO_ROOT / "vendor" / "littlefs" / "lfs_util.c",
+        REPO_ROOT / "vendor" / "help" / "help.c",
         REPO_ROOT / "vendor" / "open-atorch-t3" / "src" / "t3_bsp.c",
         REPO_ROOT / "firmware" / "core" / "t3_i2c_diag.c",
         REPO_ROOT / "firmware" / "core" / "t3_mem_diag.c",
@@ -153,6 +156,7 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "core" / "t3_att.c",
         REPO_ROOT / "firmware" / "core" / "t3_nvcal.c",
         REPO_ROOT / "firmware" / "core" / "t3_fs.c",
+        REPO_ROOT / "firmware" / "core" / "t3_help.c",
         REPO_ROOT / "firmware" / "core" / "t3_popup.c",
         REPO_ROOT / "firmware" / "core" / "t3_sampler.c",
         REPO_ROOT / "firmware" / "proto" / "t3_scpi.c",
@@ -224,7 +228,8 @@ def main() -> int:
         # requires raising scpiCHAN_MAX (+1,676 B .bss per channel), otherwise it would
         # silently share channel 0's error queue and status registers.
         "DEFINES += -DscpiLINE_MAX=256 -DscpiREPLY_MAX=256 -DscpiCHAN_MAX=1 "
-        "-DLFS_NAME_MAX=63 -DLFS_NO_MALLOC -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NO_ASSERT\n"
+        "-DLFS_NAME_MAX=63 -DLFS_NO_MALLOC -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NO_ASSERT "
+        "-DhelpMAX_TOPICS=16 -DhelpMAX_OVERRIDE=4 -DhelpBLOCK_TEXT=512 -DhelpBLOCK_RUNS=24 -DHELP_NO_MALLOC\n"
         "c_SRC_FILES += " + " ".join(f1_srcs) + "\n\ninclude build/fileList.mk",
         "build/Makefile.mk",
     )

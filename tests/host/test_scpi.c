@@ -25,6 +25,7 @@
 #include "t3_att.h"
 #include "t3_nvcal.h"
 #include "t3_fs.h"
+#include "t3_help.h"
 
 /* Static 704 KiB backing store for LittleFS 1 -> 0 NOR simulator (0x140000..0x1EFFFF). */
 static uint8_t s_lfs_nor_mem[T3_FS_SIZE_BYTES];
@@ -864,6 +865,23 @@ static int mock_dlog_read(void *ctx, int32_t start_idx, int32_t count, char *buf
     return t3_fs_log_read(&m->fs, m->now_raw_ms, start_idx, count, buf, cap);
 }
 
+static uint8_t mock_help_diag_cb(void *ctx)
+{
+    return ((mock_state_t *)ctx)->diag_unlocked ? 1U : 0U;
+}
+
+static int mock_help_topics(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    return t3_help_format_topics(buf, cap);
+}
+
+static int mock_help_query(void *ctx, const char *topic, int32_t start_line, char *buf, size_t cap)
+{
+    (void)ctx;
+    return t3_help_query_topic(topic, start_line, buf, cap);
+}
+
 static int mock_dbg_set_level(void *ctx, uint8_t level, uint8_t src)
 {
     mock_state_t *m = (mock_state_t *)ctx;
@@ -1602,6 +1620,8 @@ static const t3_meas_ops_t s_mock_ops = {
     .dlog_clear           = mock_dlog_clear,
     .dlog_get_status      = mock_dlog_get_status,
     .dlog_read            = mock_dlog_read,
+    .help_topics          = mock_help_topics,
+    .help_query           = mock_help_query,
 };
 
 static int cap_write(const void *data, int len, void *ud)
@@ -1687,6 +1707,7 @@ static void init_mock_defaults(mock_state_t *m)
     nor_sim_init(&m->nor_sim);
     t3_nvcal_init(&m->nvcal, &k_nor_sim_ops, &m->nor_sim);
     t3_fs_init(&m->fs, &k_mock_fs_ops, m);
+    assert(t3_help_init(mock_help_diag_cb, NULL, NULL, m) == (int)T3_HELP_TOPIC_COUNT);
     t3_curr_db_init(&m->curr_db);
     m->ina_vbus_ct_us   = T3_INA_CT_DEF_US;
     m->ina_vshunt_ct_us = T3_INA_CT_DEF_US;
@@ -6677,6 +6698,92 @@ int main(void)
                 send_and_expect(&ch, &cap, "DATA:LOG:EVEN?\n", "0\n");
                 send_and_expect(&ch, &cap, "DATA:LOG:STAT?\n",
                                 "ACTIVE=0,INT_MS=100,MODE=CIRC,RECS=2,BYTES=48,DROPS=0,EVENTS=0\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+                g_pass++;
+            }
+
+            /* 53 (v0.6.0 Phase 4): Condensed 3x3 on-device SCPI HELP (ksstech/help),
+             * 37-col ASCII word-wrap, dynamic data-sec="diag" switching, and SYST:HELP? */
+            {
+                assert(t3_help_topic_count() == 9);
+                char hlines[T3_HELP_MAX_LINES][T3_HELP_LINE_STRIDE];
+                uint8_t hsty[T3_HELP_MAX_LINES];
+                for (int ti = 0; ti < 9; ti++) {
+                    char tid[16], ttit[24];
+                    assert(t3_help_topic_info(ti, tid, sizeof(tid), ttit, sizeof(ttit)) == 0);
+                    int nl = t3_help_render_topic(ti, hlines, hsty, T3_HELP_MAX_LINES, T3_HELP_COLS);
+                    assert(nl > 0 && nl <= (int)T3_HELP_MAX_LINES);
+                    for (int li = 0; li < nl; li++) {
+                        size_t ll = strlen(hlines[li]);
+                        assert(ll <= T3_HELP_COLS);
+                        for (size_t ci = 0; ci < ll; ci++) {
+                            unsigned char chb = (unsigned char)hlines[li][ci];
+                            assert(chb >= 0x20U && chb <= 0x7EU);
+                        }
+                    }
+                }
+                g_pass++;
+
+                /* SYST:HELP? and SYST:HELP:TOPics? return identical 9-topic index <= 250 chars */
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:HELP:TOP?\n", 15);
+                assert(strlen(cap.buf) < 250U);
+                assert(strncmp(cap.buf, "9,\"ieee:IEEE / *\",", 18) == 0);
+                assert(strstr(cap.buf, "\"syn:SYNTAX\"\n") != NULL);
+                send_and_expect(&ch, &cap, "SYST:HELP?\n", cap.buf);
+
+                /* Multi-page SYST:HELP? "<id>",<start> walk across all 9 topics */
+                for (int ti = 0; ti < 9; ti++) {
+                    char tid[16];
+                    assert(t3_help_topic_info(ti, tid, sizeof(tid), NULL, 0U) == 0);
+                    int32_t start = 0;
+                    int32_t total = -1;
+                    while (1) {
+                        char qcmd[64];
+                        snprintf(qcmd, sizeof(qcmd), "SYST:HELP? \"%s\",%ld\n", tid, (long)start);
+                        cap_clear(&cap);
+                        t3_scpi_chan_feed(&ch, (const uint8_t *)qcmd, strlen(qcmd));
+                        assert(strlen(cap.buf) > 0U && strlen(cap.buf) < 250U);
+                        char rid[16] = { 0 };
+                        long gs = -1, gr = -1, gt = -1;
+                        assert(sscanf(cap.buf, "%15[^,],%ld,%ld,%ld", rid, &gs, &gr, &gt) == 4);
+                        assert(strcmp(rid, tid) == 0 && gs == (long)start);
+                        if (total < 0) total = (int32_t)gt;
+                        assert(gt == (long)total && total > 0);
+                        if (gr == 0) {
+                            assert(start >= total);
+                            break;
+                        }
+                        assert(gr >= 1);
+                        start += (int32_t)gr;
+                    }
+                    assert(start == total);
+                }
+                g_pass++;
+
+                /* Dynamic data-sec="diag" switches on SYST:DIAG ON / OFF / *RST */
+                send_and_expect(&ch, &cap, "SYST:DIAG OFF\n", "");
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:HELP? \"syn\",6\n", 19);
+                assert(strstr(cap.buf, "DIAG LOCKED (OFF)") != NULL);
+                assert(strstr(cap.buf, "DIAG UNLOCKED") == NULL);
+
+                send_and_expect(&ch, &cap, "SYST:DIAG ON\n", "");
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:HELP? \"syn\",6\n", 19);
+                assert(strstr(cap.buf, "DIAG UNLOCKED (ON)") != NULL);
+                assert(strstr(cap.buf, "DIAG LOCKED") == NULL);
+
+                send_and_expect(&ch, &cap, "*RST\n", "");
+                cap_clear(&cap);
+                t3_scpi_chan_feed(&ch, (const uint8_t *)"SYST:HELP? \"syn\",6\n", 19);
+                assert(strstr(cap.buf, "DIAG LOCKED (OFF)") != NULL);
+
+                /* Error cases: unknown topic (-224), negative start_line (-222) */
+                send_and_expect(&ch, &cap, "SYST:HELP? \"nope\"\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-224,\"Illegal parameter value\"\n");
+                send_and_expect(&ch, &cap, "SYST:HELP? \"meas\",-1\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
                 send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
                 g_pass++;
             }

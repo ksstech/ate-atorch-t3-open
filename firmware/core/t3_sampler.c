@@ -14,6 +14,7 @@
 #include "usb/otg.h"
 #include "t3_sampler.h"
 #include "t3_fs.h"
+#include "t3_help.h"
 #include "t3_dbg.h"
 #include "t3_time.h"
 #include "t3_audio.h"
@@ -221,6 +222,7 @@ static const t3_nvcal_ops_t s_bsp_nvcal_ops = {
 };
 
 static OS_MUTEX          s_fs_mutex;
+static OS_MUTEX          s_help_mutex;
 static spinlock_t        s_fs_lock;
 static t3_fs_engine_t    s_fs;
 static volatile uint8_t  s_fs_ready = 0U;
@@ -1395,9 +1397,15 @@ int t3_sampler_start(void)
     os_mutex_create(&s_snap_mutex);
     os_mutex_create(&s_cfg_mutex);
     os_mutex_create(&s_fs_mutex);
+    os_mutex_create(&s_help_mutex);
     spin_lock_init(&s_fs_lock);
     t3_fs_init(&s_fs, &s_bsp_fs_ops, NULL);
     s_fs_ready = 1U;
+    (void)t3_help_init(
+        (t3_help_diag_fn)t3_sampler_diag_is_unlocked,
+        (t3_help_lock_fn)os_mutex_pend,
+        (t3_help_lock_fn)os_mutex_post,
+        NULL);
     os_sem_create(&s_sampler_sem, 0);
     return task_create(sampler_task, NULL, "t3_sampler");
 }
@@ -3716,6 +3724,18 @@ static int ops_dlog_read(void *ctx, int32_t start_idx, int32_t count, char *buf,
     return rc;
 }
 
+static int ops_help_topics(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    return t3_help_format_topics(buf, cap);
+}
+
+static int ops_help_query(void *ctx, const char *topic, int32_t start_line, char *buf, size_t cap)
+{
+    (void)ctx;
+    return t3_help_query_topic(topic, start_line, buf, cap);
+}
+
 static const t3_meas_ops_t s_sampler_ops = {
     .get_snapshot       = ops_get_snap,
     .reset_accumulators = ops_reset_acc,
@@ -3859,6 +3879,8 @@ static const t3_meas_ops_t s_sampler_ops = {
     .dlog_clear           = ops_dlog_clear,
     .dlog_get_status      = ops_dlog_get_status,
     .dlog_read            = ops_dlog_read,
+    .help_topics          = ops_help_topics,
+    .help_query           = ops_help_query,
 };
 
 const t3_meas_ops_t *t3_sampler_get_meas_ops(void)
