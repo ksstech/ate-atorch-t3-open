@@ -20,6 +20,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Complete `0x000000..0x1FFFFF` `SDFILE` Flash Map, Stock-Restore Regions & `v0.6+` Roadmap (`docs/hardware/ac707n-br35-technical-notes.md`, `docs/INSTALL.md`, `docs/TODO.md`):**
   - Documented the byte-verified `2 MiB` Puya `P25Q16H` `SDFILE` partition table (`root`, `app_area_head`, `res`, `VM` `TCFG_VM_SIZE = 32` `32 KiB` runtime cap unlocking `712 KiB`, `BTIF`, `EXIF`, `DATA` `KV00`, unallocated `0x1FE000`, and `0x1FFF40..0x1FFF47` `key_mac` `6 B` LE MAC + `>H` `CRC-16/XMODEM`), programmatic `1 B` write vs. `4 KiB` erase granularity (`tzflash_write` / `IOCTL_ERASE_SECTOR`), region-by-region UBOOT stock-restore rules and quiet-standby troubleshooting in `docs/INSTALL.md` §10.1 / §13, and the `v0.6+` storage (`704 KiB` `littlefs` + `8 KiB` `128 B` `T3C1` A/B calibration + `4 KiB` `0x1FE000` vault), `DEFLATE`/`LZMA` Stage-Verify-Then-RAM-Commit OTA, `0xFFE0` removal, `ksstech/help` tile-matrix UI, and lowest-priority BLE peer-MAC allowlist roadmap in `docs/TODO.md`.
 
+### Removed
+- **Legacy ATorch `0xFFE0` Binary GATT Service & 1 Hz `36 B` Telemetry (`firmware/proto/t3_atorch_proto.{c,h}`, `firmware/transport/t3_ble_scpi.{h,c}`, `scripts/apply_f1_overlay.py`, `vendor/open-atorch-t3/include/t3_bsp.h`):**
+  - Removed the legacy ATorch `0xFFE0`/`0xFFE1`/`0xFFE2` GATT attributes (`0x0050..0x0055`), `0xFFE0` 16-bit advertising UUID, 1 Hz `36 B` `0xFFE1` background telemetry sender, unauthenticated `10 B` `0xFFE2` RX reset/zero handler, and `firmware/proto/t3_atorch_proto.{c,h}`, leaving a clean 128-bit BLE Nordic UART Service (`0x0060..0x006B`: `6E400001..0005`, `ADV_IND` Flags `0x06` + `"T3_MTR"`, `SCAN_RSP` 128-bit NUS UUID + `"T3_MTR"`) and adding `apply_f1_overlay.py --restore`.
+
 ---
 
 ## [0.5.3] — 2026-12-21

@@ -4,7 +4,7 @@
  * Modifications Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
  * Modified 2026-12 by ate-atorch-t3-open (GPLv3 s.5a): added HW_IIC_0 bus control,
  * 400 Hz SC7A20 FIFO & full-scale range, BR35 mic ADC PGA/DCC/rate, motor blanking,
- * and gated diagnostic API declarations.
+ * gated diagnostic API declarations, and removed legacy 0xFFE0 BLE prototypes.
  */
 #ifndef T3_BSP_H
 #define T3_BSP_H
@@ -107,8 +107,6 @@ int  t3_bsp_motor_is_blanked(void);
 void t3_bsp_backlight_set(u8 percent);
 u8   t3_bsp_backlight_get(void);
 void t3_bsp_enter_uboot(void);
-int  t3_ble_gatt_notify(const u8 *data, u16 len);
-void t3_ble_on_rx(const u8 *data, u16 len);
 
 /* T3_DIAG_CANDIDATE: USB crash/log ring buffer (reserves 2 KiB RAM0 @ 0x136600 via upstream sdk_ld.c, planned for future gating) */
 #define T3_DBG_ADDR         0x00136600UL

@@ -6,12 +6,13 @@ Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
 
 Applies all required AC707N board/USB/LCD/BLE-RCSP patches on top of clean
 .t3orig backups inside .ref/Open-Atorch-T3/sdk/ac707n/SDK, strips LVGL to
-maximize RAM/flash headroom, appends the 128-bit Nordic UART Service
-(0x0060..0x006B: 6E400002..0005) alongside legacy 0xFFE0 (0x0050..0x0055), and compiles
+maximize RAM/flash headroom, replaces legacy 0xFFE0 GATT/advertising with the
+128-bit Nordic UART Service (0x0060..0x006B: 6E400001..0005), and compiles
 third_party/scpi + vendor/open-atorch-t3 + firmware/.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import pathlib
 import re
@@ -27,12 +28,52 @@ SDK_ROOT = REF_ROOT / "sdk" / "ac707n" / "SDK"
 def load_base(rel: str) -> tuple[pathlib.Path, str]:
     p = SDK_ROOT / rel
     orig = p.with_name(p.name + ".t3orig")
-    if orig.exists():
-        txt = orig.read_text(encoding="utf-8", errors="replace")
-    else:
-        txt = p.read_text(encoding="utf-8", errors="replace")
-        orig.write_text(txt, encoding="utf-8")
+    if not orig.exists():
+        shutil.copy2(p, orig)
+    txt = orig.read_text(encoding="utf-8", errors="replace")
     return p, txt.replace("\r\n", "\n")
+
+
+def replace_fn_body(txt: str, sig: str, new_fn: str, label: str) -> str:
+    start = txt.find(sig)
+    if start < 0:
+        raise RuntimeError(f"[{label}] missing {sig.strip()}")
+    depth = 0
+    end = -1
+    i = start + len(sig) - 2  # at opening '{'
+    while i < len(txt):
+        ch = txt[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+        i += 1
+    if end < 0:
+        raise RuntimeError(f"[{label}] unbalanced braces in {sig.strip()}")
+    return txt[:start] + new_fn + txt[end:]
+
+
+def restore_overlay() -> int:
+    if not (SDK_ROOT / "Makefile").exists():
+        print(f"[apply_f1_overlay] ERROR: SDK not found at {SDK_ROOT}", file=sys.stderr)
+        return 1
+    res = subprocess.run([sys.executable, str(REF_ROOT / "scripts" / "apply_t3_bsp.py"), "--restore"])
+    if res.returncode != 0:
+        return res.returncode
+    restored = 0
+    for orig in sorted(SDK_ROOT.rglob("*.t3orig")):
+        target = orig.with_name(orig.name[:-len(".t3orig")])
+        shutil.copy2(orig, target)
+        restored += 1
+    for gen_dir in ("t3_f1", "t3_bsp", "t3_meter_fw"):
+        gp = SDK_ROOT / "apps" / "watch" / gen_dir
+        if gp.exists():
+            shutil.rmtree(gp)
+    print(f"[apply_f1_overlay] Restored {restored} SDK files from .t3orig backups and cleaned t3_f1.")
+    return 0
 
 
 def write_lf(p: pathlib.Path, txt: str) -> None:
@@ -72,7 +113,6 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "core" / "t3_meas.h",
         REPO_ROOT / "firmware" / "core" / "t3_version.h",
         REPO_ROOT / "firmware" / "core" / "t3_sampler.h",
-        REPO_ROOT / "firmware" / "proto" / "t3_atorch_proto.h",
         REPO_ROOT / "firmware" / "proto" / "t3_scpi.h",
         REPO_ROOT / "firmware" / "transport" / "t3_rx_ring.h",
         REPO_ROOT / "firmware" / "transport" / "t3_ble_scpi.h",
@@ -107,7 +147,6 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "core" / "t3_att.c",
         REPO_ROOT / "firmware" / "core" / "t3_popup.c",
         REPO_ROOT / "firmware" / "core" / "t3_sampler.c",
-        REPO_ROOT / "firmware" / "proto" / "t3_atorch_proto.c",
         REPO_ROOT / "firmware" / "proto" / "t3_scpi.c",
         REPO_ROOT / "firmware" / "transport" / "t3_rx_ring.c",
         REPO_ROOT / "firmware" / "transport" / "t3_ble_scpi.c",
@@ -130,16 +169,21 @@ def sync_f1_sources() -> list[str]:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Apply or restore F1 + BLE NUS SCPI overlay on AC707N SDK.")
+    ap.add_argument("--restore", action="store_true", help="Restore original SDK files from .t3orig backups")
+    args = ap.parse_args()
+    if args.restore:
+        return restore_overlay()
+
     if not (SDK_ROOT / "Makefile").exists():
         print(f"[apply_f1_overlay] ERROR: SDK not found at {SDK_ROOT}", file=sys.stderr)
         return 1
 
-    # First run upstream apply_t3_bsp.py --project meter to establish clean hardware/USB/LCD/BLE base
-    # (uses .t3orig backups so it is idempotent), then apply our F1 + NUS overrides cleanly.
+    # First run upstream apply_t3_bsp.py --project meter to establish clean hardware/USB/LCD base
+    # (uses .t3orig backups so it is idempotent), then apply our F1 + NUS-only BLE overrides cleanly.
     # T3_DIAG_CANDIDATE: upstream apply_t3_bsp.py injects the 2 KiB USB crash/log RAM0 reservation
     #   (sdk_ld.c RAM0_END = RAM_LIMIT_H - 0x800), putbyte/excpt_putbyte hooks (debug_uart_config.c),
     #   and USB vendor diagnostic requests 0xC0-0xDF/0xF9/0xFD (user_setup.c) — diagnostic, planned for future gating.
-    import subprocess
     res = subprocess.run([sys.executable, str(REF_ROOT / "scripts" / "apply_t3_bsp.py"), "--project", "meter"])
     if res.returncode != 0:
         return res.returncode
@@ -237,9 +281,9 @@ def main() -> int:
     )
     write_lf(p, txt)
 
-    # 6. multi_protocol_main.c -> append 128-bit Nordic UART Service (0x0060..0x0065) after 0xFFE0 (0x0050..0x0055)
-    p = SDK_ROOT / "apps/common/third_party_profile/multi_protocol_main.c"
-    txt = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    # 6. multi_protocol_main.c -> start from pristine .t3orig (no legacy 0xFFE0 0x0050..0x0055)
+    #    and append 128-bit Nordic UART Service (0x0060..0x006B: 6E400001..0005)
+    p, txt = load_base("apps/common/third_party_profile/multi_protocol_main.c")
     nus_att = (
         "    // 0x0060 PRIMARY_SERVICE 6E400001-B5A3-F393-E0A9-E50E24DCCA9E (Nordic UART SCPI)\n"
         "    0x18, 0x00, 0x02, 0x00, 0x60, 0x00, 0x00, 0x28,"
@@ -278,30 +322,27 @@ def main() -> int:
     txt = replace_once(txt, "    // END\n    0x00, 0x00,\n};", nus_att + "    // END\n    0x00, 0x00,\n};", "multi_protocol_main.c (NUS)")
     write_lf(p, txt)
 
-    # 7. ble_rcsp_adv.c -> clean SCAN_RSP with ONLY 128-bit NUS UUID + "T3_MTR" (NO Flags 0x0A!)
-    p = SDK_ROOT / "apps/common/third_party_profile/jieli/rcsp/adv/ble_rcsp_adv.c"
-    txt = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    sig = "int rcsp_make_set_rsp_data(void)\n{\n"
-    start = txt.find(sig)
-    if start < 0:
-        raise RuntimeError("ble_rcsp_adv.c: missing rcsp_make_set_rsp_data(void)")
-    # Brace-match the original function body so no dead _orig_unused copy remains
-    depth = 0
-    end = -1
-    i = start + len(sig) - 2  # at opening '{'
-    while i < len(txt):
-        ch = txt[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-        i += 1
-    if end < 0:
-        raise RuntimeError("ble_rcsp_adv.c: unbalanced braces in rcsp_make_set_rsp_data")
-    new_fn = (
+    # 7. ble_rcsp_adv.c -> start from pristine .t3orig:
+    #    - ADV_IND: Flags (0x06) + Complete Local Name "T3_MTR" (no legacy 16-bit 0xFFE0 UUID)
+    #    - SCAN_RSP: Complete 128-bit NUS UUID (6E400001-...) + Complete Local Name "T3_MTR"
+    p, txt = load_base("apps/common/third_party_profile/jieli/rcsp/adv/ble_rcsp_adv.c")
+    new_adv_fn = (
+        "int rcsp_make_set_adv_data(void)\n"
+        "{\n"
+        "    (void)rcsp_adv_fill_mac_addr;\n"
+        "    u8 offset = 0;\n"
+        "    u8 *buf = adv_data;\n"
+        "    memset(buf, 0, 31);\n"
+        "    offset += make_eir_packet_val(&buf[offset], offset, HCI_EIR_DATATYPE_FLAGS, 0x06, 1);\n"
+        '    offset += make_eir_packet_data(&buf[offset], offset, HCI_EIR_DATATYPE_COMPLETE_LOCAL_NAME, (void *)"T3_MTR", 6);\n'
+        "    __this->modify_flag = 0;\n"
+        "    adv_data_len = offset;\n"
+        "    app_ble_adv_data_set(rcsp_server_ble_hdl, buf, offset);\n"
+        "    app_ble_adv_data_set(rcsp_server_ble_hdl1, buf, offset);\n"
+        "    return 0;\n"
+        "}"
+    )
+    new_rsp_fn = (
         "int rcsp_make_set_rsp_data(void)\n"
         "{\n"
         "    u8 offset = 0;\n"
@@ -319,13 +360,13 @@ def main() -> int:
         "    return 0;\n"
         "}"
     )
-    txt = txt[:start] + new_fn + txt[end:]
+    txt = replace_fn_body(txt, "int rcsp_make_set_adv_data(void)\n{\n", new_adv_fn, "ble_rcsp_adv.c (adv)")
+    txt = replace_fn_body(txt, "int rcsp_make_set_rsp_data(void)\n{\n", new_rsp_fn, "ble_rcsp_adv.c (rsp)")
     write_lf(p, txt)
 
-    # 8. ble_rcsp_server.c -> route 0x0062/0x0065/0x0068, MTU exchange, connect/disconnect,
-    #    can_send_now, t3_ble_nus_notify, t3_ble_log_notify, and P3-01 latency=0 bench params
-    p = SDK_ROOT / "apps/common/third_party_profile/jieli/rcsp/ble_rcsp_server.c"
-    txt = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    # 8. ble_rcsp_server.c -> start from pristine .t3orig and route NUS 0x0062/0x0065/0x0068/0x006B,
+    #    MTU exchange, connect/disconnect, can_send_now, notify helpers, and P3-01 latency=0 bench params
+    p, txt = load_base("apps/common/third_party_profile/jieli/rcsp/ble_rcsp_server.c")
     txt = replace_once(
         txt,
         "    {25, 32, 16, 600},",
@@ -372,20 +413,15 @@ def main() -> int:
         '            log_info("HCI_EVENT_DISCONNECTION_COMPLETE: %0x\\n", packet[5]);',
         "        case HCI_EVENT_DISCONNECTION_COMPLETE:\n"
         '            log_info("HCI_EVENT_DISCONNECTION_COMPLETE: %0x\\n", packet[5]);\n'
-        "            s_t3_ffe1_notify_en = 0;\n"
         "            t3_ble_scpi_on_disconnect();",
         "ble_rcsp_server.c (disconnect)",
     )
     txt = replace_once(
         txt,
-        "    } else if (att_handle == 0x0052 || att_handle == 0x0055) {\n"
-        "        extern void t3_ble_on_rx(const u8 *data, u16 len);\n"
-        "        t3_ble_on_rx(buffer, buffer_size);\n"
-        "    }",
-        "    } else if (att_handle == 0x0052 || att_handle == 0x0055) {\n"
-        "        extern void t3_ble_on_rx(const u8 *data, u16 len);\n"
-        "        t3_ble_on_rx(buffer, buffer_size);\n"
-        "    } else if (att_handle == 0x0065) {\n"
+        "void bt_rcsp_custom_att_write_callback(void *hdl, hci_con_handle_t connection_handle, uint16_t att_handle, uint16_t transaction_mode, uint16_t offset, uint8_t *buffer, uint16_t buffer_size)\n{",
+        "void bt_rcsp_custom_att_write_callback(void *hdl, hci_con_handle_t connection_handle, uint16_t att_handle, uint16_t transaction_mode, uint16_t offset, uint8_t *buffer, uint16_t buffer_size)\n"
+        "{\n"
+        "    if (att_handle == 0x0065) {\n"
         "        check_connetion_updata_deal(connection_handle);\n"
         "        t3_ble_scpi_on_cccd((buffer && buffer_size > 0 && buffer[0]) ? 1U : 0U);\n"
         "    } else if (att_handle == 0x0068) {\n"
@@ -397,7 +433,7 @@ def main() -> int:
         "    } else if (att_handle == 0x0062) {\n"
         "        t3_ble_scpi_on_rx(buffer, buffer_size);\n"
         "    }",
-        "ble_rcsp_server.c (NUS 0x0062/0x0065)",
+        "ble_rcsp_server.c (NUS 0x0062/0x0065/0x0068/0x006B)",
     )
     txt = replace_once(
         txt,
@@ -432,19 +468,6 @@ def main() -> int:
         "}\n\n"
         "uint16_t bt_rcsp_custom_att_read_callback(",
         "ble_rcsp_server.c (t3_ble_nus_notify)",
-    )
-    # Declare s_t3_ffe1_notify_en before disconnect handler
-    txt = replace_once(
-        txt,
-        "static u8 s_t3_ffe1_notify_en = 0;\n\n",
-        "",
-        "ble_rcsp_server.c (hoist s_t3_ffe1_notify_en)",
-    )
-    txt = replace_once(
-        txt,
-        "extern void t3_ble_scpi_on_can_send(void);",
-        "static u8 s_t3_ffe1_notify_en = 0;\nextern void t3_ble_scpi_on_can_send(void);",
-        "ble_rcsp_server.c (hoist s_t3_ffe1_notify_en top)",
     )
     write_lf(p, txt)
 

@@ -35,7 +35,6 @@ SCPI_SRCS = \
 	../../firmware/core/t3_att.c \
 	../../firmware/core/t3_popup.c \
 	../../firmware/proto/t3_scpi.c \
-	../../firmware/proto/t3_atorch_proto.c \
 	../../firmware/transport/t3_rx_ring.c \
 	../../firmware/ui/t3_gfx_strip.c
 

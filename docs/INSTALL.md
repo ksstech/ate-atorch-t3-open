@@ -226,7 +226,7 @@ What `t3_flash_slot.py` enforces automatically:
    ```bash
    bluetoothctl --timeout 10 scan on | grep T3_MTR
    ```
-   The stock ATorch mobile app (`0xFFE0`/`0xFFE1` 36-byte telemetry) continues to work alongside SCPI NUS.
+   `T3_MTR` advertises BLE Flags (`0x06`) + local name `"T3_MTR"` and exposes the 128-bit Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`) in its scan response (`v0.6.0+` removes the legacy ATorch `0xFFE0` binary telemetry service).
 4. **Zeroing meter self-draw:** Because the T3's own buck supply returns through the `5 mΩ` shunt (and `v0.5.0+` drives the backlight at `100%` pure DC), idle current reads `~35–60 mA` at `5 V` until zeroed (`~35 mA` measured steady at `24 MHz` via `[HID]`; see [ac707n-br35-technical-notes.md](hardware/ac707n-br35-technical-notes.md) §6.1). Tap **`ZERO`** (or send `SENSe:CURRent:ZERO`) with no load connected at your operating bus voltage.
 
 ---

@@ -14,7 +14,7 @@ Turns an inexpensive USB-C power meter into a **bench-grade, SCPI-99 / IEEE 488.
 
 ## Key Features
 - **Native IEEE 488.2 / SCPI-99 over BLE (NUS):** Powered by [`ksstech/scpi`](https://github.com/ksstech/scpi) (`*IDN?`, `*RST`, `*TST?`, `MEAS:VOLT?`, `MEAS:CURR?`, `MEAS:POW?`, `MEAS:RES?`, `MEAS:VOLT:RIPP?`, `MEAS:FREQ:RIPP?`, `MEAS:PRES?`, `MEAS:ALT?`, `MEAS:ORI?`, `MEAS:VIB:*`, `MEAS:MIC:*`, `FETCh?`, `SENS:CURR:ZERO`, `SENS:CURR:DEAD`, `SENS:AVER:COUN`, `SENS:AVER:CTIM`, `SENS:SAMP:RATE`, `SENS:ACC:CAL`, `SYST:INF:URL?`, `SYST:LOCK`, `SYST:DIAG`, `SYST:DEB:LEV`, `DISP:HOME`, `DISP:ROT`, `DISP:TEXT`, etc.).
-- **Full Legacy Coexistence:** Keeps 36-byte ATorch `0xFFE0`/`0xFFE1` BLE telemetry, USB EP0 live-log / UBOOT hook (`0483:5B50` on running custom firmware — base `0x5750` + SDK HID class offset in `user_setup.c`; stock APP / HID-IAP uses `0483:5750`), and UBOOT / HID-IAP recovery paths intact.
+- **Clean BLE NUS Radio & Full Hardware Recovery:** Exposes solely the 128-bit BLE Nordic UART Service (`6E400001..0005`, legacy unauthenticated ATorch `0xFFE0` binary GATT service removed in `v0.6.0`), while keeping the USB EP0 live-log / UBOOT hook (`0483:5B50` on running custom firmware — base `0x5750` + SDK HID class offset in `user_setup.c`; stock APP / HID-IAP uses `0483:5750`), MAC-verified full stock restore (`scripts/t3_restore_stock.py`), and UBOOT / HID-IAP recovery paths intact.
 - **10–500 Hz Dedicated Sensor Sampler (`100 Hz` Default):** Built-in uC/OS-II `t3_sampler` task polls `INA226` over `HW_IIC_0` @ 400 kHz at `10..500 Hz` (`SENS:SAMP:RATE`, tickless `1 ms` `usr_timer` pacing above `100 Hz`, default `100 Hz` / `CONFIG=0x4327` / `AVG=4` / `CTIM=1100 µs`; configurable hysteretic current dead-band `SENS:CURR:DEAD` and gated-absolute `Ah`/`Wh` integration using `jiffies_usec()` `dt`) with read-only OEM factory `KV00` calibration (`<= 0.10%` V, `0.022%` I gain slope after zeroing across `5–20 V` vs ALIENTEK EL15; run `SENS:CURR:ZERO` at the operating rail to null the T3's self-draw — `~21–50 mA` across `20–5 V` at `85%` backlight, `~35–60 mA` @ `5 V` at `v0.5.0+` `100%` DC backlight; see [technical notes](docs/hardware/ac707n-br35-technical-notes.md) §6.1).
 - **Direct ST7789V Multilevel Instrument UI (Zero LVGL, 48 MHz DBI):**
   - Leaves **`~91–92 KiB` live free `ram0` heap** (`93,440–94,208 B` live idle free of `130,240 B` total `ram0` heap in unified `v0.5.3` / `0.5.3-scpi` via `SYST:DIAG:MEM?`) and `~18.2%` free app slot (packed slot `1,028,096 B`, `81.8%` of `0x133000`; `1,024,640 B` / `81.5%` unpadded payload); UI is isolated behind `firmware/ui/t3_ui.h` so LVGL can be plugged in later.
@@ -37,7 +37,7 @@ Turns an inexpensive USB-C power meter into a **bench-grade, SCPI-99 / IEEE 488.
           │  BLE Nordic UART Service (6E400001.., MTU 517, no pairing needed)
           ▼
   ATORCH T3 (JieLi AC707N / BR35, uC/OS-II)
-    ├── transport/t3_ble_scpi.c  ── BLE NUS + legacy 0xFFE0 36-byte telemetry
+    ├── transport/t3_ble_scpi.c  ── BLE NUS SCPI, 6E400004 event log & 6E400005 audio TX
     ├── proto/t3_scpi.c          ── IEEE 488.2 / SCPI-99 engine (ksstech/scpi)
     ├── core/t3_sampler.c        ── 100 Hz INA226, 400 Hz SC7A20 FIFO, 25 Hz ATT, baro, ripple
     ├── core/t3_audio.c          ── 8–48 kHz ADC, Radix-2 FFT, 3-zone MIC, armed T3A1 capture
@@ -67,7 +67,7 @@ Turns an inexpensive USB-C power meter into a **bench-grade, SCPI-99 / IEEE 488.
 ```bash
 git clone --recursive https://github.com/ksstech/ate-atorch-t3-open.git
 cd ate-atorch-t3-open
-make -C tests/host test   # 939 C assertions + 19 gateway + 6 UBOOT script tests (test-all: + ASan/UBSan)
+make -C tests/host test   # 936 C assertions + 22 gateway + 8 UBOOT script tests (test-all: + ASan/UBSan)
 # Firmware build needs .ref clone, SDK fetch and a template from your own backup — follow docs/INSTALL.md
 ```
 See **[docs/INSTALL.md](docs/INSTALL.md)** for full backup, SDK fetch, flashing, and Pi gateway setup.
@@ -75,7 +75,7 @@ See **[docs/INSTALL.md](docs/INSTALL.md)** for full backup, SDK fetch, flashing,
 ---
 
 ## Security & Threat Model
-- **Unauthenticated BLE NUS by design:** Like standard bench instruments and the stock ATorch `0xFFE0` service, BLE NUS requires no pairing so headless ATE gateways can reconnect automatically. Any BLE peer in radio range can send SCPI commands (`*RST`, `SENS:CURR:ZERO`, `SENS:ACC:RES`, `SENS:AVER:COUN`) or legacy `0xFFE2` resets. Use only in trusted lab/bench environments.
+- **Unauthenticated BLE NUS by design:** Like standard bench instruments, BLE NUS (`6E400001..0005`) requires no pairing so headless ATE gateways can reconnect automatically. Any BLE peer in radio range can send SCPI commands (`*RST`, `SENS:CURR:ZERO`, `SENS:ACC:RES`, `SENS:AVER:COUN`). Use only in trusted lab/bench environments.
 - **Audio Capture Privacy & Local Physical Arm Gate:** **No raw audio leaves the device unless capture is armed on the device and started.** There is **no** direct SCPI command to arm audio capture — a human normally taps **`REC ARM`** on the T3's `CFG_AUD` screen before `AUDio:CAPture:STARt` is accepted. Arm state is volatile (RAM-only), auto-disarms on boot, BLE disconnect, `*RST`, and after 30 minutes (aborting any active capture with `END|ABORT`). Active capture displays a persistent bright red `REC` badge, fires a 150 ms haptic pulse, and emits `AUDCAP_STRT` / `AUDCAP_STOP` audit events. The Pi gateway writes captures into a `0700` directory with config-only filename prefixes and never uploads audio; optional song identification (`gateway/pi/t3-song-id.py`) is strictly a manual standalone CLI in a separate venv (verified against `shazamio==0.9.0` source to compute acoustic fingerprints locally and POST only the signature JSON, never raw PCM).
 - **Runtime Diagnostics Lock (`SYSTem:DIAGnostic ON|OFF`):** Disruptive `DIAG:*` commands (including `DIAG:TOUCh:TAP`, which can tap `REC ARM` for headless bench automation) boot **locked** (`-221` + `DIAG_LOCKED` audit event) and automatically re-lock on boot or `*RST`. Unlocking via `SYSTem:DIAGnostic ON` logs `DIAG_MODE`, displays a 3-second on-screen warning advisory, and illuminates a persistent amber **`DG`** pill in the top bar. Because BLE NUS is unauthenticated, any BLE peer in RF range can unlock diagnostics — use only in trusted lab/bench environments. `DIAG:KEY LR` remains permanently blocked at both SCPI and UI layers so a BLE peer can never trigger `BR35UBOOT1.00`.
 - **LAN gateway exposure:** By default the gateway binds `0.0.0.0:5026`. On untrusted networks, set `bind_host = <lan-ip>` in `/etc/t3-ble-gateway.conf` or restrict TCP `:5026` with `ufw`/`nftables`.

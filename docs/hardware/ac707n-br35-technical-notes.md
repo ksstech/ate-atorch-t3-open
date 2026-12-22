@@ -276,7 +276,8 @@ $$F_{\text{DBI}} = \frac{F_{\text{src}}}{\text{div\_odd} \times \text{div\_pow2}
 
 ## 8. BLE Stack (`btstack`) & GATT Transport Notes
 
-- **NUS Service & Characteristics:**
+- **Advertising & Scan Response (`ble_rcsp_adv.c`):** `ADV_IND` (`11 B`) carries BLE Flags (`0x06`) + Complete Local Name `"T3_MTR"`; `SCAN_RSP` (`26 B`) carries the Complete 128-bit NUS UUID (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`) + `"T3_MTR"` (legacy 16-bit `0xFFE0` service/UUID removed in `v0.6.0`).
+- **NUS Service & Characteristics (`0x0060..0x006B`):**
   - `6E400002` (Write): SCPI command RX (`t3_rx_ring`)
   - `6E400003` (Notify): SCPI response TX
   - `6E400004` (Notify): Structured `t3_evlog` event stream (forwarded as RFC 5424 UDP syslog by Pi gateway)

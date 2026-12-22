@@ -1,5 +1,5 @@
 /*
- * ATORCH T3 Open Firmware — BLE NUS SCPI Transport & ATorch 0xFFE0 Telemetry
+ * ATORCH T3 Open Firmware — BLE NUS SCPI, Event Log & Audio Capture Transport
  * SPDX-License-Identifier: AGPL-3.0-or-later
  * Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
  */

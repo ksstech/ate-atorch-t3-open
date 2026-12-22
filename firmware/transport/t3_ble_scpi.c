@@ -1,24 +1,19 @@
 /*
- * ATORCH T3 Open Firmware — BLE NUS SCPI Transport & ATorch 0xFFE0 Telemetry
+ * ATORCH T3 Open Firmware — BLE NUS SCPI, Event Log & Audio Capture Transport
  * SPDX-License-Identifier: AGPL-3.0-or-later
  * Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
  */
 #include "system/includes.h"
 #include "t3_ble_scpi.h"
 #include "t3_rx_ring.h"
-#include "t3_atorch_proto.h"
 #include "t3_scpi.h"
 #include "t3_sampler.h"
 #include "t3_evlog.h"
-#include "t3_bsp.h"
 #include "t3_ui.h"
 #include "t3_audio.h"
 
 extern unsigned long jiffies_msec(void);
 static inline uint32_t t3_now_ms(void) { return (uint32_t)jiffies_msec(); }
-
-/* Forward declaration for internal 0xFFE0 telemetry sender */
-static void t3_ble_send_atorch_frame_locked(void);
 
 /* SDK notify hooks injected in ble_rcsp_server.c (normalized by t3_ble_send_norm):
  *   Returns 0 on success, +1 on BLE_BUFFER_FULL / BLE_CMD_RET_BUSY, -1 on error/disconnected.
@@ -146,23 +141,6 @@ void t3_ble_scpi_on_can_send(void)
     os_sem_post(&s_tx_sem);
 }
 
-/* --- ATorch 0xFFE0 10-byte legacy RX handler (R1-17, R2-05) ---
- * Reference: .ref/Open-Atorch-T3/projects/t3-meter-fw/src/t3_meter_app.c:851-862
- *   0x01/0x02/0x03 -> reset accumulators; 0x11 -> zero current offset.
- */
-void t3_ble_on_rx(const u8 *data, u16 len)
-{
-    uint8_t cmd = 0;
-    if (t3_atorch_validate_rx_cmd(data, len, &cmd) != 0) {
-        return;
-    }
-    if (cmd == 0x01 || cmd == 0x02 || cmd == 0x03) {
-        t3_sampler_reset_accumulators();
-    } else if (cmd == 0x11) {
-        t3_sampler_zero_current();
-    }
-}
-
 static inline uint16_t att_payload_max(void)
 {
     return (uint16_t)(s_mtu - 3U); /* s_mtu is always >= 23 */
@@ -216,13 +194,12 @@ static void scpi_task(void *priv)
     (void)priv;
     t3_scpi_chan_init(&s_ble_chan, 0, ble_nus_write, NULL);
 
-    uint32_t last_atorch_ms = t3_now_ms();
-    uint32_t last_log_tx_ms = last_atorch_ms - 100U;
+    uint32_t last_log_tx_ms = t3_now_ms() - 100U;
     uint8_t  skip_pend      = 0U;
     uint8_t  aud_burst      = 0U;
 
     for (;;) {
-        /* Wait up to 100 ms (10 ticks) unless Priority-4 audio TX has more packets ready */
+        /* Wait up to 100 ms (10 ticks) unless Priority-3 audio TX has more packets ready */
         if (!skip_pend) {
             os_sem_pend(&s_rx_sem, 10);
         }
@@ -245,18 +222,9 @@ static void scpi_task(void *priv)
             }
         }
 
-        /* Priority 2: 1 Hz legacy 36-byte ATorch telemetry on 0xFFE1 while connected */
-        uint32_t now_ms = t3_now_ms();
-        if (s_connected && (uint32_t)(now_ms - last_atorch_ms) >= 1000U) {
-            last_atorch_ms += 1000U;
-            if ((uint32_t)(now_ms - last_atorch_ms) >= 1000U) {
-                last_atorch_ms = now_ms;
-            }
-            t3_ble_send_atorch_frame_locked();
-        }
-
-        /* Priority 3: rate-limited (<= 10 notifies/s, 1 per turn) 6E400004 event log notify.
+        /* Priority 2: rate-limited (<= 10 notifies/s, 1 per turn) 6E400004 event log notify.
          * Peek -> notify -> consume-on-success guarantees zero transport drops on BLE_BUFFER_FULL. */
+        uint32_t now_ms = t3_now_ms();
         if (s_connected && s_log_notify_en && (uint32_t)(now_ms - last_log_tx_ms) >= 100U) {
             if (s_log_need_lf) {
                 /* P3-03: flush lone LF after a truncated 23-byte MTU multi-chunk abort
@@ -318,7 +286,7 @@ static void scpi_task(void *priv)
             }
         }
 
-        /* Priority 4: 6E400005 Audio TX (yields to Priorities 1-3 between every packet,
+        /* Priority 3: 6E400005 Audio TX (yields to Priorities 1-2 between every packet,
          * and always yields >= 1 OS tick per 4-packet burst or on BLE_BUFFER_FULL so
          * lower-priority tasks, UI, and the WDT kicker never starve). */
         if (s_connected && s_aud_notify_en && t3_audio_tx_has_pending()) {
@@ -417,21 +385,6 @@ int t3_ble_scpi_get_link_info(t3_ble_link_info_t *out)
     out->mtu       = s_mtu;
     out->notify_en = (s_nus_notify_en != 0);
     return 0;
-}
-
-/* --- Standard 36-byte ATorch telemetry frame on 0xFFE0 (0x0052) --- */
-static void t3_ble_send_atorch_frame_locked(void)
-{
-    uint8_t pkt[T3_ATORCH_FRAME_LEN];
-    const t3_meas_snapshot_t *snap = t3_sampler_snap_acquire();
-    uint8_t valid = snap->ina_valid;
-    if (valid) {
-        t3_atorch_encode_frame(snap, t3_bsp_backlight_get(), pkt);
-    }
-    t3_sampler_snap_release();
-    if (valid) {
-        t3_ble_gatt_notify(pkt, sizeof(pkt));
-    }
 }
 
 uint32_t t3_ble_scpi_get_rx_bytes(void) { return s_rx_bytes; }

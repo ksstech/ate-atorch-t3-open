@@ -10,7 +10,6 @@
 #include <string.h>
 
 #include "t3_scpi.h"
-#include "t3_atorch_proto.h"
 #include "t3_rx_ring.h"
 #include "t3_i2c_diag.h"
 #include "t3_dbg.h"
@@ -1573,58 +1572,6 @@ int main(void)
     send_and_expect(&ch, &cap, "FETC?\n", "\n");
     send_and_expect(&ch, &cap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
     mock.snap.ina_valid = 1;
-
-    /* 11. ATorch 36-byte frame encoder & 10-byte RX validator (R1-02, R1-17) */
-    {
-        t3_meas_snapshot_t s;
-        memset(&s, 0, sizeof(s));
-        s.vbus_uv = 5050000;            /* 5.05 V -> 505 (0x0001F9) */
-        s.ibus_ua = 1230000;            /* 1.23 A -> 123 (0x00007B) */
-        s.charge_uas = 360000000ULL;    /* 100 mAh -> 100 (0x000064) */
-        s.energy_uws = 1800000000ULL;   /* 0.50 Wh -> 50 (0x00000032) */
-        s.dm_uv = 600000;               /* 0.60 V -> 60 */
-        s.dp_uv = 2700000;              /* 2.70 V -> 270 (0x010E) */
-        s.temp_deci_c = 324;            /* 32 C */
-        s.active_time_ms = (300UL * 3600UL + 45UL * 60UL + 12UL) * 1000UL; /* 300h 45m 12s (u16 hours!) */
-
-        uint8_t f[T3_ATORCH_FRAME_LEN];
-        t3_atorch_encode_frame(&s, 60, f);
-        assert(f[0] == 0xFF && f[1] == 0x55 && f[2] == 0x01 && f[3] == 0x03);
-        assert(f[4] == 0x00 && f[5] == 0x01 && f[6] == 0xF9); /* VBUS = 505 */
-        assert(f[7] == 0x00 && f[8] == 0x00 && f[9] == 0x7B); /* IBUS = 123 */
-        assert(f[10] == 0x00 && f[11] == 0x00 && f[12] == 0x64); /* mAh = 100 */
-        assert(f[13] == 0x00 && f[14] == 0x00 && f[15] == 0x00 && f[16] == 0x32); /* Wh*100 = 50 */
-        assert(f[17] == 0x00 && f[18] == 0x3C); /* D- = 60 */
-        assert(f[19] == 0x01 && f[20] == 0x0E); /* D+ = 270 */
-        assert(f[21] == 0x00 && f[22] == 0x20); /* Temp = 32 */
-        assert(f[23] == 0x01 && f[24] == 0x2C); /* Hours u16 = 300 (0x012C) */
-        assert(f[25] == 45 && f[26] == 12);     /* Mins = 45, Secs = 12 */
-        assert(f[27] == 0x3C);                  /* Backlight = 60 */
-        assert(f[28] == 0x13 && f[29] == 0x88);
-        assert(f[32] == 0x02 && f[33] == 0x8A);
-        uint32_t csum = 0;
-        for (int k = 2; k <= 34; k++) csum += f[k];
-        assert(f[35] == (uint8_t)((csum & 0xFFU) ^ 0x44U));
-        g_pass++;
-
-        /* Valid 10-byte RX command 0x01 */
-        uint8_t rx_ok[10] = { 0xFF, 0x55, 0x11, 0x03, 0x01, 0, 0, 0, 0, 0 };
-        uint32_t rsum = 0;
-        for (int k = 2; k <= 8; k++) rsum += rx_ok[k];
-        rx_ok[9] = (uint8_t)((rsum & 0xFFU) ^ 0x44U);
-        uint8_t cmd = 0;
-        assert(t3_atorch_validate_rx_cmd(rx_ok, sizeof(rx_ok), &cmd) == 0 && cmd == 0x01);
-
-        /* Bad checksum rejected */
-        uint8_t rx_bad[10];
-        memcpy(rx_bad, rx_ok, sizeof(rx_bad));
-        rx_bad[9] ^= 0x01;
-        assert(t3_atorch_validate_rx_cmd(rx_bad, sizeof(rx_bad), &cmd) == -1);
-
-        /* Short frame rejected */
-        assert(t3_atorch_validate_rx_cmd(rx_ok, 9, &cmd) == -1);
-        g_pass++;
-    }
 
     /* 12. DIAG:* commands (R1-13, R1-20, R1-24; P2b runtime unlock) */
     send_and_expect(&ch, &cap, "SYST:DIAG ON\n", "");
@@ -5607,12 +5554,6 @@ int main(void)
                 uint32_t tol = (scases[c].target_hz / 100U) + 1U; /* <= 1% error */
                 assert(fhz + tol >= scases[c].target_hz && fhz <= scases[c].target_hz + tol);
             }
-
-            /* 0xFFE1 100% backlight encoding parity */
-            uint8_t f36[T3_ATORCH_FRAME_LEN];
-            t3_atorch_encode_frame(&mock.snap, 100U, f36);
-            assert(f36[27] == 100U);
-            g_pass++;
 
             /* D14: t3_fmt_val6 6-char extra-decimal formatter across all positive/negative decades */
             {
