@@ -31,14 +31,20 @@ This file tracks planned firmware enhancements, open hardware checks, optional r
 ### Architecture & Efficiency Cleanup (Tier 2)
 *(All 11 Tier-2 items completed in `v0.5.2` P1 & P2: snapshot `const` views & stack-copy reduction, sampler setter unification + bounded busy-waits + late-completion audit, SCPI guard helpers & strict error mapping, UI scratch buffer union reclaiming `3.4 KiB` `.bss`, static-page repaint caching + self-heal/safety refresh, audio ISR ping-pong double buffering reclaiming `960 B` `.bss`, event-driven `audio_task` semaphore wake, selective history channel mask, I²C `ensure_baud` / xfer deduplication, single-lock batched `SC7A20` FIFO drain with verified Silan `>6 B` erratum documented, and shared Python UBOOT/SHA module `scripts/t3_uboot_common.py`.)*
 
-### Deferred
+### Deferred (Pending Community Interest)
+- **Mobile & cross-platform BLE NUS companion client (`6E400001..0005`, deferred pending community interest):** Evaluate mobile/web control, live graphing, and LittleFS log download over native BLE NUS SCPI + `6E400004` event notifications + `6E400005` stream. Verified iOS / cross-platform distribution constraints and `$0/yr` options:
+  - **Regulatory sideloading note (EU DMA & Japan MSCA):** Alternative iOS marketplaces (e.g. AltStore PAL, Setapp Mobile) and EU Web Distribution still require **Apple Notarization**, which strictly requires an active paid **`$99/€99` per year Apple Developer Program** membership (plus 2+ continuous paid years and `> 1M` prior EU annual installs for EU Web Distribution; Apple's fee waiver applies only to registered nonprofits, accredited educational institutions, and government entities). No geographic App Store jurisdiction provides `$0` notarized 1-click native iOS distribution.
+  - **Option 1 — Static Web Bluetooth PWA on GitHub Pages (`$0/yr`, single codebase, recommended first step):** Pure static HTML/JS PWA speaking `navigator.bluetooth` directly to `6E400001..0005`. Runs out of the box in **Android Chrome** and **Desktop Chrome/Edge** with zero store fees; runs on **iOS / iPadOS** inside **[Bluefy](https://apps.apple.com/us/app/bluefy-web-ble-browser/id1492822055)** (free WebBLE browser on the official iOS App Store worldwide) with zero Xcode certificates or 7-day expiry.
+  - **Option 2 — `t3-ble-gateway` LAN Web Dashboard / Safari PWA (`$0/yr`, native iOS Safari):** Optional lightweight HTTP/WebSocket UI served by `gateway/pi/t3-ble-gateway.py`; runs natively in iOS Safari (and installs to the iOS Home Screen as a full-screen PWA) because BLE terminates on the Pi/Linux gateway while iOS uses standard LAN WebSockets.
+  - **Option 3 — Native `.ipa` + Free Apple ID Personal Sideloading (`$0/yr`, worldwide, DIY-only):** `CoreBluetooth` (`CBCentralManager` BLE NUS central) requires no paid entitlement (`NSBluetoothAlwaysUsageDescription` in `Info.plist`) and compiles/runs under a free Xcode **Personal Team** Apple ID. Source + unsigned `.ipa` can be published on GitHub Releases for users to self-sign via **SideStore** (on-device 7-day Wi-Fi refresh via local loopback VPN after initial pairing) or **AltStore Classic** (desktop Wi-Fi 7-day refresh), subject to Apple's free-tier `7-day` certificate expiry and `3`-app per-device cap.
+  - **Option 4 — Paid / Sponsored Native App Store Build:** Defer `$99/yr` Apple Developer Program enrollment (or publication via a community contributor/sponsor who already maintains an active Apple Developer Team) until organic demand justifies native App Store distribution.
 - **Output-port disconnected / open-load heuristic *(low priority, deferred)*:** Because the ATORCH T3 PCB lacks `CC1`/`CC2`/PD-PHY and per-port load-switch sense hardware, evaluate a low-priority software heuristic combining `|I| == 0` (at sufficient `AVG`/deadband) with optional `D+`/`D-` state to indicate likely no-load/disconnected output (Top or Bottom) — `firmware/core/t3_sampler.c`, `docs/hardware/ac707n-br35-technical-notes.md` §6.1.
 
 ---
 
 ## 2. Optional Repository & Tooling Polish
 
-- **Social preview image:** Create and upload a `1280×640` GitHub social preview banner (e.g. T3 displaying `HOME`/`ATT`/`SPEC`) — GitHub repo settings.
+- [x] **Social preview image:** Created and uploaded `1280×640` GitHub social preview banner — GitHub repo settings.
 - **Optional `jl-uboot-tool` reset status message cleanup:** Consider silencing the benign `host status:07` (`DID_ERROR`) print in `DasShell.do_reset()` on BR35 `RUN_APP` USB disconnect inside `ksstech/jl-uboot-tool` — `third_party/jl-uboot-tool`.
 
 ---

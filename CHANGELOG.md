@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Mobile & Cross-Platform Companion Client Options (`docs/TODO.md`):**
+  - Documented the deferred BLE NUS (`6E400001..0005`) mobile/web companion client options and iOS distribution constraints in `docs/TODO.md`: clarified why EU DMA and Japan MSCA alternative iOS distribution still require a paid `$99/€99/yr` Apple Developer Program membership for Apple Notarization, and recorded the three `$0/yr` paths (static GitHub Pages Web Bluetooth PWA for Android/Desktop Chrome + iOS Bluefy, `t3-ble-gateway` LAN HTTP/WebSocket Safari PWA, and open-source `CoreBluetooth` `.ipa` free Personal Team sideloading via SideStore / AltStore Classic) alongside marking the `1280×640` GitHub social preview banner complete.
+
 ---
 
 ## [0.6.0] — 2026-12-22
