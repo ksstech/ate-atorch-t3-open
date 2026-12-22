@@ -56,7 +56,7 @@ extern "C" {
 #define T3_OTA_STAGE_PATH       "/ota/stage.bin"
 #define T3_OTA_MAX_EXTENTS      184U
 #define T3_OTA_LZMA_DICT_MAX    32768U
-#define T3_OTA_LZMA_PROBS_MAX   (1846U + (768U << 4)) /* lc+lp <= 4 -> 14,134 uint16_t */
+#define T3_OTA_LZMA_PROBS_MAX   (1846U + (768U << 3)) /* lc+lp <= 3 -> 7,990 uint16_t (15,980 B) */
 #define T3_OTA_MAX_CHUNK_B      162U /* 216 Base64 chars -> <= 238 B SCPI line */
 
 typedef enum {
@@ -108,6 +108,7 @@ typedef struct {
 
 typedef struct {
     uint8_t          head_scrambled[T3_OTA_APP_HEAD_SIZE];
+    uint8_t          old_head_probe[16]; /* Pre-erase sanity check of 0x005000..0x00500F */
     t3_ota_extent_t  extents[T3_OTA_MAX_EXTENTS];
     uint32_t         extent_cnt;
     uint32_t         comp_len;
@@ -129,6 +130,7 @@ typedef struct {
     int  (*enter_ram_commit)(void *ctx, const t3_ota_commit_plan_t *plan);
     void (*stop_peripherals)(void *ctx);
     void (*paint_committing)(void *ctx);
+    void (*hide_committing)(void *ctx);
     void (*delay_ms)(void *ctx, uint32_t ms);
 } t3_ota_ops_t;
 

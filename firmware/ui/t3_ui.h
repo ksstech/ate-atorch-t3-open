@@ -37,6 +37,7 @@ void    t3_ui_disarm_rec_reason(uint8_t reason);
 uint8_t t3_ui_is_ota_armed(uint32_t *rem_sec);
 void    t3_ui_disarm_ota(void);
 void    t3_ui_show_ota_committing(void);
+void    t3_ui_hide_ota_committing(void);
 
 /* Diagnostic hooks (read-only queries always available; injection/bench behind SYST:DIAG ON). */
 int t3_ui_diag_tap(int16_t x, int16_t y);

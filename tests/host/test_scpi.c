@@ -7159,9 +7159,9 @@ int main(int argc, char **argv)
         assert(t3_fs_boot_mount(&s_osim.fs) == 0);
         t3_ota_init(&s_osim.ota, &s_osim.fs, &k_ota_ops, &s_osim);
 
-        /* Seed initial 48 KiB old_app + 54,048 B OEM res at 0x005000.. */
+        /* Seed initial 48 KiB old_app + 52,288 B (0xCC40) OEM res with mid-sector raw 0xFF tail */
         const uint32_t old_app_len = 49152U;
-        const uint32_t res_len = 54048U;
+        const uint32_t res_len = 52288U;
         uint8_t *old_app = (uint8_t *)malloc(old_app_len);
         uint8_t *oem_res = (uint8_t *)malloc(res_len);
         assert(old_app && oem_res);
@@ -7171,6 +7171,9 @@ int main(int argc, char **argv)
         uint32_t old_slot_len = 0U;
         ota_test_build_slot(s_osim.mem + T3_OTA_SLOT_BASE, &old_slot_len,
                             old_app, old_app_len, oem_res, res_len, 0x000BA000U);
+        /* Overwrite mid-sector tail after 0x100 + old_app_len + res_len with RAW 0xFF (retail flash parity) */
+        memset(s_osim.mem + T3_OTA_SLOT_BASE + 0x100U + old_app_len + res_len, 0xFF,
+               old_slot_len - (0x100U + old_app_len + res_len));
 
         t3_meas_ops_t ota_scpi_ops = s_mock_ops;
         ota_scpi_ops.diag_set_unlocked = ota_scpi_diag_set;

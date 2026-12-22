@@ -3786,6 +3786,12 @@ static void ota_bsp_paint_committing(void *ctx)
     t3_ui_show_ota_committing();
 }
 
+static void ota_bsp_hide_committing(void *ctx)
+{
+    (void)ctx;
+    t3_ui_hide_ota_committing();
+}
+
 static void ota_bsp_delay_ms(void *ctx, uint32_t ms)
 {
     (void)ctx;
@@ -3799,6 +3805,7 @@ static const t3_ota_ops_t s_bsp_ota_ops = {
     .enter_ram_commit    = ota_bsp_enter_commit,
     .stop_peripherals    = ota_bsp_stop_peripherals,
     .paint_committing    = ota_bsp_paint_committing,
+    .hide_committing     = ota_bsp_hide_committing,
     .delay_ms            = ota_bsp_delay_ms,
 };
 
@@ -3858,9 +3865,9 @@ static int ops_ota_verify(void *ctx, char *buf, size_t cap)
     int rc = t3_ota_verify(&s_ota, &info, detail, sizeof(detail));
     os_mutex_post(&s_ota_mutex);
     if (rc == 0) {
-        snprintf(buf, cap, "1,%lu,0x%08lX,0x%04X,%lu,\"%s\"",
+        snprintf(buf, cap, "1,%lu,0x%08X,0x%04X,%lu,\"%s\"",
                  (unsigned long)info.app_len,
-                 (unsigned long)info.app_crc32,
+                 (unsigned)info.app_crc32,
                  (unsigned)info.app_dcrc1,
                  (unsigned long)info.extent_cnt,
                  detail);
@@ -3900,6 +3907,12 @@ static int ops_ota_status(void *ctx, char *buf, size_t cap)
     int rc = t3_ota_status(&s_ota, armed, buf, cap);
     os_mutex_post(&s_ota_mutex);
     return rc;
+}
+
+static int ops_diag_ota_spiprobe(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    return t3_bsp_ota_spiprobe(buf, (u32)cap);
 }
 
 static const t3_meas_ops_t s_sampler_ops = {
@@ -4054,6 +4067,7 @@ static const t3_meas_ops_t s_sampler_ops = {
     .ota_commit           = ops_ota_commit,
     .ota_abort            = ops_ota_abort,
     .ota_status           = ops_ota_status,
+    .diag_ota_spiprobe    = ops_diag_ota_spiprobe,
 };
 
 const t3_meas_ops_t *t3_sampler_get_meas_ops(void)

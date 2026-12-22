@@ -421,7 +421,10 @@ static volatile uint32_t      s_tap_lat_min_us  = 0xFFFFFFFFU;
 static volatile uint32_t      s_tap_lat_max_us  = 0U;
 static volatile uint32_t s_lcd_clk_reapply = 0U; /* G1: count of DPI_CON self-heal re-applies */
 static volatile uint32_t s_tile_fb_us      = 0U; /* Phase 2f: last single-tile inverted redraw us */
-static volatile uint8_t  s_lcd_probe_req   = 0U;
+static volatile uint8_t  s_ota_committing_ui = 0U;
+static volatile uint8_t  s_ota_painted_ack   = 0U;
+static uint8_t           s_ota_painted_once  = 0U;
+static volatile uint8_t  s_lcd_probe_req     = 0U;
 static volatile uint8_t  s_lcd_probe_done  = 0U;
 static char              s_lcd_probe_buf[160];
 
@@ -2530,7 +2533,7 @@ static void render_cfg_mic(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
     if (d.draw_top) {
         draw_top_bar_ext("MIC", "CFG", snap, ble);
     }
-    if (!d.draw_body) return;
+    if (!d.draw_body && !d.draw_dyn) return;
 
     char val[32];
     draw_cfg_row(24, 36, "MIC SENTINEL (OPT-IN)",
@@ -2581,7 +2584,7 @@ static void render_cfg_aud(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
     if (d.draw_top) {
         draw_top_bar_ext("AUD", "CFG", snap, ble);
     }
-    if (!d.draw_body) return;
+    if (!d.draw_body && !d.draw_dyn) return;
 
     char val[32];
     if (armed) {
@@ -2853,7 +2856,7 @@ static void render_help(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
     if (d.draw_top) {
         draw_top_bar("HELP", snap, ble);
     }
-    if (!d.draw_body) return;
+    if (!d.draw_body && !d.draw_dyn) return;
     int cnt = t3_help_topic_count();
     if (cnt > 9) cnt = 9;
     for (int i = 0; i < cnt; i++) {
@@ -2920,7 +2923,7 @@ static void render_help_topic(const t3_meas_snapshot_t *snap, const t3_ble_link_
         snprintf(rbuf, sizeof(rbuf), "%d/%d", cur_p, pages);
         draw_top_bar_ext(title, rbuf, snap, ble);
     }
-    if (!d.draw_body) return;
+    if (!d.draw_body && !d.draw_dyn) return;
 
     const u16 bg_even = rgb565(6, 12, 22);
     const u16 bg_odd  = rgb565(10, 18, 32);
@@ -3195,7 +3198,7 @@ static void render_tile_page(ui_page_t page, const char *title,
     if (d.draw_top) {
         draw_top_bar(title, snap, ble);
     }
-    if (!d.draw_body) return;
+    if (!d.draw_body && !d.draw_dyn) return;
     for (int i = 0; i < count; i++) {
         int x0 = 0, y0 = 0;
         if (is_2x2) tile_rect_2x2(i, &x0, &y0);
@@ -3237,7 +3240,7 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     if (d.draw_top) {
         draw_top_bar("SET", snap, ble);
     }
-    if (!d.draw_body) return;
+    if (!d.draw_body && !d.draw_dyn) return;
 
     char sub[36];
     if (s_rot_cfg < 0) {
@@ -3937,6 +3940,31 @@ static void ui_task(void *priv)
         s_adv_was_active = adv_vis;
         s_adv_last_seq   = adv_seq;
 
+        if (s_ota_committing_ui) {
+            if (!s_ota_painted_once) {
+                u16 bg = rgb565(120, 12, 12);
+                for (int y = 0; y < 88; y += 22) {
+                    strip_clear(bg, 22);
+                    flush_strip(y, 22);
+                }
+                strip_clear(bg, 22);
+                strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565(255, 255, 255), 2);
+                flush_strip(88, 22);
+                strip_clear(bg, 22);
+                strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
+                flush_strip(110, 22);
+                for (int y = 132; y < DISP_H; y += 22) {
+                    strip_clear(bg, 22);
+                    flush_strip(y, 22);
+                }
+                s_ota_painted_once = 1U;
+                s_ota_painted_ack = 1U;
+            }
+            os_time_dly(3);
+            continue;
+        }
+        s_ota_painted_once = 0U;
+
         if (s_lcd_probe_req) {
             s_lcd_probe_req = 0U;
             unsigned int dpi_con = (unsigned int)JL_VDOCOM->DPI_CON;
@@ -4257,21 +4285,19 @@ void t3_ui_disarm_ota(void)
 void t3_ui_show_ota_committing(void)
 {
     if (!s_ui_inited || !s_lcd) return;
-    u16 bg = rgb565(120, 12, 12);
-    for (int y = 0; y < 88; y += 22) {
-        strip_clear(bg, 22);
-        flush_strip(y, 22);
+    s_ota_painted_ack = 0U;
+    s_ota_committing_ui = 1U;
+    for (int i = 0; i < 15 && !s_ota_painted_ack; i++) {
+        os_time_dly(1);
     }
-    strip_clear(bg, 22);
-    strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565(255, 255, 255), 2);
-    flush_strip(88, 22);
-    strip_clear(bg, 22);
-    strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
-    flush_strip(110, 22);
-    for (int y = 132; y < DISP_H; y += 22) {
-        strip_clear(bg, 22);
-        flush_strip(y, 22);
-    }
+}
+
+void t3_ui_hide_ota_committing(void)
+{
+    s_ota_committing_ui = 0U;
+    s_ota_painted_ack = 0U;
+    s_need_full_clear = 1;
+    t3_ui_cache_invalidate(&s_ui_cache);
 }
 
 int t3_ui_diag_tap(int16_t x, int16_t y)

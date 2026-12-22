@@ -48,7 +48,7 @@ def pack_t3o1_bytes(app_bytes: bytes) -> tuple[bytes, dict[str, int]]:
     comp = lzma.compress(
         app_bytes,
         format=lzma.FORMAT_ALONE,
-        filters=[{"id": lzma.FILTER_LZMA1, "preset": 6, "dict_size": 32768}],
+        filters=[{"id": lzma.FILTER_LZMA1, "preset": 6, "dict_size": 32768, "lc": 3, "lp": 0, "pb": 2}],
     )
     if lzma.decompress(comp, format=lzma.FORMAT_ALONE) != app_bytes:
         raise AssertionError("LZMA1 round-trip self-check failed")

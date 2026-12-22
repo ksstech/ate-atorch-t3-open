@@ -2128,11 +2128,18 @@ void t3_usb_dbg_clear(void)
 
 #define T3_OTA_FLASH_LIMIT 0x00200000U
 #define T3_JL_SPI0_CON     (*(volatile u32 *)0x00FE0700U)
+#define T3_JL_SPI0_BAUD    (*(volatile u32 *)0x00FE0704U)
 #define T3_JL_SPI0_BUF     (*(volatile u32 *)0x00FE0708U)
+#define T3_JL_SPI0_IO_CON  (*(volatile u32 *)0x00FE0714U)
 #define T3_P33_WDT_CON     (*(volatile u8 *)0x00F2C818U)
 
 extern void local_irq_disable(void);
+extern void local_irq_enable(void);
 extern void sfc_suspend(u32 enable);
+extern void sfc_resume(u32 enable);
+extern void sfc_drop_cache(u32 cmd);
+extern u8   sfc0_get_mode(void);
+extern void sfc0_continue_switch(u32 enable);
 extern void tzspi_cs(u32 level);
 extern void udelay(u32 us);
 extern void p33_soft_reset(void);
@@ -2290,32 +2297,126 @@ static void ota_ram_reboot(void *ctx)
 }
 
 AT(.data_code) __attribute__((noinline))
-int t3_bsp_ota_commit_enter(const void *plan_ptr)
+static void ota_ram_spi_enter(void)
 {
-    t3_ota_commit_plan_t *plan = (t3_ota_commit_plan_t *)(uintptr_t)plan_ptr;
     local_irq_disable();
+    T3_JL_SPI0_CON = 0x00125020U;
+    T3_JL_SPI0_IO_CON &= ~0x00000004U;
+    T3_JL_SPI0_BAUD = 7U;
     sfc_suspend(1);
-
-    /* Exit continuous read mode (6 dummy 0xFF bytes) */
     tzspi_cs(0);
     for (int i = 0; i < 6; i++) {
         ota_spi_tx_byte(0xFFU);
     }
     tzspi_cs(1);
     udelay(1);
+}
 
-    /* Clear Puya SR1 BP write-protect bits if set */
+AT(.data_code) __attribute__((noinline))
+static void ota_ram_spi_exit(void)
+{
+    sfc_drop_cache(0);
+    sfc_resume(1);
+    if ((sfc0_get_mode() & 0x10U) != 0U) {
+        sfc0_continue_switch(0);
+        sfc0_continue_switch(1);
+    }
+    local_irq_enable();
+}
+
+AT(.data_code) __attribute__((noinline))
+static void ota_spiprobe_ram(u32 *out_jedec, u8 *out_sr1, u8 *out_sr2, u8 out_probe[16])
+{
+    ota_ram_spi_enter();
+
+    tzspi_cs(0);
+    ota_spi_tx_byte(0x9FU);
+    u32 j0 = (u32)ota_spi_rx_byte();
+    u32 j1 = (u32)ota_spi_rx_byte();
+    u32 j2 = (u32)ota_spi_rx_byte();
+    tzspi_cs(1);
+    *out_jedec = (j0 << 16) | (j1 << 8) | j2;
+
+    tzspi_cs(0);
+    ota_spi_tx_byte(0x05U);
+    *out_sr1 = ota_spi_rx_byte();
+    tzspi_cs(1);
+
+    tzspi_cs(0);
+    ota_spi_tx_byte(0x35U);
+    *out_sr2 = ota_spi_rx_byte();
+    tzspi_cs(1);
+
+    (void)ota_spi_read(NULL, T3_OTA_SLOT_BASE, out_probe, 16U);
+
+    ota_ram_spi_exit();
+}
+
+int t3_bsp_ota_spiprobe(char *buf, u32 cap)
+{
+    if (!buf || cap == 0U || cpu_in_irq() || cpu_irq_disabled()) {
+        return -1;
+    }
+    u8 xip_probe[16], spi_probe[16];
+    if (tzflash_origin_read(xip_probe, T3_OTA_SLOT_BASE, 16U) != 16) {
+        return -1;
+    }
+    u32 jedec = 0U;
+    u8 sr1 = 0U, sr2 = 0U;
+    ota_spiprobe_ram(&jedec, &sr1, &sr2, spi_probe);
+    u8 match = (memcmp(xip_probe, spi_probe, 16U) == 0) ? 1U : 0U;
+    snprintf(buf, cap, "JEDEC=0x%06X,SR1=0x%02X,SR2=0x%02X,MATCH=%u",
+             (unsigned)jedec, (unsigned)sr1, (unsigned)sr2, (unsigned)match);
+    return 0;
+}
+
+AT(.data_code) __attribute__((noinline))
+int t3_bsp_ota_commit_enter(const void *plan_ptr)
+{
+    t3_ota_commit_plan_t *plan = (t3_ota_commit_plan_t *)(uintptr_t)plan_ptr;
+    ota_ram_spi_enter();
+
+    /* Mandatory non-destructive pre-erase SPI0 sanity gate */
+    tzspi_cs(0);
+    ota_spi_tx_byte(0x9FU);
+    u32 j0 = (u32)ota_spi_rx_byte();
+    u32 j1 = (u32)ota_spi_rx_byte();
+    u32 j2 = (u32)ota_spi_rx_byte();
+    tzspi_cs(1);
+    u32 jedec = (j0 << 16) | (j1 << 8) | j2;
+
+    u8 probe[16];
+    (void)ota_spi_read(NULL, T3_OTA_SLOT_BASE, probe, 16U);
+    u8 ok = (jedec != 0U && jedec != 0xFFFFFFU) ? 1U : 0U;
+    for (u32 i = 0U; i < 16U; i++) {
+        if (probe[i] != plan->old_head_probe[i]) {
+            ok = 0U;
+        }
+    }
+    if (!ok) {
+        p33_soft_reset();
+        for (;;) {
+        }
+    }
+
+    /* Clear Puya SR1 BP bits if set while preserving SR2 (including QE bit 1) */
     tzspi_cs(0);
     ota_spi_tx_byte(0x05U);
     u8 sr1 = ota_spi_rx_byte();
     tzspi_cs(1);
     if ((sr1 & 0x7CU) != 0U) {
         tzspi_cs(0);
+        ota_spi_tx_byte(0x35U);
+        u8 sr2 = ota_spi_rx_byte();
+        tzspi_cs(1);
+
+        tzspi_cs(0);
         ota_spi_tx_byte(0x06U);
         tzspi_cs(1);
         tzspi_cs(0);
         ota_spi_tx_byte(0x01U);
         ota_spi_tx_byte(0x00U);
+        ota_spi_tx_byte(sr2);
         tzspi_cs(1);
         ota_spi_wait_idle();
     }
@@ -2328,7 +2429,6 @@ int t3_bsp_ota_commit_enter(const void *plan_ptr)
     nor.reboot = ota_ram_reboot;
 
     int rc = t3_ota_commit_core(plan, &nor);
-    /* If commit aborted before erasing 0x005000 (or failed), reboot cleanly */
     p33_soft_reset();
     for (;;) {
     }

@@ -288,7 +288,7 @@ static int T3_OTA_RAMCODE ota_lzma1_decompress(ota_ext_reader_t *rd,
     d /= 9U;
     uint32_t lp = d % 5U;
     uint32_t pb = d / 5U;
-    if (lc + lp > 4U || pb > 4U) {
+    if (lc + lp > 3U || pb > 4U) {
         return -2;
     }
 
@@ -873,11 +873,11 @@ int t3_ota_data(t3_ota_t *ota, uint32_t offset, const char *b64_str, size_t b64_
 int t3_ota_pos(const t3_ota_t *ota, char *buf, size_t cap)
 {
     if (!ota || !buf || cap == 0U) return -1;
-    snprintf(buf, cap, "%u,%lu,%lu,0x%08lX,%lu",
+    snprintf(buf, cap, "%u,%lu,%lu,0x%08X,%lu",
              (unsigned)ota->state,
              (unsigned long)ota->written_bytes,
              (unsigned long)ota->total_len,
-             (unsigned long)ota->running_crc32,
+             (unsigned)ota->running_crc32,
              (unsigned long)ota->seq_mismatches);
     return 0;
 }
@@ -1140,6 +1140,7 @@ int t3_ota_commit(t3_ota_t *ota)
         free(plan); free(dict_buf); free(probs_buf);
         return -200;
     }
+    memcpy(plan->old_head_probe, head_scr, 16U);
     for (uint32_t rel = 0U; rel < T3_OTA_APP_HEAD_SIZE; rel += 32U) {
         ota_lfsr_crypt_32(&head_plain[rel], &head_scr[rel], rel);
     }
@@ -1171,15 +1172,13 @@ int t3_ota_commit(t3_ota_t *ota)
             free(plan); free(dict_buf); free(probs_buf);
             return -200;
         }
-        /* Stop at erased 4 KiB sector boundary (raw 0xFF = past old_slot_end_4k) */
-        if (((T3_OTA_SLOT_BASE + res_rel_start + off) & 0xFFFU) == 0U) {
-            uint8_t all_ff = 1U;
-            for (uint32_t j = 0U; j < 32U; j++) {
-                if (blk_scr[j] != 0xFFU) { all_ff = 0U; break; }
-            }
-            if (all_ff) {
-                break;
-            }
+        /* Stop at any raw 0xFF 32-byte block (unwritten NOR flash tail or past old_slot_end_4k) */
+        uint8_t all_ff = 1U;
+        for (uint32_t j = 0U; j < 32U; j++) {
+            if (blk_scr[j] != 0xFFU) { all_ff = 0U; break; }
+        }
+        if (all_ff) {
+            break;
         }
         ota_lfsr_crypt_32(blk_plain, blk_scr, res_rel_start + off);
         for (uint32_t j = 0U; j < 32U; j++) {
@@ -1285,6 +1284,7 @@ int t3_ota_commit(t3_ota_t *ota)
     for (uint32_t i = 2U; i < 32U; i++) hcrc0 = ota_crc16_xmodem_step(hcrc0, head_plain[i]);
     wr_le16(&head_plain[0], hcrc0);
 
+    memcpy(plan->old_head_probe, head_scr, 16U);
     for (uint32_t rel = 0U; rel < T3_OTA_APP_HEAD_SIZE; rel += 32U) {
         ota_lfsr_crypt_32(&plan->head_scrambled[rel], &head_plain[rel], rel);
     }
@@ -1299,7 +1299,10 @@ int t3_ota_commit(t3_ota_t *ota)
     }
 
     int crc = ota->ops->enter_ram_commit(ota->ops_ctx, plan);
-    /* On real target enter_ram_commit() reboots and never returns; on host it returns 0 */
+    /* On real target enter_ram_commit() reboots and never returns; on error/host unfreeze UI */
+    if (ota->ops->hide_committing) {
+        ota->ops->hide_committing(ota->ops_ctx);
+    }
     free(plan);
     free(dict_buf);
     free(probs_buf);
@@ -1328,12 +1331,12 @@ int t3_ota_status(const t3_ota_t *ota, uint8_t armed, char *buf, size_t cap)
 {
     if (!ota || !buf || cap == 0U) return -1;
     uint8_t verified = (ota->state == T3_OTA_VERIFIED) ? 1U : 0U;
-    snprintf(buf, cap, "%u,%u,%lu,%lu,0x%08lX,%u",
+    snprintf(buf, cap, "%u,%u,%lu,%lu,0x%08X,%u",
              (unsigned)ota->state,
              (unsigned)(armed ? 1U : 0U),
              (unsigned long)ota->written_bytes,
              (unsigned long)ota->total_len,
-             (unsigned long)ota->running_crc32,
+             (unsigned)ota->running_crc32,
              (unsigned)verified);
     return 0;
 }

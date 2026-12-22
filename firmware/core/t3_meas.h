@@ -1189,6 +1189,7 @@ typedef struct {
     int  (*ota_commit)(void *user_ctx);
     int  (*ota_abort)(void *user_ctx);
     int  (*ota_status)(void *user_ctx, char *buf, size_t cap);
+    int  (*diag_ota_spiprobe)(void *user_ctx, char *buf, size_t cap);
 } t3_meas_ops_t;
 
 #ifdef __cplusplus

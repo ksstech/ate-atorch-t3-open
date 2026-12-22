@@ -780,7 +780,8 @@ enum {
     DIAG_CMD_AUD_EXPIRE     = 22,
     DIAG_CMD_LCD_BENCH      = 23,
     DIAG_CMD_MMEM_FORMAT    = 24,
-    DIAG_CMD_OTA_BEGIN      = 25
+    DIAG_CMD_OTA_BEGIN      = 25,
+    DIAG_CMD_OTA_SPIPROBE   = 26
 };
 
 static int scpi_diag_unlocked(int32_t cmd_id)
@@ -2074,6 +2075,13 @@ static int fn_syst_ota_status_q(scpi_t *x, const scpi_val_t *v, int n)
     return scpi_reply_str_op_strict(x, SCPI_OP(ota_status), 128U);
 }
 
+static int fn_diag_ota_spiprobe_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    if (!scpi_diag_unlocked(DIAG_CMD_OTA_SPIPROBE)) return -221;
+    return scpi_reply_str_op_strict(x, SCPI_OP(diag_ota_spiprobe), 128U);
+}
+
 /* FETCh? -> V,A,W,Ah,Wh,D+,D-,C */
 static int fn_fetch_q(scpi_t *x, const scpi_val_t *v, int n)
 {
@@ -2281,6 +2289,7 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:OTA:COMMit",             0, NULL, 0, fn_syst_ota_commit, NULL, 0, NULL,               "commit verified OTA image to NOR slot and reboot" },
     { "SYSTem:OTA:ABORt",              0, NULL, 0, fn_syst_ota_abort,  NULL, 0, NULL,               "abort OTA staging and remove /ota/stage.bin" },
     { "SYSTem:OTA:STATus",             0, NULL, 0, NULL,            NULL, 0, fn_syst_ota_status_q, "OTA status: state,armed,written,total,crc32,verified" },
+    { "DIAGnostic:OTA:SPIProbe",       0, NULL, 0, NULL,            NULL, 0, fn_diag_ota_spiprobe_q,"read-only AT(.data_code) SPI0 JEDEC/SR1/SR2/0x005000 match check" },
     { "SYSTem:DATE",                   0, pSystDate,  3, fn_syst_date,       NULL, 0, fn_syst_date_q,       "UTC calendar date yyyy,mm,dd" },
     { "SYSTem:TIME",                   0, pSystTime,  3, fn_syst_time,       NULL, 0, fn_syst_time_q,       "UTC wall-clock time hh,mm,ss" },
     { "SYSTem:TIME:EPOCH",             0, pSystEpoch, 1, fn_syst_time_epoch, NULL, 0, fn_syst_time_epoch_q, "UTC Unix epoch seconds[.mmm]" },

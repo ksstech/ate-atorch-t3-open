@@ -89,6 +89,7 @@ int  t3_bsp_ota_raw_read(u32 abs_addr, u8 *buf, u32 len);
 int  t3_bsp_ota_res_backup_erase(u32 abs_addr);
 int  t3_bsp_ota_res_backup_prog(u32 abs_addr, const u8 *buf, u32 len);
 int  t3_bsp_ota_commit_enter(const void *plan);
+int  t3_bsp_ota_spiprobe(char *buf, u32 cap);
 int  t3_bsp_audio_start(void);
 void t3_bsp_audio_stop(void);
 int  t3_bsp_audio_is_running(void);
