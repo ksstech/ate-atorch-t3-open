@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+[Unit]
+Description=Periodic health check for ATORCH T3 (%i) SCPI gateway
+
+[Timer]
+OnActiveSec=45s
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
+AccuracySec=5s
+Unit=t3-scpi-healthcheck@%i.service
+
+[Install]
+WantedBy=timers.target

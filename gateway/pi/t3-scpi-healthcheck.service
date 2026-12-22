@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
 [Unit]
-Description=ATORCH T3 SCPI gateway health check (*IDN? on :5026)
+Description=ATORCH T3 SCPI gateway health check
 After=t3-ble-gateway.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /usr/local/bin/t3-scpi-healthcheck.py --host 127.0.0.1 --port 5026 --service t3-ble-gateway.service
+ExecStart=/usr/bin/python3 /usr/local/bin/t3-scpi-healthcheck.py --config /etc/t3-ble-gateway.conf --quiet
 StandardOutput=journal
 StandardError=journal

@@ -4,7 +4,7 @@
 Description=Periodic health check for ATORCH T3 SCPI gateway
 
 [Timer]
-OnBootSec=45s
+OnActiveSec=45s
 OnUnitActiveSec=60s
 AccuracySec=5s
 

@@ -22,12 +22,19 @@ import wave
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 GW_PATH = REPO_ROOT / "gateway" / "pi" / "t3-ble-gateway.py"
+HC_PATH = REPO_ROOT / "gateway" / "pi" / "t3-scpi-healthcheck.py"
 
 spec = importlib.util.spec_from_file_location("t3_ble_gateway", str(GW_PATH))
 gw_mod = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 sys.modules["t3_ble_gateway"] = gw_mod
 spec.loader.exec_module(gw_mod)
+
+hc_spec = importlib.util.spec_from_file_location("t3_scpi_healthcheck", str(HC_PATH))
+hc_mod = importlib.util.module_from_spec(hc_spec)
+assert hc_spec and hc_spec.loader
+sys.modules["t3_scpi_healthcheck"] = hc_mod
+hc_spec.loader.exec_module(hc_mod)
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +835,257 @@ class TestSongIdCli(unittest.TestCase):
                 )
 
             asyncio.run(_push_scenario())
+
+    def test_multi_instance_shared_config_loading(self):
+        with tempfile.TemporaryDirectory() as td:
+            conf = pathlib.Path(td) / "shared.conf"
+            conf.write_text(
+                "[gateway]\n"
+                "bind_host = 0.0.0.0\n"
+                "port = 5026\n"
+                "reconnect_delay_sec = 5.0\n"
+                "[syslog]\n"
+                "enabled = true\n"
+                "host = 127.0.0.1\n"
+                "port = 5514\n"
+                "[audio]\n"
+                "enabled = true\n"
+                "max_files = 40\n"
+                "max_mb = 150\n"
+                "[imu_cal]\n"
+                "enabled = false\n"
+                "[instance:unit-a]\n"
+                "mac = AA:BB:CC:DD:EE:01\n"
+                "port = 5027\n"
+                "[instance:unit-b]\n"
+                "mac = AA:BB:CC:DD:EE:02\n"
+                "port = 5028\n"
+                "imu_cal_enabled = true\n"
+                "ox = 23.08\n"
+                "oy = -2.17\n"
+                "oz = 81.08\n"
+                "gx = 1.0008\n"
+                "gy = 1.0022\n"
+                "gz = 1.0018\n",
+                encoding="utf-8",
+            )
+            ca = gw_mod.load_config(str(conf), instance="unit-a")
+            self.assertEqual(ca.instance, "unit-a")
+            self.assertEqual(ca.mac, "AA:BB:CC:DD:EE:01")
+            self.assertEqual(ca.port, 5027)
+            self.assertEqual(ca.reconnect_delay_sec, 5.0)
+            self.assertEqual(ca.audio_capture_dir, "/var/lib/t3-audio-unit-a")
+            self.assertEqual(ca.audio_prefix, "t3_unit_a")
+            self.assertEqual(ca.audio_max_files, 40)
+            self.assertFalse(ca.imu_cal_enabled)
+
+            cb = gw_mod.load_config(str(conf), instance="unit-b")
+            self.assertEqual(cb.instance, "unit-b")
+            self.assertEqual(cb.mac, "AA:BB:CC:DD:EE:02")
+            self.assertEqual(cb.port, 5028)
+            self.assertEqual(cb.audio_capture_dir, "/var/lib/t3-audio-unit-b")
+            self.assertEqual(cb.audio_prefix, "t3_unit_b")
+            self.assertTrue(cb.imu_cal_enabled)
+            self.assertEqual(
+                gw_mod.format_imu_cal_cmd(cb),
+                "SENS:ACC:CAL 23.08,-2.17,81.08,1.0008,1.0022,1.0018",
+            )
+
+            self.assertEqual(
+                hc_mod.resolve_target_from_config(str(conf), "unit-a"),
+                ("127.0.0.1", 5027, "t3-ble-gateway@unit-a.service"),
+            )
+            self.assertEqual(
+                hc_mod.resolve_target_from_config(str(conf), "unit-b"),
+                ("127.0.0.1", 5028, "t3-ble-gateway@unit-b.service"),
+            )
+
+            for bad_inst in ("", "../etc", "UPPER", "unknown"):
+                with self.assertRaises(ValueError):
+                    gw_mod.load_config(str(conf), instance=bad_inst)
+
+    def test_ble_state_transition_single_log_and_zero_standby_errors(self):
+        import logging as pylog
+
+        class CapturingHandler(pylog.Handler):
+            def __init__(self):
+                super().__init__(level=pylog.INFO)
+                self.records = []
+
+            def emit(self, record):
+                self.records.append((record.levelname, record.getMessage()))
+
+        async def _scenario():
+            cfg = gw_mod.GatewayConfig(
+                mac="AA:BB:CC:DD:EE:01",
+                port=0,
+                bind_host="127.0.0.1",
+                reconnect_delay_sec=0.0,
+                imu_cal_enabled=True,
+                imu_cal_ox=1.0,
+                instance="unit-a",
+            )
+            gw = gw_mod.T3BleGateway(cfg)
+            handler = CapturingHandler()
+            old_level = gw_mod.LOG.level
+            gw_mod.LOG.setLevel(pylog.INFO)
+            gw_mod.LOG.addHandler(handler)
+            mode = {"state": "absent"}
+
+            class FakeServices:
+                def get_characteristic(self, uuid):
+                    return object()
+
+            class FakeBleClient:
+                def __init__(self, mac, disconnected_callback=None, timeout=15.0):
+                    self.mac = mac
+                    self._disc_cb = disconnected_callback
+                    self.mtu_size = 517
+                    self.services = FakeServices()
+
+                async def __aenter__(self):
+                    if mode["state"] != "present":
+                        raise RuntimeError("Device AA:BB:CC:DD:EE:01 was not found")
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    if mode["state"] == "present_then_drop_exc":
+                        raise RuntimeError("GATT link lost during teardown")
+                    return False
+
+                async def start_notify(self, uuid, cb):
+                    if uuid == gw_mod.NUS_AUD_UUID:
+                        # Trigger disconnect callback AND teardown exception on same drop
+                        async def _drop_soon():
+                            await asyncio.sleep(0.02)
+                            mode["state"] = "present_then_drop_exc"
+                            if self._disc_cb:
+                                self._disc_cb(self)
+                        asyncio.create_task(_drop_soon())
+
+                async def write_gatt_char(self, _uuid, data, response=False):
+                    cmd = data.decode().strip()
+                    if cmd == "SYST:UPTime?":
+                        gw._on_nus_tx(None, bytearray(b"10.000\n"))
+                    elif cmd == "SYST:TIME:EPOCH?":
+                        gw._on_nus_tx(None, bytearray(b"1797890000.000\n"))
+                    elif cmd == "SYST:ERR?":
+                        gw._on_nus_tx(None, bytearray(b'0,"No error"\n'))
+
+            try:
+                # 1. Three consecutive failed polls while absent -> 1 INFO on first, 0 on rest, 0 WARN/ERR
+                await gw._ble_connect_once(FakeBleClient)
+                await gw._ble_connect_once(FakeBleClient)
+                await gw._ble_connect_once(FakeBleClient)
+                self.assertEqual(
+                    handler.records,
+                    [("INFO", "BLE target AA:BB:CC:DD:EE:01 [unit-a] not present — standing by")],
+                )
+                handler.records.clear()
+
+                # 2. Connect -> sync/imu/notify -> drop (both callback + __aexit__ exception)
+                mode["state"] = "present"
+                await gw._ble_connect_once(FakeBleClient)
+                self.assertEqual(
+                    handler.records,
+                    [
+                        ("WARNING", "BLE connected to AA:BB:CC:DD:EE:01 [unit-a] (MTU=517)"),
+                        ("WARNING", "BLE disconnected from AA:BB:CC:DD:EE:01 [unit-a] — standing by"),
+                    ],
+                )
+                handler.records.clear()
+
+                # 3. Subsequent failed reconnect polls while disconnected -> 0 INFO/WARN/ERR
+                mode["state"] = "absent"
+                await gw._ble_connect_once(FakeBleClient)
+                await gw._ble_connect_once(FakeBleClient)
+                self.assertEqual(handler.records, [])
+            finally:
+                gw_mod.LOG.removeHandler(handler)
+                gw_mod.LOG.setLevel(old_level)
+                gw.sink.close()
+
+        asyncio.run(_scenario())
+
+    def test_tcp_standby_ble_not_connected_and_healthcheck_quiet(self):
+        import io
+        import logging as pylog
+        from contextlib import redirect_stderr, redirect_stdout
+
+        class WarnCapture(pylog.Handler):
+            def __init__(self):
+                super().__init__(level=pylog.WARNING)
+                self.records = []
+
+            def emit(self, record):
+                self.records.append((record.levelname, record.getMessage()))
+
+        async def _scenario():
+            with tempfile.TemporaryDirectory() as td:
+                cfg = gw_mod.GatewayConfig(
+                    mac="AA:BB:CC:DD:EE:01",
+                    bind_host="127.0.0.1",
+                    port=0,
+                    audio_enabled=False,
+                    instance="unit-a",
+                )
+                gw = gw_mod.T3BleGateway(cfg)
+                gw._ble_connected = False
+                srv = await asyncio.start_server(gw.handle_tcp_client, "127.0.0.1", 0)
+                port = srv.sockets[0].getsockname()[1]
+
+                conf = pathlib.Path(td) / "gw.conf"
+                conf.write_text(
+                    "[gateway]\nbind_host = 127.0.0.1\n"
+                    f"[instance:unit-a]\nmac = AA:BB:CC:DD:EE:01\nport = {port}\n",
+                    encoding="utf-8",
+                )
+
+                wh = WarnCapture()
+                gw_mod.LOG.addHandler(wh)
+                try:
+                    # Raw TCP query while BLE disconnected -> "BLE not connected" with 0 warnings
+                    r, w = await asyncio.open_connection("127.0.0.1", port)
+                    w.write(b"*IDN?\n")
+                    await w.drain()
+                    line = (await asyncio.wait_for(r.readline(), 2.0)).decode().strip()
+                    self.assertEqual(line, "BLE not connected")
+                    w.close()
+                    await w.wait_closed()
+                    self.assertEqual(wh.records, [])
+
+                    # Healthcheck default standby (ok=True, exit 0, 0 stdout/stderr with --quiet)
+                    ok, msg = await asyncio.to_thread(hc_mod.check_once, "127.0.0.1", port, 2.0, False)
+                    self.assertTrue(ok)
+                    self.assertEqual(msg, "standby (BLE not connected)")
+
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        rc = await asyncio.to_thread(
+                            hc_mod.main,
+                            ["--config", str(conf), "--instance", "unit-a", "--quiet", "--no-restart"],
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(out_buf.getvalue(), "")
+                    self.assertEqual(err_buf.getvalue(), "")
+
+                    # With --require-ble, standby returns exit 1
+                    err_req = io.StringIO()
+                    with redirect_stderr(err_req):
+                        rc_req = await asyncio.to_thread(
+                            hc_mod.main,
+                            ["--config", str(conf), "--instance", "unit-a", "--require-ble", "--no-restart"],
+                        )
+                    self.assertEqual(rc_req, 1)
+                    self.assertIn("BLE not connected", err_req.getvalue())
+                    self.assertEqual(wh.records, [])
+                finally:
+                    gw_mod.LOG.removeHandler(wh)
+                    srv.close()
+                    await srv.wait_closed()
+                    gw.sink.close()
+
+        asyncio.run(_scenario())
 
 
 if __name__ == "__main__":

@@ -27,13 +27,14 @@ Coexistence on the gateway host:
 
 | Repo source | Target on gateway host | Purpose |
 |---|---|---|
-| `gateway/pi/t3-ble-gateway.py` | `/usr/local/bin/t3-ble-gateway.py` | Unified BLE NUS → TCP `:5026` SCPI + UTC sync + RFC 5424 Syslog + `6E400005` `.wav` writer |
-| `gateway/pi/t3-ble-gateway.service` | `/etc/systemd/system/t3-ble-gateway.service` | Systemd unit (`StateDirectory=t3-audio`, `0700`) |
-| `gateway/pi/t3-ble-gateway.conf.example` | `/etc/t3-ble-gateway.conf` | INI configuration (`[gateway]`, `[syslog]`, `[audio]`) |
-| `gateway/pi/t3-scpi-healthcheck.py` | `/usr/local/bin/t3-scpi-healthcheck.py` | Queries `*IDN?` on `127.0.0.1:5026`; treats `Port already in use` as healthy; restarts `t3-ble-gateway.service` on failure |
-| `gateway/pi/t3-scpi-healthcheck.service` | `/etc/systemd/system/t3-scpi-healthcheck.service` | Oneshot unit invoked by timer |
-| `gateway/pi/t3-scpi-healthcheck.timer` | `/etc/systemd/system/t3-scpi-healthcheck.timer` | Runs 45 s after boot, then every 60 s |
-| `gateway/pi/install-gateway.sh` | Run from repo root or `gateway/pi/` | Idempotent installer (retires any legacy `t3-ble-serial.service` unit; never edits `/etc/ser2net.yaml`) |
+| `gateway/pi/t3-ble-gateway.py` | `/usr/local/bin/t3-ble-gateway.py` | Unified BLE NUS → TCP SCPI + UTC sync + RFC 5424 Syslog + `6E400005` `.wav` writer (`--config` + optional `--instance <name>`) |
+| `gateway/pi/t3-ble-gateway.service` | `/etc/systemd/system/t3-ble-gateway.service` | Single-meter systemd unit (`StateDirectory=t3-audio`, `0700`) |
+| `gateway/pi/t3-ble-gateway@.service` | `/etc/systemd/system/t3-ble-gateway@.service` | Multi-meter MAC-agnostic systemd template (`StateDirectory=t3-audio-%i`, `--instance %i`) |
+| `gateway/pi/t3-ble-gateway.conf.example` | `/etc/t3-ble-gateway.conf` | Shared INI configuration (`[gateway]`, `[syslog]`, `[audio]`, `[imu_cal]`, plus optional `[instance:<name>]` sections) |
+| `gateway/pi/t3-scpi-healthcheck.py` | `/usr/local/bin/t3-scpi-healthcheck.py` | Queries `*IDN?` on the configured TCP port; treats `Port already in use` and `BLE not connected` (powered-off bench standby) as healthy (`exit 0`, quiet); restarts the gateway service only on genuine daemon hang/crash |
+| `gateway/pi/t3-scpi-healthcheck.service` / `t3-scpi-healthcheck@.service` | `/etc/systemd/system/t3-scpi-healthcheck*.service` | Single-meter and `@%i` template oneshot healthcheck units |
+| `gateway/pi/t3-scpi-healthcheck.timer` / `t3-scpi-healthcheck@.timer` | `/etc/systemd/system/t3-scpi-healthcheck*.timer` | Periodic healthcheck timers (jittered via `RandomizedDelaySec`) |
+| `gateway/pi/install-gateway.sh` | Run from repo root or `gateway/pi/` | Idempotent installer supporting single-meter and `T3_INSTANCE=<name>` multi-meter installs (never edits `/etc/ser2net.yaml`) |
 
 ## 3. Capabilities
 
@@ -68,6 +69,12 @@ Coexistence on the gateway host:
 | `[imu_cal]` | `enabled` | `false` | Automatically push RAM-only 6-position `SC7A20` calibration (`SENS:ACC:CAL`) on every BLE connect |
 | `[imu_cal]` | `ox`, `oy`, `oz` | `0.00` | Per-axis accelerometer zero-g offsets in mg (`-250.0..+250.0`) |
 | `[imu_cal]` | `gx`, `gy`, `gz` | `1.0000` | Per-axis accelerometer dimensionless gains (`0.850..1.150`) |
+| `[instance:<name>]` | `mac`, `port`, ... | *(optional)* | Per-meter section for `t3-ble-gateway@<name>.service` inheriting shared `[gateway]`, `[syslog]`, `[audio]`, and `[imu_cal]` defaults while overriding `mac`, `port`, and optional `imu_cal_enabled`/`ox`..`gz`; auto-derives `capture_dir = /var/lib/t3-audio-<name>` and `prefix = t3_<name>` unless overridden |
+
+### Zero-Error Powered-Off Bench Standby
+- While a T3 meter is powered off or out of BLE range, `t3-ble-gateway.py` logs a single startup `INFO` line (`BLE target <MAC> not present — standing by`), generates **zero** `WARNING`/`ERROR` log spam across background reconnect polls, and answers TCP queries with `BLE not connected\r\n` without logging warnings.
+- Each actual BLE connect or disconnect transition emits **one** single `WARNING`-level transition log (`BLE connected to ...` / `BLE disconnected from ... — standing by`) so remote syslog sinks filtering `>= WARNING` record clean 1-line link up/down events with zero steady-state noise.
+- `t3-scpi-healthcheck.py` treats `BLE not connected` as healthy standby (`exit 0`, zero output with `--quiet`; pass `--require-ble` for manual CLI checks that must assert live BLE presence) and restarts the gateway service only when the daemon itself is down or wedged.
 
 ## 5. Install, Upgrade & Uninstall Commands
 
@@ -76,12 +83,19 @@ Coexistence on the gateway host:
 bluetoothctl remove <T3_BLE_MAC>
 ```
 
-### Install (`sudo` for systemd unit setup)
+### Install — Single Meter (`sudo` for systemd unit setup)
 ```bash
 sudo T3_MAC=<T3_BLE_MAC> GW_USER=<user> T3_PORT=5026 ./gateway/pi/install-gateway.sh
 ```
 Edit `/etc/t3-ble-gateway.conf` (`[syslog]` / `[audio]` / `[imu_cal]`) if needed and run `sudo systemctl restart t3-ble-gateway.service`.
-> **Note:** Re-running `install-gateway.sh` preserves an existing `/etc/t3-ble-gateway.conf` while updating the healthcheck unit with `T3_PORT`. If you change `port` in `/etc/t3-ble-gateway.conf`, re-run `install-gateway.sh` with the same `T3_PORT` so the healthcheck probes the matching port.
+> **Note:** `t3-scpi-healthcheck.service` reads `port` directly from `/etc/t3-ble-gateway.conf` (`--config /etc/t3-ble-gateway.conf --quiet`), so changing `port` in `/etc/t3-ble-gateway.conf` requires only restarting the gateway service.
+
+### Install — Multiple T3 Meters on One Host (Zero Duplicated Unit or Config Files)
+Run `install-gateway.sh` once per named unit (`T3_INSTANCE=<name>`). All instances share `/etc/t3-ble-gateway.conf` (`[instance:<name>]`) and the `@` template units (`t3-ble-gateway@<name>.service` + `t3-scpi-healthcheck@<name>.timer`), isolating audio captures automatically under `/var/lib/t3-audio-<name>`:
+```bash
+sudo T3_INSTANCE=black  T3_MAC=<BLACK_BLE_MAC>  T3_PORT=5027 GW_USER=<user> ./gateway/pi/install-gateway.sh
+sudo T3_INSTANCE=orange T3_MAC=<ORANGE_BLE_MAC> T3_PORT=5028 GW_USER=<user> ./gateway/pi/install-gateway.sh
+```
 
 Expected status & logs:
 ```bash

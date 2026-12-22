@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+[Unit]
+Description=ATORCH T3 (%i) Unified BLE NUS -> TCP SCPI & RFC 5424 Syslog Gateway
+After=bluetooth.target network-online.target
+Wants=bluetooth.target network-online.target
+
+[Service]
+Type=simple
+User=__GW_USER__
+Group=bluetooth
+StateDirectory=t3-audio-%i
+StateDirectoryMode=0700
+ExecStart=/home/__GW_USER__/t3-scpi-gw/.venv/bin/python /usr/local/bin/t3-ble-gateway.py --config /etc/t3-ble-gateway.conf --instance %i
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

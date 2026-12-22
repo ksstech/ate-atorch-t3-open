@@ -2,6 +2,13 @@
 # Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
 # ATORCH T3 Unified BLE -> TCP SCPI + RFC 5424 Syslog Gateway Configuration
 # Copy to /etc/t3-ble-gateway.conf (owned by root:root, mode 0644)
+#
+# Supports BOTH:
+#   1. Single-meter mode (`t3-ble-gateway.service`): set `mac` and `port` under [gateway].
+#   2. Multi-meter template mode (`t3-ble-gateway@<name>.service`, zero duplicated unit/conf files):
+#      [gateway], [syslog], [audio], and [imu_cal] supply shared defaults, while each
+#      `[instance:<name>]` section defines per-unit `mac` and `port` (auto-deriving
+#      `capture_dir = /var/lib/t3-audio-<name>` and `prefix = t3_<name>` unless overridden).
 
 [gateway]
 mac = AA:BB:CC:DD:EE:FF
@@ -11,7 +18,7 @@ client_timeout_sec = 60
 time_resync_sec = 3600
 enable_log_notify = true
 fallback_poll_sec = 1.0
-reconnect_delay_sec = 2.0
+reconnect_delay_sec = 5.0
 
 [syslog]
 enabled = false
@@ -37,3 +44,19 @@ oz = 0.00
 gx = 1.0000
 gy = 1.0000
 gz = 1.0000
+
+# Example multi-meter template sections (`systemctl enable --now t3-ble-gateway@unit1.service`):
+# [instance:unit1]
+# mac = AA:BB:CC:DD:EE:01
+# port = 5027
+#
+# [instance:unit2]
+# mac = AA:BB:CC:DD:EE:02
+# port = 5028
+# imu_cal_enabled = true
+# ox = 0.00
+# oy = 0.00
+# oz = 0.00
+# gx = 1.0000
+# gy = 1.0000
+# gz = 1.0000

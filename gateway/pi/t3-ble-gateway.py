@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import pathlib
+import random
 import re
 import signal
 import socket
@@ -55,6 +56,7 @@ T3A1_FLAG_CODEC_ADPCM    = 0x80
 T3A1_MAX_SESSION_PCM_BYTES = 300 * 48000 * 2
 
 _AUDIO_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_INSTANCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 _IMA_INDEX_TABLE = (
     -1, -1, -1, -1, 2, 4, 6, 8,
@@ -102,6 +104,7 @@ class GatewayConfig:
     imu_cal_gx: float = 1.0
     imu_cal_gy: float = 1.0
     imu_cal_gz: float = 1.0
+    instance: Optional[str] = None
 
 
 @dataclass
@@ -121,28 +124,114 @@ class TimeAnchor:
     epoch_ms: int
 
 
-def load_config(path: str) -> GatewayConfig:
+def validate_instance_name(instance: str) -> str:
+    """Strictly validate systemd @ instance identifier against ^[a-z0-9][a-z0-9_-]{0,31}$."""
+    if not _INSTANCE_NAME_RE.match(instance):
+        raise ValueError(
+            f"Invalid instance name {instance!r}: must match ^[a-z0-9][a-z0-9_-]{{0,31}}$"
+        )
+    return instance
+
+
+def load_config(path: str, instance: Optional[str] = None) -> GatewayConfig:
     cp = configparser.ConfigParser()
     read_ok = cp.read(path, encoding="utf-8")
     if not read_ok:
         raise FileNotFoundError(f"Config file not found or unreadable: {path}")
+    if "gateway" not in cp:
+        raise ValueError("Missing [gateway] section in config")
     gw = cp["gateway"]
-    mac = gw.get("mac", "").strip()
-    if not mac:
-        raise ValueError("Missing [gateway] mac in config")
     sl = cp["syslog"] if "syslog" in cp else {}
     au = cp["audio"] if "audio" in cp else {}
-    audio_prefix = validate_audio_prefix(str(au.get("prefix", "t3")).strip())
-    audio_max_files = max(1, cp.getint("audio", "max_files", fallback=50))
-    audio_max_mb = max(1, cp.getint("audio", "max_mb", fallback=200))
-    audio_idle_timeout_sec = max(0.2, cp.getfloat("audio", "idle_timeout_sec", fallback=2.0))
-    imu_cal_enabled = cp.getboolean("imu_cal", "enabled", fallback=False)
-    imu_cal_ox = cp.getfloat("imu_cal", "ox", fallback=0.0)
-    imu_cal_oy = cp.getfloat("imu_cal", "oy", fallback=0.0)
-    imu_cal_oz = cp.getfloat("imu_cal", "oz", fallback=0.0)
-    imu_cal_gx = cp.getfloat("imu_cal", "gx", fallback=1.0)
-    imu_cal_gy = cp.getfloat("imu_cal", "gy", fallback=1.0)
-    imu_cal_gz = cp.getfloat("imu_cal", "gz", fallback=1.0)
+
+    inst_name: Optional[str] = None
+    sec_name: Optional[str] = None
+    if instance is not None:
+        inst_name = validate_instance_name(instance.strip())
+        sec_name = f"instance:{inst_name}"
+        if sec_name not in cp:
+            raise ValueError(f"Missing [{sec_name}] section in config")
+        inst = cp[sec_name]
+        mac = inst.get("mac", gw.get("mac", "")).strip()
+        if not mac:
+            raise ValueError(f"Missing mac in [{sec_name}]")
+        bind_host = inst.get("bind_host", gw.get("bind_host", "0.0.0.0")).strip()
+        port = cp.getint(sec_name, "port", fallback=gw.getint("port", fallback=5026))
+        client_timeout_sec = cp.getfloat(
+            sec_name, "client_timeout_sec",
+            fallback=gw.getfloat("client_timeout_sec", fallback=60.0),
+        )
+        time_resync_sec = cp.getfloat(
+            sec_name, "time_resync_sec",
+            fallback=gw.getfloat("time_resync_sec", fallback=3600.0),
+        )
+        enable_log_notify = cp.getboolean(
+            sec_name, "enable_log_notify",
+            fallback=gw.getboolean("enable_log_notify", fallback=True),
+        )
+        fallback_poll_sec = cp.getfloat(
+            sec_name, "fallback_poll_sec",
+            fallback=gw.getfloat("fallback_poll_sec", fallback=1.0),
+        )
+        reconnect_delay_sec = cp.getfloat(
+            sec_name, "reconnect_delay_sec",
+            fallback=gw.getfloat("reconnect_delay_sec", fallback=2.0),
+        )
+        audio_enabled = cp.getboolean(
+            sec_name, "audio_enabled",
+            fallback=cp.getboolean("audio", "enabled", fallback=True),
+        )
+        if "capture_dir" in inst:
+            audio_capture_dir = str(inst.get("capture_dir", "")).strip()
+        else:
+            audio_capture_dir = f"/var/lib/t3-audio-{inst_name}"
+        if "prefix" in inst:
+            audio_prefix = validate_audio_prefix(str(inst.get("prefix", "")).strip())
+        else:
+            audio_prefix = validate_audio_prefix(f"t3_{inst_name.replace('-', '_')}")
+        if "imu_cal_enabled" in inst:
+            imu_cal_enabled = cp.getboolean(sec_name, "imu_cal_enabled")
+        elif "enabled" in inst:
+            imu_cal_enabled = cp.getboolean(sec_name, "enabled")
+        else:
+            imu_cal_enabled = cp.getboolean("imu_cal", "enabled", fallback=False)
+        imu_cal_ox = cp.getfloat(sec_name, "ox", fallback=cp.getfloat("imu_cal", "ox", fallback=0.0))
+        imu_cal_oy = cp.getfloat(sec_name, "oy", fallback=cp.getfloat("imu_cal", "oy", fallback=0.0))
+        imu_cal_oz = cp.getfloat(sec_name, "oz", fallback=cp.getfloat("imu_cal", "oz", fallback=0.0))
+        imu_cal_gx = cp.getfloat(sec_name, "gx", fallback=cp.getfloat("imu_cal", "gx", fallback=1.0))
+        imu_cal_gy = cp.getfloat(sec_name, "gy", fallback=cp.getfloat("imu_cal", "gy", fallback=1.0))
+        imu_cal_gz = cp.getfloat(sec_name, "gz", fallback=cp.getfloat("imu_cal", "gz", fallback=1.0))
+    else:
+        mac = gw.get("mac", "").strip()
+        if not mac:
+            raise ValueError("Missing [gateway] mac in config")
+        bind_host = gw.get("bind_host", "0.0.0.0").strip()
+        port = gw.getint("port", fallback=5026)
+        client_timeout_sec = gw.getfloat("client_timeout_sec", fallback=60.0)
+        time_resync_sec = gw.getfloat("time_resync_sec", fallback=3600.0)
+        enable_log_notify = gw.getboolean("enable_log_notify", fallback=True)
+        fallback_poll_sec = gw.getfloat("fallback_poll_sec", fallback=1.0)
+        reconnect_delay_sec = gw.getfloat("reconnect_delay_sec", fallback=2.0)
+        audio_enabled = cp.getboolean("audio", "enabled", fallback=True)
+        audio_capture_dir = str(au.get("capture_dir", "/var/lib/t3-audio")).strip()
+        audio_prefix = validate_audio_prefix(str(au.get("prefix", "t3")).strip())
+        imu_cal_enabled = cp.getboolean("imu_cal", "enabled", fallback=False)
+        imu_cal_ox = cp.getfloat("imu_cal", "ox", fallback=0.0)
+        imu_cal_oy = cp.getfloat("imu_cal", "oy", fallback=0.0)
+        imu_cal_oz = cp.getfloat("imu_cal", "oz", fallback=0.0)
+        imu_cal_gx = cp.getfloat("imu_cal", "gx", fallback=1.0)
+        imu_cal_gy = cp.getfloat("imu_cal", "gy", fallback=1.0)
+        imu_cal_gz = cp.getfloat("imu_cal", "gz", fallback=1.0)
+
+    audio_max_files = max(1, cp.getint(sec_name or "audio", "max_files",
+                                       fallback=cp.getint("audio", "max_files", fallback=50)))
+    audio_max_mb = max(1, cp.getint(sec_name or "audio", "max_mb",
+                                    fallback=cp.getint("audio", "max_mb", fallback=200)))
+    audio_idle_timeout_sec = max(
+        0.2,
+        cp.getfloat(sec_name or "audio", "idle_timeout_sec",
+                    fallback=cp.getfloat("audio", "idle_timeout_sec", fallback=2.0)),
+    )
     if imu_cal_enabled:
         validate_imu_cal(
             imu_cal_ox, imu_cal_oy, imu_cal_oz,
@@ -150,19 +239,19 @@ def load_config(path: str) -> GatewayConfig:
         )
     return GatewayConfig(
         mac=mac,
-        bind_host=gw.get("bind_host", "0.0.0.0").strip(),
-        port=gw.getint("port", fallback=5026),
-        client_timeout_sec=gw.getfloat("client_timeout_sec", fallback=60.0),
-        time_resync_sec=gw.getfloat("time_resync_sec", fallback=3600.0),
-        enable_log_notify=gw.getboolean("enable_log_notify", fallback=True),
-        fallback_poll_sec=gw.getfloat("fallback_poll_sec", fallback=1.0),
-        reconnect_delay_sec=gw.getfloat("reconnect_delay_sec", fallback=2.0),
+        bind_host=bind_host,
+        port=port,
+        client_timeout_sec=client_timeout_sec,
+        time_resync_sec=time_resync_sec,
+        enable_log_notify=enable_log_notify,
+        fallback_poll_sec=fallback_poll_sec,
+        reconnect_delay_sec=reconnect_delay_sec,
         syslog_enabled=cp.getboolean("syslog", "enabled", fallback=False),
         syslog_host=str(sl.get("host", "127.0.0.1")).strip(),
         syslog_port=cp.getint("syslog", "port", fallback=514),
         syslog_facility=cp.getint("syslog", "facility", fallback=16),
-        audio_enabled=cp.getboolean("audio", "enabled", fallback=True),
-        audio_capture_dir=str(au.get("capture_dir", "/var/lib/t3-audio")).strip(),
+        audio_enabled=audio_enabled,
+        audio_capture_dir=audio_capture_dir,
         audio_prefix=audio_prefix,
         audio_max_files=audio_max_files,
         audio_max_mb=audio_max_mb,
@@ -174,6 +263,7 @@ def load_config(path: str) -> GatewayConfig:
         imu_cal_gx=imu_cal_gx,
         imu_cal_gy=imu_cal_gy,
         imu_cal_gz=imu_cal_gz,
+        instance=inst_name,
     )
 
 
@@ -775,6 +865,7 @@ class T3BleGateway:
         self._stop = asyncio.Event()
         self._ble_client = None
         self._ble_connected = False
+        self._link_state = "init"
         self._has_log_notify = False
         self._scpi_lock = asyncio.Lock()
         self._rx_buf = bytearray()
@@ -904,10 +995,11 @@ class T3BleGateway:
         if not self._ble_connected or self._ble_client is None:
             raise ConnectionError("BLE not connected")
         payload = (line.rstrip("\r\n") + "\n").encode("ascii")
-        # Chunk to 240 B safely inside negotiated MTU (typically 517 B)
-        for off in range(0, len(payload), 240):
+        mtu_raw = getattr(self._ble_client, "mtu_size", 243)
+        chunk_sz = min(240, max(20, int(mtu_raw) - 3)) if isinstance(mtu_raw, int) else 240
+        for off in range(0, len(payload), chunk_sz):
             await self._ble_client.write_gatt_char(
-                NUS_RX_UUID, payload[off : off + 240], response=False
+                NUS_RX_UUID, payload[off : off + chunk_sz], response=False
             )
 
     async def _resync_locked(self, timeout: float = 2.0) -> None:
@@ -963,15 +1055,17 @@ class T3BleGateway:
                         self._last_sync_mono = now_m
                         self._sync_fail_count = 0
                         self._next_sync_mono = now_m + self.cfg.time_resync_sec
-                        LOG.info("Time synced: EPOCH=%s UPTIME=%ss anchor=(%d,%d)",
-                                 ep_s, up_s, up_ms, ep_ms)
+                        LOG.debug("Time synced: EPOCH=%s UPTIME=%ss anchor=(%d,%d)",
+                                  ep_s, up_s, up_ms, ep_ms)
                         return True
             except Exception as exc:
-                LOG.warning("Time sync failed: %s", exc)
+                if self._ble_connected:
+                    LOG.warning("Time sync failed: %s", exc)
             self._sync_fail_count += 1
             backoff = compute_sync_backoff_sec(self._sync_fail_count, self.cfg.time_resync_sec)
             self._next_sync_mono = time.monotonic() + backoff
-            LOG.warning("Time sync retry #%d backed off for %.0fs", self._sync_fail_count, backoff)
+            if self._ble_connected:
+                LOG.warning("Time sync retry #%d backed off for %.0fs", self._sync_fail_count, backoff)
             return False
 
     async def push_imu_cal(self) -> bool:
@@ -987,12 +1081,26 @@ class T3BleGateway:
                 await asyncio.sleep(0.05)
                 err = await self._scpi_transact_locked("SYST:ERR?", expect_reply=True)
                 if err and err.startswith("0,"):
-                    LOG.info("IMU cal reloaded: %s", cmd)
+                    LOG.debug("IMU cal reloaded: %s", cmd)
                     return True
-                LOG.warning("IMU cal reload returned error: %s", err)
+                if self._ble_connected:
+                    LOG.warning("IMU cal reload returned error: %s", err)
             except Exception as exc:
-                LOG.warning("IMU cal reload failed: %s", exc)
+                if self._ble_connected:
+                    LOG.warning("IMU cal reload failed: %s", exc)
             return False
+
+    def _target_label(self) -> str:
+        if self.cfg.instance:
+            return f"{self.cfg.mac} [{self.cfg.instance}]"
+        return self.cfg.mac
+
+    def _mark_ble_disconnected(self) -> None:
+        self._ble_connected = False
+        self._has_log_notify = False
+        if self._link_state == "connected":
+            self._link_state = "disconnected"
+            LOG.warning("BLE disconnected from %s — standing by", self._target_label())
 
     async def handle_tcp_client(self, reader: asyncio.StreamReader,
                                 writer: asyncio.StreamWriter) -> None:
@@ -1020,7 +1128,7 @@ class T3BleGateway:
 
         self._client_active = True
         self._active_writer = writer
-        LOG.info("TCP client connected: %s", peer)
+        LOG.debug("TCP client connected: %s", peer)
         try:
             while not self._stop.is_set():
                 try:
@@ -1028,18 +1136,30 @@ class T3BleGateway:
                         reader.readline(), timeout=self.cfg.client_timeout_sec
                     )
                 except asyncio.TimeoutError:
-                    LOG.info("TCP client idle timeout (%ss): %s", self.cfg.client_timeout_sec, peer)
+                    LOG.debug("TCP client idle timeout (%ss): %s", self.cfg.client_timeout_sec, peer)
                     break
                 if not raw:
                     break
                 line = raw.decode("ascii", errors="replace").strip()
                 if not line:
                     continue
+                if not self._ble_connected:
+                    writer.write(b"BLE not connected\r\n")
+                    await writer.drain()
+                    break
                 is_q = _is_scpi_query(line)
                 try:
                     async with self._scpi_lock:
+                        if not self._ble_connected:
+                            writer.write(b"BLE not connected\r\n")
+                            await writer.drain()
+                            break
                         reply = await self._scpi_transact_locked(line, expect_reply=is_q, timeout=4.5)
                 except Exception as exc:
+                    if not self._ble_connected:
+                        writer.write(b"BLE not connected\r\n")
+                        await writer.drain()
+                        break
                     LOG.warning("SCPI forward error for %r: %s", line, exc)
                     break
                 if is_q and reply is not None:
@@ -1055,7 +1175,7 @@ class T3BleGateway:
                 await writer.wait_closed()
             except OSError:
                 pass
-            LOG.info("TCP client disconnected: %s", peer)
+            LOG.debug("TCP client disconnected: %s", peer)
 
     async def _periodic_housekeeping(self) -> None:
         """Hourly time re-sync and fallback SYST:LOG:POP? polling when 6E400004 absent."""
@@ -1085,81 +1205,107 @@ class T3BleGateway:
                         break
                     self._handle_evlog_line(reply, via="SYST:LOG:POP?")
 
-    async def _ble_loop(self) -> None:
-        from bleak import BleakClient
+    async def _ble_connect_once(self, client_cls) -> None:
+        disconnected = asyncio.Event()
+
+        def _on_disc(_client):
+            self._mark_ble_disconnected()
+            disconnected.set()
+
+        LOG.debug("BLE connecting to %s ...", self._target_label())
+        try:
+            async with client_cls(
+                self.cfg.mac, disconnected_callback=_on_disc, timeout=15.0
+            ) as client:
+                self._ble_client = client
+                self._rx_buf.clear()
+                self._log_buf.clear()
+                self._drain_rx_queue()
+                self._desync = False
+
+                backend = getattr(client, "_backend", None)
+                acq_mtu = getattr(backend, "_acquire_mtu", None)
+                if callable(acq_mtu):
+                    try:
+                        await acq_mtu()
+                    except Exception:
+                        pass
+
+                await client.start_notify(NUS_TX_UUID, self._on_nus_tx)
+                self._ble_connected = True
+                self._sync_fail_count = 0
+                self._next_sync_mono = 0.0
+
+                # Sync wall clock & capture uptime anchor BEFORE draining pre-sync events
+                await self.sync_time_and_anchor()
+                if self.cfg.imu_cal_enabled:
+                    await self.push_imu_cal()
+
+                log_char = client.services.get_characteristic(NUS_LOG_UUID)
+                if log_char is not None and self.cfg.enable_log_notify:
+                    await client.start_notify(NUS_LOG_UUID, self._on_log_tx)
+                    self._has_log_notify = True
+                    LOG.debug("Subscribed to 6E400004 event log notifications")
+                else:
+                    self._has_log_notify = False
+                    if not self.cfg.enable_log_notify:
+                        LOG.debug("6E400004 notify disabled by config; using SYST:LOG:POP? fallback")
+                    else:
+                        LOG.warning("6E400004 notify inactive (UUID absent / GATT cache?); using SYST:LOG:POP? fallback")
+
+                aud_char = client.services.get_characteristic(NUS_AUD_UUID)
+                if aud_char is not None and self.cfg.audio_enabled:
+                    await self._aud_q.put(("reconn", None))
+                    await client.start_notify(NUS_AUD_UUID, self._on_aud_tx)
+                    LOG.debug("Subscribed to 6E400005 audio capture notifications (dir=%s)",
+                              self.cfg.audio_capture_dir)
+                else:
+                    reason = "disabled by config" if not self.cfg.audio_enabled else "UUID absent (GATT cache?)"
+                    LOG.debug("6E400005 audio notify inactive (%s)", reason)
+
+                if self._ble_connected and not disconnected.is_set():
+                    self._link_state = "connected"
+                    LOG.warning("BLE connected to %s (MTU=%s)",
+                                self._target_label(), getattr(client, "mtu_size", "?"))
+
+                stop_task = asyncio.create_task(self._stop.wait())
+                disc_task = asyncio.create_task(disconnected.wait())
+                _, pending = await asyncio.wait(
+                    {stop_task, disc_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for t in pending:
+                    t.cancel()
+        except Exception as exc:
+            if self._link_state == "connected":
+                self._mark_ble_disconnected()
+            elif self._link_state == "init":
+                self._link_state = "absent"
+                LOG.info("BLE target %s not present — standing by", self._target_label())
+            else:
+                LOG.debug("BLE standby poll (%s): %s", self._target_label(), exc)
+        finally:
+            if self._link_state == "connected" and not self._stop.is_set():
+                self._mark_ble_disconnected()
+            self._ble_connected = False
+            self._has_log_notify = False
+            self._ble_client = None
+            try:
+                self._aud_q.put_nowait(("disc", None))
+            except asyncio.QueueFull:
+                pass
+
+    async def _ble_loop(self, client_cls=None) -> None:
+        if client_cls is None:
+            from bleak import BleakClient
+            client_cls = BleakClient
 
         while not self._stop.is_set():
-            disconnected = asyncio.Event()
-
-            def _on_disc(_client):
-                LOG.warning("BLE disconnected from %s", self.cfg.mac)
-                self._ble_connected = False
-                self._has_log_notify = False
-                disconnected.set()
-
-            LOG.info("BLE connecting to %s ...", self.cfg.mac)
-            try:
-                async with BleakClient(
-                    self.cfg.mac, disconnected_callback=_on_disc, timeout=15.0
-                ) as client:
-                    self._ble_client = client
-                    self._rx_buf.clear()
-                    self._log_buf.clear()
-                    self._drain_rx_queue()
-                    self._desync = False
-
-                    await client.start_notify(NUS_TX_UUID, self._on_nus_tx)
-                    self._ble_connected = True
-                    self._sync_fail_count = 0
-                    self._next_sync_mono = 0.0
-                    LOG.info("BLE connected to %s (MTU=%s)", self.cfg.mac, getattr(client, "mtu_size", "?"))
-
-                    # Sync wall clock & capture uptime anchor BEFORE draining pre-sync events
-                    await self.sync_time_and_anchor()
-                    if self.cfg.imu_cal_enabled:
-                        await self.push_imu_cal()
-
-                    log_char = client.services.get_characteristic(NUS_LOG_UUID)
-                    if log_char is not None and self.cfg.enable_log_notify:
-                        await client.start_notify(NUS_LOG_UUID, self._on_log_tx)
-                        self._has_log_notify = True
-                        LOG.info("Subscribed to 6E400004 event log notifications")
-                    else:
-                        self._has_log_notify = False
-                        reason = "disabled by config" if not self.cfg.enable_log_notify else "UUID absent (GATT cache?)"
-                        LOG.warning("6E400004 notify inactive (%s); using SYST:LOG:POP? fallback", reason)
-
-                    aud_char = client.services.get_characteristic(NUS_AUD_UUID)
-                    if aud_char is not None and self.cfg.audio_enabled:
-                        await self._aud_q.put(("reconn", None))
-                        await client.start_notify(NUS_AUD_UUID, self._on_aud_tx)
-                        LOG.info("Subscribed to 6E400005 audio capture notifications (dir=%s)",
-                                 self.cfg.audio_capture_dir)
-                    else:
-                        reason = "disabled by config" if not self.cfg.audio_enabled else "UUID absent (GATT cache?)"
-                        LOG.info("6E400005 audio notify inactive (%s)", reason)
-
-                    stop_task = asyncio.create_task(self._stop.wait())
-                    disc_task = asyncio.create_task(disconnected.wait())
-                    _, pending = await asyncio.wait(
-                        {stop_task, disc_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for t in pending:
-                        t.cancel()
-            except Exception as exc:
-                LOG.warning("BLE connection error: %s", exc)
-            finally:
-                self._ble_connected = False
-                self._has_log_notify = False
-                self._ble_client = None
-                try:
-                    self._aud_q.put_nowait(("disc", None))
-                except asyncio.QueueFull:
-                    pass
-
+            await self._ble_connect_once(client_cls)
             if not self._stop.is_set():
+                base = max(0.0, self.cfg.reconnect_delay_sec)
+                jitter = random.uniform(0.0, min(1.5, base * 0.5)) if base > 0.0 else 0.0
                 try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=self.cfg.reconnect_delay_sec)
+                    await asyncio.wait_for(self._stop.wait(), timeout=base + jitter)
                 except asyncio.TimeoutError:
                     pass
 
@@ -1169,8 +1315,8 @@ class T3BleGateway:
         self._server = await asyncio.start_server(
             self.handle_tcp_client, host=self.cfg.bind_host, port=self.cfg.port
         )
-        LOG.info("Listening on %s:%d (single-client TCP SCPI, syslog=%s -> %s:%d, audio=%s -> %s)",
-                 self.cfg.bind_host, self.cfg.port,
+        LOG.info("Listening on %s:%d (target=%s, single-client TCP SCPI, syslog=%s -> %s:%d, audio=%s -> %s)",
+                 self.cfg.bind_host, self.cfg.port, self._target_label(),
                  self.cfg.syslog_enabled, self.cfg.syslog_host, self.cfg.syslog_port,
                  self.cfg.audio_enabled, self.cfg.audio_capture_dir)
 
@@ -1199,6 +1345,7 @@ class T3BleGateway:
 def main() -> int:
     ap = argparse.ArgumentParser(description="ATORCH T3 BLE NUS -> TCP SCPI + RFC 5424 Syslog gateway")
     ap.add_argument("--config", default="/etc/t3-ble-gateway.conf", help="Path to INI config file")
+    ap.add_argument("--instance", default=None, help="Optional [instance:<name>] section for @ template units")
     ap.add_argument("--log-level", default="INFO")
     args = ap.parse_args()
 
@@ -1207,7 +1354,7 @@ def main() -> int:
         format="%(asctime)s.%(msecs)03d | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    cfg = load_config(args.config)
+    cfg = load_config(args.config, instance=args.instance)
     gw = T3BleGateway(cfg)
 
     loop = asyncio.new_event_loop()

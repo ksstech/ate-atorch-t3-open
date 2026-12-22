@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Multi-Unit Systemd `@` Templates & Shared `[instance:<name>]` Gateway Config (`gateway/pi/t3-ble-gateway.py`, `gateway/pi/t3-scpi-healthcheck.py`, `gateway/pi/t3-ble-gateway@.service`, `gateway/pi/t3-scpi-healthcheck@.{service,timer}`, `gateway/pi/install-gateway.sh`):**
+  - Added `--instance <name>` (`[instance:<name>]` sections inside a single shared `/etc/t3-ble-gateway.conf` with auto-derived `/var/lib/t3-audio-<name>` and `t3_<name>` prefixes) and MAC-agnostic systemd `@%i` template units so multi-meter Pi gateways require zero duplicated unit, timer, or config files.
+  - Added `--config`, `--instance`, `--quiet`, and `--require-ble` flags to `t3-scpi-healthcheck.py`.
+
+### Changed
+- **Zero-Error Disconnected Bench Standby & Single-Line `[Dis]Connect` Transition Logging (`gateway/pi/t3-ble-gateway.py`, `gateway/pi/t3-scpi-healthcheck.py`):**
+  - Eliminated repeated `WARNING` / `ERROR` log spam and 60 s daemon restart thrash when bench T3 meters are powered off: `t3-ble-gateway.py` now logs one startup standby `INFO` line, emits zero warnings/errors during disconnected BLE polls or TCP standby queries (`BLE not connected\r\n`), jitters BLE reconnect intervals across instances, and logs strictly one `WARNING` transition message on each BLE connect or disconnect event; `t3-scpi-healthcheck.py` treats `BLE not connected` as healthy daemon standby (`exit 0`) unless `--require-ble` is passed.
+
 ---
 
 ## [0.5.3] — 2026-12-21
