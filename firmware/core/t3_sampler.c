@@ -1380,6 +1380,10 @@ static void sampler_task(void *priv)
     }
 }
 
+static uint8_t help_diag_cb(void *ctx)   { (void)ctx; return t3_sampler_diag_is_unlocked(); }
+static void    help_lock_cb(void *ctx)   { os_mutex_pend((OS_MUTEX *)ctx, 0); }
+static void    help_unlock_cb(void *ctx) { os_mutex_post((OS_MUTEX *)ctx); }
+
 int t3_sampler_start(void)
 {
     memset(&s_snap, 0, sizeof(s_snap));
@@ -1401,11 +1405,7 @@ int t3_sampler_start(void)
     spin_lock_init(&s_fs_lock);
     t3_fs_init(&s_fs, &s_bsp_fs_ops, NULL);
     s_fs_ready = 1U;
-    (void)t3_help_init(
-        (t3_help_diag_fn)t3_sampler_diag_is_unlocked,
-        (t3_help_lock_fn)os_mutex_pend,
-        (t3_help_lock_fn)os_mutex_post,
-        NULL);
+    (void)t3_help_init(help_diag_cb, help_lock_cb, help_unlock_cb, &s_help_mutex);
     os_sem_create(&s_sampler_sem, 0);
     return task_create(sampler_task, NULL, "t3_sampler");
 }

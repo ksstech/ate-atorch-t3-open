@@ -4023,7 +4023,8 @@ static void ui_task(void *priv)
             unsigned long t_frm0 = jiffies_usec();
             int is_cached_pg = (s_page == PAGE_MENU || s_page == PAGE_GRAPHS ||
                                 s_page == PAGE_VIBMENU || s_page == PAGE_SETTINGS ||
-                                s_page == PAGE_ABOUT || s_page == PAGE_CFG_VIB ||
+                                s_page == PAGE_ABOUT || s_page == PAGE_HELP ||
+                                s_page == PAGE_HELP_TOPIC || s_page == PAGE_CFG_VIB ||
                                 s_page == PAGE_CFG_MIC || s_page == PAGE_CFG_AUD) ? 1 : 0;
             int safety_refresh = (tick != 0U && (tick % T3_UI_CACHE_SAFETY_TICKS) == 0U &&
                                   is_cached_pg && !pop.active && !adv_vis) ? 1 : 0;
