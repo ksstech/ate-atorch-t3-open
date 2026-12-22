@@ -2128,16 +2128,13 @@ void t3_usb_dbg_clear(void)
 
 #define T3_OTA_FLASH_LIMIT 0x00200000U
 #define T3_JL_SPI0_CON     (*(volatile u32 *)0x00FE0700U)
-#define T3_JL_SPI0_BAUD    (*(volatile u32 *)0x00FE0704U)
 #define T3_JL_SPI0_BUF     (*(volatile u32 *)0x00FE0708U)
-#define T3_JL_SPI0_IO_CON  (*(volatile u32 *)0x00FE0714U)
 #define T3_P33_WDT_CON     (*(volatile u8 *)0x00F2C818U)
 
 extern void local_irq_disable(void);
 extern void local_irq_enable(void);
 extern void sfc_suspend(u32 enable);
 extern void sfc_resume(u32 enable);
-extern void sfc_drop_cache(u32 cmd);
 extern u8   sfc0_get_mode(void);
 extern void sfc0_continue_switch(u32 enable);
 extern void tzspi_cs(u32 level);
@@ -2155,6 +2152,9 @@ int t3_bsp_ota_raw_read(u32 abs_addr, u8 *buf, u32 len)
     return (tzflash_origin_read(buf, abs_addr, len) == (int)len) ? 0 : -1;
 }
 
+static void ota_res_backup_erase_ram(u32 abs_addr);
+static void ota_res_backup_prog_ram(u32 abs_addr, const u8 *buf, u32 len);
+
 int t3_bsp_ota_res_backup_erase(u32 abs_addr)
 {
     if (cpu_in_irq() || cpu_irq_disabled()) {
@@ -2165,41 +2165,57 @@ int t3_bsp_ota_res_backup_erase(u32 abs_addr)
         return -1;
     }
     ble_busy_wait_idle(0);
-    return (tzflash_ioctl(IOCTL_ERASE_SECTOR, abs_addr) == 0) ? 0 : -1;
+    ota_res_backup_erase_ram(abs_addr);
+    return 0;
 }
 
 int t3_bsp_ota_res_backup_prog(u32 abs_addr, const u8 *buf, u32 len)
 {
-    if (!buf || len == 0U || len > 4096U || cpu_in_irq() || cpu_irq_disabled()) {
+    if (!buf || len == 0U || len > 256U || cpu_in_irq() || cpu_irq_disabled()) {
         return -1;
     }
     if (abs_addr < T3_OTA_RES_BACKUP_BASE || abs_addr > (T3_OTA_RES_BACKUP_END - len)) {
         return -1;
     }
-    return (tzflash_write(buf, len, abs_addr) == (int)len) ? 0 : -1;
+    if (((abs_addr & 0xFFU) + len) > 256U) {
+        return -1;
+    }
+    ble_busy_wait_idle(0);
+    ota_res_backup_prog_ram(abs_addr, buf, len);
+    return 0;
 }
 
-AT(.data_code) __attribute__((noinline))
-static void ota_spi_tx_byte(u8 b)
+AT(.volatile_ram_code) __attribute__((noinline))
+static void ota_spi_tx_byte_w(u8 b, u32 width_bits)
 {
     T3_JL_SPI0_CON |= 0x4000U;
     T3_JL_SPI0_CON &= ~0x1000U;
-    T3_JL_SPI0_CON &= ~0x0C00U;
+    T3_JL_SPI0_CON = (T3_JL_SPI0_CON & ~0x0C00U) | (width_bits & 0x0C00U);
     T3_JL_SPI0_BUF = (u32)b;
+    __asm__ volatile("csync");
     while (((s16)(T3_JL_SPI0_CON & 0xFFFFU)) >= 0) {
     }
     T3_JL_SPI0_CON |= 0x1000U;
     T3_JL_SPI0_CON &= ~0x0008U;
     T3_JL_SPI0_CON |= 0x4000U;
+    T3_JL_SPI0_CON &= ~0x0C00U;
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
+static void ota_spi_tx_byte(u8 b)
+{
+    ota_spi_tx_byte_w(b, 0U);
+}
+
+AT(.volatile_ram_code) __attribute__((noinline))
 static u8 ota_spi_rx_byte(void)
 {
+    T3_JL_SPI0_CON |= 0x0008U;
     T3_JL_SPI0_CON |= 0x4000U;
     T3_JL_SPI0_CON |= 0x1000U;
     T3_JL_SPI0_CON &= ~0x0C00U;
     T3_JL_SPI0_BUF = 0xFFU;
+    __asm__ volatile("csync");
     while (((s16)(T3_JL_SPI0_CON & 0xFFFFU)) >= 0) {
     }
     u8 v = (u8)(T3_JL_SPI0_BUF & 0xFFU);
@@ -2209,7 +2225,7 @@ static u8 ota_spi_rx_byte(void)
     return v;
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 static void ota_spi_wait_idle(void)
 {
     for (;;) {
@@ -2226,7 +2242,7 @@ static void ota_spi_wait_idle(void)
     }
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 static int ota_spi_read(void *ctx, uint32_t abs_addr, uint8_t *buf, uint32_t len)
 {
     (void)ctx;
@@ -2242,30 +2258,33 @@ static int ota_spi_read(void *ctx, uint32_t abs_addr, uint8_t *buf, uint32_t len
     return 0;
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 static int ota_spi_erase_4k(void *ctx, uint32_t abs_addr)
 {
     (void)ctx;
     tzspi_cs(0);
     ota_spi_tx_byte(0x06U);
     tzspi_cs(1);
+    udelay(1);
     tzspi_cs(0);
     ota_spi_tx_byte(0x20U);
     ota_spi_tx_byte((u8)(abs_addr >> 16));
     ota_spi_tx_byte((u8)(abs_addr >> 8));
     ota_spi_tx_byte((u8)abs_addr);
     tzspi_cs(1);
+    udelay(1);
     ota_spi_wait_idle();
     return 0;
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 static int ota_spi_prog_page(void *ctx, uint32_t abs_addr, const uint8_t *buf, uint32_t len)
 {
     (void)ctx;
     tzspi_cs(0);
     ota_spi_tx_byte(0x06U);
     tzspi_cs(1);
+    udelay(1);
     tzspi_cs(0);
     ota_spi_tx_byte(0x02U);
     ota_spi_tx_byte((u8)(abs_addr >> 16));
@@ -2275,11 +2294,26 @@ static int ota_spi_prog_page(void *ctx, uint32_t abs_addr, const uint8_t *buf, u
         ota_spi_tx_byte(buf[i]);
     }
     tzspi_cs(1);
+    udelay(1);
     ota_spi_wait_idle();
     return 0;
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
+static void ota_spi_global_unlock(void)
+{
+    tzspi_cs(0);
+    ota_spi_tx_byte(0x06U);
+    tzspi_cs(1);
+    udelay(1);
+    tzspi_cs(0);
+    ota_spi_tx_byte(0x98U);
+    tzspi_cs(1);
+    udelay(1);
+    ota_spi_wait_idle();
+}
+
+AT(.volatile_ram_code) __attribute__((noinline))
 static void ota_ram_wdt_pet(void *ctx)
 {
     (void)ctx;
@@ -2287,7 +2321,7 @@ static void ota_ram_wdt_pet(void *ctx)
     __asm__ volatile("csync");
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 static void ota_ram_reboot(void *ctx)
 {
     (void)ctx;
@@ -2296,26 +2330,29 @@ static void ota_ram_reboot(void *ctx)
     }
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 static void ota_ram_spi_enter(void)
 {
     local_irq_disable();
-    T3_JL_SPI0_CON = 0x00125020U;
-    T3_JL_SPI0_IO_CON &= ~0x00000004U;
-    T3_JL_SPI0_BAUD = 7U;
     sfc_suspend(1);
+    u8 mode = sfc0_get_mode();
+    u32 wbits = 0U;
+    if ((mode | 0x04U) == 0x17U) {
+        wbits = 0x0800U; /* 4-wire CRM exit */
+    } else if (mode == 0x16U) {
+        wbits = 0x0400U; /* 2-wire CRM exit */
+    }
     tzspi_cs(0);
     for (int i = 0; i < 6; i++) {
-        ota_spi_tx_byte(0xFFU);
+        ota_spi_tx_byte_w(0xFFU, wbits);
     }
     tzspi_cs(1);
     udelay(1);
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 static void ota_ram_spi_exit(void)
 {
-    sfc_drop_cache(0);
     sfc_resume(1);
     if ((sfc0_get_mode() & 0x10U) != 0U) {
         sfc0_continue_switch(0);
@@ -2324,7 +2361,24 @@ static void ota_ram_spi_exit(void)
     local_irq_enable();
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
+static void ota_res_backup_erase_ram(u32 abs_addr)
+{
+    ota_ram_spi_enter();
+    ota_spi_global_unlock();
+    (void)ota_spi_erase_4k(NULL, abs_addr);
+    ota_ram_spi_exit();
+}
+
+AT(.volatile_ram_code) __attribute__((noinline))
+static void ota_res_backup_prog_ram(u32 abs_addr, const u8 *buf, u32 len)
+{
+    ota_ram_spi_enter();
+    (void)ota_spi_prog_page(NULL, abs_addr, buf, len);
+    ota_ram_spi_exit();
+}
+
+AT(.volatile_ram_code) __attribute__((noinline))
 static void ota_spiprobe_ram(u32 *out_jedec, u8 *out_sr1, u8 *out_sr2, u8 out_probe[16])
 {
     ota_ram_spi_enter();
@@ -2370,7 +2424,7 @@ int t3_bsp_ota_spiprobe(char *buf, u32 cap)
     return 0;
 }
 
-AT(.data_code) __attribute__((noinline))
+AT(.volatile_ram_code) __attribute__((noinline))
 int t3_bsp_ota_commit_enter(const void *plan_ptr)
 {
     t3_ota_commit_plan_t *plan = (t3_ota_commit_plan_t *)(uintptr_t)plan_ptr;
@@ -2413,13 +2467,17 @@ int t3_bsp_ota_commit_enter(const void *plan_ptr)
         tzspi_cs(0);
         ota_spi_tx_byte(0x06U);
         tzspi_cs(1);
+        udelay(1);
         tzspi_cs(0);
         ota_spi_tx_byte(0x01U);
         ota_spi_tx_byte(0x00U);
         ota_spi_tx_byte(sr2);
         tzspi_cs(1);
+        udelay(1);
         ota_spi_wait_idle();
     }
+
+    ota_spi_global_unlock();
 
     t3_ota_ram_nor_t nor;
     nor.read_raw = ota_spi_read;

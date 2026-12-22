@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 #if defined(T3_OTA_TARGET_AC707N)
-#define T3_OTA_RAMCODE __attribute__((section(".data_code"), noinline))
+#define T3_OTA_RAMCODE __attribute__((section(".volatile_ram_code"), noinline))
 #else
 #define T3_OTA_RAMCODE
 #endif

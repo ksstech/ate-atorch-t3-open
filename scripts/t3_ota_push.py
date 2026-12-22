@@ -172,7 +172,9 @@ def push_ota(
                     )
                 offset = written
 
+        cli.sock.settimeout(30.0)
         verify_resp = cli.query("SYST:OTA:VERify?")
+        cli.sock.settimeout(10.0)
         if not verify_resp.startswith("1,"):
             raise RuntimeError(f"SYST:OTA:VERify? failed: {verify_resp}")
 
@@ -181,7 +183,7 @@ def push_ota(
             cli.send_line("SYST:OTA:COMMit")
             cli.close()
             time.sleep(2.0)
-            deadline = time.monotonic() + 30.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
                 try:
                     c2 = ScpiClient(host, port, timeout=5.0)

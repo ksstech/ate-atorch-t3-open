@@ -794,6 +794,7 @@ int t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t
     ota_close_file(ota);
 
     ota_fs_lock(ota);
+    (void)t3_fs_delete(ota->fs, T3_OTA_STAGE_PATH);
     if (clear_logs) {
         (void)t3_fs_delete(ota->fs, "/log/meas.bin");
         (void)t3_fs_delete(ota->fs, "/log/meas.old");
@@ -897,6 +898,7 @@ typedef struct {
     uint32_t app_crc32;
     uint16_t dcrc1;
     uint16_t dcrc0;
+    t3_ota_t *ota;
 } ota_dryrun_ctx_t;
 
 static int dryrun_emit_byte(void *ctx, uint8_t b)
@@ -906,6 +908,9 @@ static int dryrun_emit_byte(void *ctx, uint8_t b)
     d->dcrc1 = ota_crc16_xmodem_step(d->dcrc1, b);
     d->dcrc0 = ota_crc16_xmodem_step(d->dcrc0, b);
     d->out_len++;
+    if ((d->out_len & 0x3FFFU) == 0U && d->ota && d->ota->ops && d->ota->ops->delay_ms) {
+        d->ota->ops->delay_ms(d->ota->ops_ctx, 10U);
+    }
     return 0;
 }
 
@@ -1051,6 +1056,7 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
 
     /* Raw NOR extent re-read verification (bypasses LittleFS) */
     uint32_t raw_crc = 0U;
+    uint32_t raw_done = 0U;
     for (uint32_t i = 0U; i < ota->extent_cnt; i++) {
         uint32_t addr = ota->extents[i].flash_addr;
         uint32_t rem = ota->extents[i].byte_len;
@@ -1064,6 +1070,10 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
             raw_crc = ota_crc32_update(raw_crc, io_buf, ch);
             addr += ch;
             rem -= ch;
+            raw_done += ch;
+            if ((raw_done & 0x7FFFU) == 0U && ota->ops->delay_ms) {
+                ota->ops->delay_ms(ota->ops_ctx, 10U);
+            }
         }
     }
     if (raw_crc != comp_crc32) {
@@ -1088,6 +1098,7 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
 
     ota_dryrun_ctx_t dr;
     memset(&dr, 0, sizeof(dr));
+    dr.ota = ota;
     int drc = ota_lzma1_decompress(&rd, dict_buf, T3_OTA_LZMA_DICT_MAX,
                                    probs_buf, app_len, dryrun_emit_byte, &dr);
     free(dict_buf);
@@ -1278,6 +1289,7 @@ int t3_ota_commit(t3_ota_t *ota)
 
     ota_dryrun_ctx_t dr;
     memset(&dr, 0, sizeof(dr));
+    dr.ota = ota;
     for (uint32_t i = 0x20U; i < T3_OTA_APP_HEAD_SIZE; i++) {
         dr.dcrc0 = ota_crc16_xmodem_step(dr.dcrc0, head_plain[i]);
     }
