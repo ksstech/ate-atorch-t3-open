@@ -421,9 +421,11 @@ def main() -> int:
     )
     txt = replace_once(
         txt,
-        "                hci_con_handle_t con_handle = little_endian_read_16(packet, 4);",
         "                hci_con_handle_t con_handle = little_endian_read_16(packet, 4);\n"
-        "                log_info(\"HCI_SUBEVENT_LE_CONNECTION_COMPLETE: %0x\\n\", con_handle);\n"
+        '                log_info("HCI_SUBEVENT_LE_CONNECTION_COMPLETE: %0x\\n", con_handle);\n'
+        "                bt_rcsp_set_conn_info(con_handle, NULL, true);",
+        "                hci_con_handle_t con_handle = little_endian_read_16(packet, 4);\n"
+        '                log_info("HCI_SUBEVENT_LE_CONNECTION_COMPLETE: %0x\\n", con_handle);\n'
         "                bt_rcsp_set_conn_info(con_handle, NULL, true);\n"
         "                if (t3_ble_scpi_on_connect_ex(con_handle, packet[7], &packet[8]) != 0) {\n"
         "                    if (app_ble_get_hdl_con_handle(rcsp_server_ble_hdl) == con_handle) {\n"

@@ -230,9 +230,16 @@ static t3_ota_t          s_ota;
 static spinlock_t        s_acl_lock;
 static t3_ble_acl_t      s_ble_acl;
 static uint8_t           s_acl_ready = 0U;
-static void acl_lock_cb(void *ctx)   { (void)ctx; spin_lock(&s_acl_lock); }
-static void acl_unlock_cb(void *ctx) { (void)ctx; spin_unlock(&s_acl_lock); }
-static const t3_ble_acl_ops_t s_acl_ops = { .lock = acl_lock_cb, .unlock = acl_unlock_cb };
+static void acl_lock_cb(void *ctx)      { (void)ctx; spin_lock(&s_acl_lock); }
+static void acl_unlock_cb(void *ctx)    { (void)ctx; spin_unlock(&s_acl_lock); }
+static void acl_fs_lock_cb(void *ctx)   { (void)ctx; os_mutex_pend(&s_fs_mutex, 0); }
+static void acl_fs_unlock_cb(void *ctx) { (void)ctx; os_mutex_post(&s_fs_mutex); }
+static const t3_ble_acl_ops_t s_acl_ops = {
+    .lock      = acl_lock_cb,
+    .unlock    = acl_unlock_cb,
+    .fs_lock   = acl_fs_lock_cb,
+    .fs_unlock = acl_fs_unlock_cb,
+};
 static spinlock_t        s_fs_lock;
 static t3_fs_engine_t    s_fs;
 static volatile uint8_t  s_fs_ready = 0U;
@@ -3845,6 +3852,8 @@ static const t3_ota_ops_t s_bsp_ota_ops = {
     .paint_committing    = ota_bsp_paint_committing,
     .hide_committing     = ota_bsp_hide_committing,
     .delay_ms            = ota_bsp_delay_ms,
+    .fs_lock             = acl_fs_lock_cb,
+    .fs_unlock           = acl_fs_unlock_cb,
 };
 
 static uint8_t s_ota_inited = 0U;

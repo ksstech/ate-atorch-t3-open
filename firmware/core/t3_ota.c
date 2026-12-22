@@ -749,12 +749,22 @@ static int b64_decode(const char *src, size_t len, uint8_t *dst, size_t cap, siz
     return 0;
 }
 
+static void ota_fs_lock(const t3_ota_t *ota)
+{
+    if (ota && ota->ops && ota->ops->fs_lock) ota->ops->fs_lock(ota->ops_ctx);
+}
+
+static void ota_fs_unlock(const t3_ota_t *ota)
+{
+    if (ota && ota->ops && ota->ops->fs_unlock) ota->ops->fs_unlock(ota->ops_ctx);
+}
+
 static void ota_close_file(t3_ota_t *ota)
 {
     if (ota->file_open && ota->fs && ota->fs->mounted) {
-        if (ota->fs->ops && ota->fs->ops->lock) ota->fs->ops->lock(ota->fs->ops_ctx);
+        ota_fs_lock(ota);
         (void)lfs_file_close(&ota->fs->lfs, &ota->file);
-        if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+        ota_fs_unlock(ota);
         ota->file_open = 0U;
     }
 }
@@ -783,16 +793,16 @@ int t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t
     }
     ota_close_file(ota);
 
+    ota_fs_lock(ota);
     if (clear_logs) {
         (void)t3_fs_delete(ota->fs, "/log/meas.bin");
         (void)t3_fs_delete(ota->fs, "/log/meas.old");
         (void)t3_fs_delete(ota->fs, "/log/events.csv");
     }
 
-    if (ota->fs->ops && ota->fs->ops->lock) ota->fs->ops->lock(ota->fs->ops_ctx);
     lfs_ssize_t used = lfs_fs_size(&ota->fs->lfs);
     if (used < 0) {
-        if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+        ota_fs_unlock(ota);
         return -200;
     }
     uint32_t free_blocks = (used < (lfs_ssize_t)T3_FS_BLOCK_COUNT)
@@ -800,19 +810,19 @@ int t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t
                                : 0U;
     /* Reserve 4 blocks for metadata/CTZ skip lists */
     if (free_blocks * 4000U < total_len + 16384U) {
-        if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+        ota_fs_unlock(ota);
         snprintf(ota->last_detail, sizeof(ota->last_detail), "media_full");
         return -257;
     }
 
     int err = lfs_mkdir(&ota->fs->lfs, T3_OTA_STAGE_DIR);
     if (err != 0 && err != LFS_ERR_EXIST) {
-        if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+        ota_fs_unlock(ota);
         return -200;
     }
     err = lfs_file_opencfg(&ota->fs->lfs, &ota->file, T3_OTA_STAGE_PATH,
                            LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC, &ota->fs->fcfg);
-    if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+    ota_fs_unlock(ota);
     if (err != 0) {
         return -200;
     }
@@ -850,14 +860,14 @@ int t3_ota_data(t3_ota_t *ota, uint32_t offset, const char *b64_str, size_t b64_
         return -222;
     }
 
-    if (ota->fs->ops && ota->fs->ops->lock) ota->fs->ops->lock(ota->fs->ops_ctx);
+    ota_fs_lock(ota);
     lfs_ssize_t wr = lfs_file_write(&ota->fs->lfs, &ota->file, bin, (lfs_size_t)bin_len);
     int sync_err = 0;
     if (wr == (lfs_ssize_t)bin_len && (ota->written_bytes + (uint32_t)bin_len == ota->total_len)) {
         sync_err = lfs_file_close(&ota->fs->lfs, &ota->file);
         ota->file_open = 0U;
     }
-    if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+    ota_fs_unlock(ota);
 
     if (wr != (lfs_ssize_t)bin_len || sync_err != 0) {
         ota->state = T3_OTA_ERROR;
@@ -910,17 +920,17 @@ static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR
                                        uint8_t *io_buf)
 {
     ota_close_file(ota);
-    if (ota->fs->ops && ota->fs->ops->lock) ota->fs->ops->lock(ota->fs->ops_ctx);
+    ota_fs_lock(ota);
     lfs_file_t f;
     int err = lfs_file_opencfg(&ota->fs->lfs, &f, T3_OTA_STAGE_PATH, LFS_O_RDONLY, &ota->fs->fcfg);
     if (err != 0) {
-        if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+        ota_fs_unlock(ota);
         return -1;
     }
     lfs_ssize_t rd = lfs_file_read(&ota->fs->lfs, &f, hdr_raw, T3_OTA_HDR_SIZE);
     if (rd != (lfs_ssize_t)T3_OTA_HDR_SIZE) {
         (void)lfs_file_close(&ota->fs->lfs, &f);
-        if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+        ota_fs_unlock(ota);
         return -2;
     }
 
@@ -930,13 +940,13 @@ static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR
         uint8_t first_b = 0U;
         if (lfs_file_read(&ota->fs->lfs, &f, &first_b, 1U) != 1) {
             (void)lfs_file_close(&ota->fs->lfs, &f);
-            if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+            ota_fs_unlock(ota);
             return -3;
         }
         if ((f.flags & LFS_F_INLINE) || f.block >= T3_FS_BLOCK_COUNT || f.off == 0U ||
             f.off > T3_FS_BLOCK_SIZE) {
             (void)lfs_file_close(&ota->fs->lfs, &f);
-            if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+            ota_fs_unlock(ota);
             return -4;
         }
         uint32_t phys_addr = T3_FS_BASE_ADDR + (uint32_t)f.block * T3_FS_BLOCK_SIZE +
@@ -948,7 +958,7 @@ static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR
             uint32_t ch = (left > 256U) ? 256U : left;
             if (lfs_file_read(&ota->fs->lfs, &f, io_buf, (lfs_size_t)ch) != (lfs_ssize_t)ch) {
                 (void)lfs_file_close(&ota->fs->lfs, &f);
-                if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+                ota_fs_unlock(ota);
                 return -5;
             }
             left -= ch;
@@ -961,7 +971,7 @@ static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR
         } else {
             if (ota->extent_cnt >= T3_OTA_MAX_EXTENTS) {
                 (void)lfs_file_close(&ota->fs->lfs, &f);
-                if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+                ota_fs_unlock(ota);
                 return -6;
             }
             ota->extents[ota->extent_cnt].flash_addr = phys_addr;
@@ -972,7 +982,7 @@ static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR
     }
 
     (void)lfs_file_close(&ota->fs->lfs, &f);
-    if (ota->fs->ops && ota->fs->ops->unlock) ota->fs->ops->unlock(ota->fs->ops_ctx);
+    ota_fs_unlock(ota);
     return 0;
 }
 
@@ -1314,7 +1324,9 @@ int t3_ota_abort(t3_ota_t *ota)
     if (!ota) return -1;
     ota_close_file(ota);
     if (ota->fs && ota->fs->mounted) {
+        ota_fs_lock(ota);
         (void)t3_fs_delete(ota->fs, T3_OTA_STAGE_PATH);
+        ota_fs_unlock(ota);
     }
     ota->state = T3_OTA_IDLE;
     ota->total_len = 0U;

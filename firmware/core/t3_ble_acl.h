@@ -23,6 +23,8 @@ extern "C" {
 typedef struct {
     void (*lock)(void *ctx);
     void (*unlock)(void *ctx);
+    void (*fs_lock)(void *ctx);
+    void (*fs_unlock)(void *ctx);
 } t3_ble_acl_ops_t;
 
 typedef struct {

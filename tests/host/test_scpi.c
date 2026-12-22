@@ -1890,6 +1890,7 @@ typedef struct {
     uint32_t paints;
     uint32_t prog_calls;
     uint32_t erase_calls;
+    uint32_t in_fs_spinlock;
 } ota_sim_t;
 static ota_sim_t s_osim;
 
@@ -1927,15 +1928,17 @@ static void ota_test_wr32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
+static void ota_sim_fs_lock(void *ctx)   { ((ota_sim_t *)ctx)->in_fs_spinlock++; }
+static void ota_sim_fs_unlock(void *ctx) { ota_sim_t *s = (ota_sim_t *)ctx; assert(s->in_fs_spinlock > 0U); s->in_fs_spinlock--; }
 static int ota_sim_fs_read(void *ctx, uint32_t rel, uint8_t *b, uint32_t len) {
     ota_sim_t *s = (ota_sim_t *)ctx;
-    assert(rel + len <= T3_FS_SIZE_BYTES);
+    assert(s->in_fs_spinlock == 0U && rel + len <= T3_FS_SIZE_BYTES);
     memcpy(b, s->mem + T3_FS_BASE_ADDR + rel, len);
     return 0;
 }
 static int ota_sim_fs_prog(void *ctx, uint32_t rel, const uint8_t *b, uint32_t len) {
     ota_sim_t *s = (ota_sim_t *)ctx;
-    assert(rel + len <= T3_FS_SIZE_BYTES);
+    assert(s->in_fs_spinlock == 0U && rel + len <= T3_FS_SIZE_BYTES);
     for (uint32_t i = 0U; i < len; i++) {
         uint8_t cur = s->mem[T3_FS_BASE_ADDR + rel + i];
         assert((cur & b[i]) == b[i]);
@@ -1945,7 +1948,7 @@ static int ota_sim_fs_prog(void *ctx, uint32_t rel, const uint8_t *b, uint32_t l
 }
 static int ota_sim_fs_erase(void *ctx, uint32_t rel) {
     ota_sim_t *s = (ota_sim_t *)ctx;
-    assert((rel & 0xFFFU) == 0U && rel + 4096U <= T3_FS_SIZE_BYTES);
+    assert(s->in_fs_spinlock == 0U && (rel & 0xFFFU) == 0U && rel + 4096U <= T3_FS_SIZE_BYTES);
     memset(s->mem + T3_FS_BASE_ADDR + rel, 0xFF, 4096U);
     return 0;
 }
@@ -7154,6 +7157,7 @@ int main(int argc, char **argv)
 
         static const t3_fs_ops_t k_ota_fs_ops = {
             .read = ota_sim_fs_read, .prog = ota_sim_fs_prog, .erase_4k = ota_sim_fs_erase,
+            .lock = ota_sim_fs_lock, .unlock = ota_sim_fs_unlock,
         };
         static const t3_ota_ops_t k_ota_ops = {
             .raw_read = ota_sim_raw_read,
@@ -7323,6 +7327,7 @@ int main(int argc, char **argv)
         memset(s_osim.mem, 0xFF, 0x200000U);
         static const t3_fs_ops_t k_acl_fs_ops = {
             .read = ota_sim_fs_read, .prog = ota_sim_fs_prog, .erase_4k = ota_sim_fs_erase,
+            .lock = ota_sim_fs_lock, .unlock = ota_sim_fs_unlock,
         };
         t3_fs_init(&s_osim.fs, &k_acl_fs_ops, &s_osim);
         assert(t3_fs_boot_mount(&s_osim.fs) == 0);

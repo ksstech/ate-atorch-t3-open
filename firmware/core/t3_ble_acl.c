@@ -31,6 +31,16 @@ static void acl_unlock(const t3_ble_acl_t *acl)
     if (acl && acl->ops && acl->ops->unlock) acl->ops->unlock(acl->ops_ctx);
 }
 
+static void acl_fs_lock(const t3_ble_acl_t *acl)
+{
+    if (acl && acl->ops && acl->ops->fs_lock) acl->ops->fs_lock(acl->ops_ctx);
+}
+
+static void acl_fs_unlock(const t3_ble_acl_t *acl)
+{
+    if (acl && acl->ops && acl->ops->fs_unlock) acl->ops->fs_unlock(acl->ops_ctx);
+}
+
 static int hex_nib(char c)
 {
     if (c >= '0' && c <= '9') return (int)(c - '0');
@@ -89,22 +99,22 @@ static int acl_save(t3_ble_acl_t *acl)
     rec[34] = (uint8_t)((crc >> 16) & 0xFFU);
     rec[35] = (uint8_t)((crc >> 24) & 0xFFU);
 
-    if (acl->fs->ops && acl->fs->ops->lock) acl->fs->ops->lock(acl->fs->ops_ctx);
+    acl_fs_lock(acl);
     int err = lfs_mkdir(&acl->fs->lfs, T3_BLE_ACL_CFG_DIR);
     if (err != 0 && err != LFS_ERR_EXIST) {
-        if (acl->fs->ops && acl->fs->ops->unlock) acl->fs->ops->unlock(acl->fs->ops_ctx);
+        acl_fs_unlock(acl);
         return -200;
     }
     lfs_file_t f;
     err = lfs_file_opencfg(&acl->fs->lfs, &f, T3_BLE_ACL_CFG_PATH,
                            LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC, &acl->fs->fcfg);
     if (err != 0) {
-        if (acl->fs->ops && acl->fs->ops->unlock) acl->fs->ops->unlock(acl->fs->ops_ctx);
+        acl_fs_unlock(acl);
         return -200;
     }
     lfs_ssize_t wr = lfs_file_write(&acl->fs->lfs, &f, rec, sizeof(rec));
     int cerr = lfs_file_close(&acl->fs->lfs, &f);
-    if (acl->fs->ops && acl->fs->ops->unlock) acl->fs->ops->unlock(acl->fs->ops_ctx);
+    acl_fs_unlock(acl);
     return (wr == (lfs_ssize_t)sizeof(rec) && cerr == 0) ? 0 : -200;
 }
 
@@ -122,16 +132,16 @@ int t3_ble_acl_load(t3_ble_acl_t *acl)
 {
     if (!acl || !acl->fs || !acl->fs->mounted) return -1;
     uint8_t rec[T3_BLE_ACL_REC_BYTES];
-    if (acl->fs->ops && acl->fs->ops->lock) acl->fs->ops->lock(acl->fs->ops_ctx);
+    acl_fs_lock(acl);
     lfs_file_t f;
     int err = lfs_file_opencfg(&acl->fs->lfs, &f, T3_BLE_ACL_CFG_PATH, LFS_O_RDONLY, &acl->fs->fcfg);
     if (err != 0) {
-        if (acl->fs->ops && acl->fs->ops->unlock) acl->fs->ops->unlock(acl->fs->ops_ctx);
+        acl_fs_unlock(acl);
         return 0; /* Missing config -> default open */
     }
     lfs_ssize_t rd = lfs_file_read(&acl->fs->lfs, &f, rec, sizeof(rec));
     (void)lfs_file_close(&acl->fs->lfs, &f);
-    if (acl->fs->ops && acl->fs->ops->unlock) acl->fs->ops->unlock(acl->fs->ops_ctx);
+    acl_fs_unlock(acl);
 
     if (rd != (lfs_ssize_t)sizeof(rec) ||
         rec[0] != 'T' || rec[1] != '3' || rec[2] != 'B' || rec[3] != 'A' ||
@@ -295,7 +305,9 @@ int t3_ble_acl_clear(t3_ble_acl_t *acl)
     memset(acl->macs, 0, sizeof(acl->macs));
     acl_unlock(acl);
     if (acl->fs && acl->fs->mounted) {
+        acl_fs_lock(acl);
         (void)t3_fs_delete(acl->fs, T3_BLE_ACL_CFG_PATH);
+        acl_fs_unlock(acl);
     }
     return 0;
 }

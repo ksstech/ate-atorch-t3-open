@@ -132,6 +132,8 @@ typedef struct {
     void (*paint_committing)(void *ctx);
     void (*hide_committing)(void *ctx);
     void (*delay_ms)(void *ctx, uint32_t ms);
+    void (*fs_lock)(void *ctx);
+    void (*fs_unlock)(void *ctx);
 } t3_ota_ops_t;
 
 typedef struct {
