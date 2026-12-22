@@ -2,7 +2,7 @@
 
 This guide walks a first-time user from a stock **ATORCH T3** USB-C power meter to building, flashing, verifying, and connecting to the open SCPI firmware over BLE or a Raspberry Pi LAN VISA gateway.
 
-> **Mandatory Safety Rule:** Always take **two identical 2 MB full-flash backups** before writing anything, keep those backups **private** (they contain your unit's factory calibration and Bluetooth MAC address), and **never write at or above `0x138000`**.
+> **Mandatory Safety Rule:** Always take **two identical 2 MB full-flash backups** before writing anything, keep those backups **private** (they contain your unit's factory `INA226` calibration at `0x1F4000..0x1FDFFF` and unique Bluetooth MAC at `0x1FFF40..0x1FFF47`), and never cross-flash upper NVRAM backups between different physical units. In `v0.5.x`, slot flashing (`scripts/t3_flash_slot.py`) writes strictly `< 0x138000`.
 >
 > You can restore stock firmware from your own 2 MB backup via UBOOT (§10.1). The two-button HID-IAP path (§10.3) requires the vendor update file `T3 Firmware Version-UP 2.0.4.bin`, which this project does not distribute.
 
@@ -254,7 +254,18 @@ scripts/build_f1.sh
 
 ### 10.1 UBOOT Rollback (From Your Own 2 MB Backup)
 
-Extract the stock app slot (`0x005000..0x138000`, `307` × 4 KiB blocks) from your saved backup and flash it back:
+Your `2 MiB` (`2,097,152 B` = `512 × 4 KiB` sectors) backup covers the entire SPI NOR flash (`0x000000..0x1FFFFF`). Understanding how each flash region participates in stock rollback ensures you never overwrite bootloader/MAC sectors or cross-flash another meter's factory calibration (see [ac707n-br35-technical-notes.md](hardware/ac707n-br35-technical-notes.md) §2.1 for the full `SDFILE` map):
+
+| Flash Region | `4 KiB` Blocks (`bs=4096`) | Contents | Stock Rollback Rule |
+|---|---:|---|---|
+| `0x000000..0x004FFF` (`20 KiB`) | `0..4` (`5` blocks) | `root` directory + `uboot.boot` + `isd_config.ini` + `otp_cfg` | **Never modified and never overwritten** during normal rollback. |
+| `0x005000..0x137FFF` (`1,228 KiB`) | `5..311` (`skip=5 count=307`) | **Application slot** (`app_area_head` + `app.bin` + OEM `res`) | **Fast rollback for `v0.5.x`:** Because `v0.5.x` flashes only the app slot (`< 0x138000`), restoring these `307` blocks via `t3_flash_slot.py` returns the meter to stock firmware. |
+| `0x138000..0x1FEFFF` (`796 KiB`) | `312..510` (`skip=312 count=199`) | **Upper NVRAM & factory data:** `VM` (`0x138000..0x1F1FFF`), `BTIF` (`0x1F2000`), `EXIF` (`0x1F3000`), OEM `DATA` FlashDB `KV00` factory `INA226` calibration (`0x1F4000..0x1FDFFF`), and `0x1FE000` | **Full state rollback (`v0.6+` or clean factory NVRAM reset):** Must **also** be restored (together with the app slot: `0x005000..0x1FEFFF`, `skip=5 count=506` blocks total) whenever reverting from future releases (`v0.6+`) that repartition `VM` / LittleFS / `0x1FE000`, or if `VM` state needs a clean reset. **Must come from the backup of that exact physical meter** so unit-specific `0x1F4000..0x1FDFFF` factory calibration is never cross-flashed! *(A dedicated MAC-verifying `scripts/t3_restore_stock.py` host helper is planned for `v0.6` prior to any release touching `>= 0x138000`.)* |
+| `0x1FF000..0x1FFFFF` (`4 KiB`) | `511` (`1` block) | `key_mac` unique Bluetooth MAC (`0x1FFF40..0x1FFF47`) | **Never modified and never overwritten** (used to verify that a backup file matches the connected physical unit). |
+
+#### Fast App-Slot Rollback From `v0.5.x` (`0x005000..0x137FFF`)
+
+Extract the stock app slot (`307 × 4 KiB` blocks) from **this unit's** saved backup and flash it back with full readback SHA-256 verification:
 
 ```bash
 BACKUP_FILE="$(ls -1t backups/t3_flash_backup_*_1.bin | head -n 1)"
@@ -288,7 +299,7 @@ If the device stops answering or fails to boot into the app, **unplug Top USB-C 
 
 ## 11. Raspberry Pi / Linux BLE-to-TCP VISA Gateway
 
-For the ATORCH T3, `gateway/pi/t3-ble-gateway.py` replaces both `ble-serial` and `ser2net` with a single systemd service (`:5026` SCPI + UTC clock sync + optional RFC 5424 Syslog + local `.wav` audio writer + 60 s healthcheck). `ser2net` remains a good fit for serial bench instruments running alongside the T3 gateway — `install-gateway.sh` never edits `/etc/ser2net.yaml`.
+For the ATORCH T3, `gateway/pi/t3-ble-gateway.py` replaces both `ble-serial` and `ser2net` with a single systemd service (`:5026` SCPI + UTC clock sync + optional RFC 5424 Syslog + local `.wav` audio writer + quiet-standby periodic healthcheck, plus `@<name>` template support for multi-meter hosts). `ser2net` remains a good fit for serial bench instruments running alongside the T3 gateway — `install-gateway.sh` never edits `/etc/ser2net.yaml`.
 
 On the Raspberry Pi (or your single Linux host):
 
@@ -362,5 +373,5 @@ To talk directly over local Bluetooth without TCP `:5026`, connect with Python `
 | `<!> Exiting.. Transfer failed: info:01, host status:07` / `**** interrupted ****` during `reset` | `br35loader.bin` resets the SoC immediately on `RUN_APP` (`0xFC0C`) and drops USB before sending the SCSI CSW (`DID_ERROR 0x07`) | Benign when preceded by `[t3_backup] VERIFIED` or `[t3_flash] VERIFIED OK`; confirm the meter reboots normally. |
 | Two manual flash dumps taken across a reboot have different SHA-256 hashes | Stock `V2.0.4` firmware appends FlashDB/VM NVRAM records in `>= 0x138000` on every boot (`0x000000..0x137FFF` is unchanged) | Always use `scripts/t3_backup.py --count 2`, which captures all verification passes inside one halted UBOOT session before resetting. |
 | Gateway log shows `UUID absent (GATT cache?)` | BlueZ cached pre-upgrade GATT table | Run `bluetoothctl remove <T3_BLE_MAC>` and restart `t3-ble-gateway.service`. |
-| Healthcheck restarts gateway every 60 s | Normal when the T3 is powered off or out of BLE range | Power on the T3; once reachable, `*IDN?` succeeds and restarts stop. |
+| TCP query returns `BLE not connected` | T3 is powered off or out of BLE range (gateway stands by quietly with zero restarts or error logs; `t3-scpi-healthcheck.py` treats standby as healthy `exit 0`) | Power on the T3; the gateway reconnects automatically and logs a single `BLE connected` event. |
 | TCP client receives `Port already in use` | Another client (or script) holds `:5026` open | Close the other connection or wait `60 s` (`client_timeout_sec`) for idle disconnect. |

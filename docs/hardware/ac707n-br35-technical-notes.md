@@ -1,6 +1,6 @@
 # ATORCH T3 (JieLi AC707N / BR35) — Consolidated MCU & Hardware Technical Reference
 
-**Last Updated:** 2026-12-21  
+**Last Updated:** 2026-12-22  
 **Firmware Baseline:** `v0.5.3` (`0.5.3-scpi`, `ate-atorch-t3-open`)  
 **Upstream SDK:** JieLi `e_badge_707_sdk_200` (pinned commit `d0167685d032`), `vendor/open-atorch-t3/` (`b60c326`)
 
@@ -24,20 +24,59 @@ This document consolidates all verified **AC707N / BR35** silicon, peripheral, c
 
 ## 2. SPI NOR Flash Layout & Slot Packing
 
-The 2 MiB SPI NOR flash (`0x000000..0x1FFFFF`) is partitioned as follows:
+The `2 MiB` Puya `P25Q16H` SPI0 NOR flash (`0x000000..0x1FFFFF`, JEDEC `0x856015`, `512 × 4 KiB` erase sectors) uses JieLi's `SDFILE` partition structure. Decoded and CRC-16 verified across two independent retail units (`V2.0.4` stock backups) and `e_badge_707_sdk_200` (`d0167685d032`):
 
-| Address Range | Size | Contents & Safety Rule |
+### 2.1 Complete `0x000000..0x1FFFFF` `SDFILE` Partition Map
+
+#### Zone 1 — Root Directory & Boot Region (`0x000000..0x004FFF`, `20 KiB` = `5` sectors, LFSR key `0xFFFF`, identical across units)
+
+| Byte Range | Size | `SDFILE` Entry | Contents & Hardware Role |
+|---|---:|---|---|
+| `0x000000..0x00001F` | `32 B` | `root[0]` | Flash header (`AC707N`, ver `0.01`, `len=0x1FF000`, `hcrc=0x4B0B`). |
+| `0x000020..0x0000BF` | `160 B` | `root[1..5]` | Five 32-byte `SDFILE` root directory descriptors. |
+| `0x0000C0..0x0046AF` | `17,904 B` (`0x45F0`) | `root[1]` `uboot.boot` | Stage-1 bootloader (`dcrc=0x75A6`): configures 4-wire DTR SPI0, validates `0x005000` `dcrc0`/`dcrc1`, implements USB `BR35UBOOT1.00` (`/dev/sg*`), and jumps to XIP `0x0C000100`. |
+| `0x0046B0..0x004736` | `135 B` (`0x0087`) | `root[2]` `isd_config.ini` | Plain TLV boot config (`dcrc=0x1D7D`): `SPI=4_3_1_0`, `NORFLASH_DTR_EN=1`, `NORFLASH_WPS_EN=0`, `RESET=PB07_08_0` (`8 s` active-low hardware reset on Right button `PB07`), `SD_LATCH_IO`. |
+| `0x004737..0x004836` | `256 B` (`0x0100`) | `root[5]` `otp_cfg` | `75 B` active trim/OTP data (`0x004737..0x004781`) + `181 B` `0xFF`. |
+| `0x004837..0x004FFF` | `1,993 B` | *(tail)* | Unreferenced `0xFF` tail sharing `4 KiB` erase sector `0x004000..0x004FFF` with the end of `uboot.boot`, `isd_config.ini`, and `otp_cfg` — **never erase or modify `< 0x005000`**. |
+
+#### Zone 2 — Application Slot (`0x005000..0x137FFF`, `0x133000` = `1,228 KiB` / `1,257,472 B` = `307` sectors, LFSR key `0x8D07 ^ (rel >> 2)`)
+
+| Byte Range | Size | `SDFILE` Entry | Contents & Packing Details |
+|---|---:|---|---|
+| `0x005000..0x0050FF` | `256 B` (`0x0100`) | `app_area_head` (`root[3]`) | 8-slot `SDFILE` directory (`dcrc0` in `entry[0]`): `entry[0]` `app_area_head` (`0x0C000100`), `entry[1]` `app.bin` (`dcrc1`), `entry[2]` `VM` (`0x138000..0x1F1FFF`), `entry[3]` `PRCT` (`0x000000..0x138000`), `entry[4]` `BTIF` (`0x1F2000`), `entry[5]` `EXIF` (`0x1F3000`). Note `dcrc0` and `dcrc1` cover strictly `0x005000 .. (0x005100 + len(app.bin))`. |
+| `0x005100..0x0FFFFF` *(at `v0.5.3`)* | `1,028,096 B` (`0xFB000` padded with header) | `app.bin` + OEM `res` | Compiled `app.bin` (`970,336 B` / `0xECE60` at `v0.5.3`) + `54,048 B` (`0xD320`) OEM `res` directory (`EXT_RESERVED`, `DATA` pointer → `0x1F4000` `len=0x00A000`, `tone_en` `19,024 B` `.wtg`/`.sin` voice prompts, `cfg_tool.bin`, `p11_code.bin`, `config.dat`). |
+| `0x100000..0x137FFF` *(at `v0.5.3`)* | `229,376 B` (`224.0 KiB`, `56` sectors) | *(free headroom)* | Unused `0xFF` slot tail (`v0.5.3` uses **`81.8%`** padded / `1,024,640 B` **`81.5%`** unpadded of `0x133000`; historical `v0.5.2`: `app.bin = 967,008 B`, slot `1,024,000 B` / `81.4%`; `v0.5.1`: Release `995,328 B` / `79.2%`, DIAGS `1,011,712 B` / `80.5%`). |
+
+- Slot flashing MUST go through `scripts/t3_flash_slot.py --slot <path>`, which enforces the `< 0x138000` upper bound and performs a full readback SHA-256 verification before resetting out of UBOOT.
+
+#### Zone 3 — Upper Data, NVRAM & Factory Region (`0x138000..0x1FFFFF`, `800 KiB` = `200` sectors)
+
+| Byte Range | Size (`4 KiB` Sectors) | `SDFILE` Entry | Contents & Stock Occupancy |
+|---|---:|---|---|
+| `0x138000..0x1F1FFF` | `744 KiB` (`186`, `len=0x0BA000`) | `app_area_head[2]` `VM` | JieLi `syscfg` / `vm.a` wear-leveled NVRAM (`5A 5A 5A FF` header at `0x138000` with `~250 B` active; `185` sectors `0x139000..0x1F1FFF` = `740 KiB` are `100%` `0xFF` on stock backups). SDK minimum `CONFIG_VM_LEAST_SIZE = 40 KiB`; user IDs `CFG_USER_DEFINE_BEGIN..END = 1..49`. |
+| `0x1F2000..0x1F2FFF` | `4 KiB` (`1`) | `app_area_head[4]` `BTIF` | Bluetooth interface config sector (`100%` `0xFF` on both audited units). |
+| `0x1F3000..0x1F3FFF` | `4 KiB` (`1`) | `app_area_head[5]` `EXIF` | JieLi RCSP single-bank OTA handoff/scratch metadata sector (`100%` `0xFF` on both units). |
+| `0x1F4000..0x1FDFFF` | `40 KiB` (`10`, `len=0x00A000`) | `res[1]` `DATA` | **ATORCH OEM FlashDB (`FDB0` / `KV00`):** holds per-unit factory `INA226` calibration (`550c00000001`: `v_gain`, `i_gain`, `v_offset`, `i_zero`) and stock accumulators. Strictly read-only in open firmware (`TCFG_DATA_STORAGE_FDB_ENABLE = DISABLE`). |
+| `0x1FE000..0x1FEFFF` | `4 KiB` (`1`) | *(unallocated)* | Unreferenced in `root`, `app_area_head`, and `res` (`100%` `0xFF` on both units; used only when `CONFIG_ANC_ENABLE=1` in `isd_config_rule.c` for earphone `ANCIF`/`ANCIF1`). |
+| `0x1FF000..0x1FFFFF` | `4 KiB` (`1`) | `root[4]` `key_mac` | Unique factory MAC sector: **`8` active bytes at `0x1FFF40..0x1FFF47`** (6-byte little-endian MAC + 2-byte CRC-16; remaining `4,088 B` = `0xFF`). **Never erase or overwrite.** |
+
+### 2.2 Programmatic Write vs. Erase Granularity (`P25Q16H` / `tzflash_api.h` / `jluboottool.py`)
+
+| Operation | Minimum Granularity | Mechanism & Verified Constraints |
 |---|---:|---|
-| `0x000000..0x004FFF` | `20 KiB` | OEM bootloader + flash directory header — **do not erase/overwrite**. |
-| `0x005000..0x137FFF` | `0x133000` (`1,257,472 B`) | **Firmware Slot:** packed image containing our compiled `app.bin` + OEM `res` (`54,048 B`, `0xd320`) + dual CRCs (`dcrc0`, `dcrc1`). |
-| `0x138000..0x1FFFFF` | `800 KiB` | **VM / Calibration / BT MAC / OEM NVRAM boundary — NEVER write `>= 0x138000`!** |
+| **In-firmware write (`1 → 0` into `0xFF`)** | **`1 byte`** *(down to `1-bit` `1 → 0`, `FDB_WRITE_GRAN = 1`)* | `tzflash_write(buf, len, offset)` (`tzflash_api.h`, `inside_norflash.c`): issues `P25Q16H` Page Program (`0x02`/`0x32`, `1..256 B`), auto-splitting across `256 B` page boundaries under the SDK's internal flash mutex and XIP suspend/lock. Requires task context (`!cpu_in_irq()` and `!cpu_irq_disabled()`). Enables append-only small records without erasing until a sector fills. |
+| **Standard erase (`0 → 1` → `0xFF`)** | **`4,096 B` (`4 KiB`, `0x1000`-aligned)** | In-firmware: `tzflash_ioctl(IOCTL_ERASE_SECTOR, addr)` (`0x20`, paired with `ble_busy_wait_idle()`; `64 KiB` block erase `IOCTL_ERASE_BLOCK` `0xD8` also available). Over USB UBOOT (`jluboottool.py`): `ERASE_FLASH_SECTOR` (`0xFB01`, `4 KiB`) and `ERASE_FLASH_BLOCK` (`0xFB00`, `64 KiB`). |
+| **Hardware `256 B` page erase (`0x81`)** | `256 B` *(`0x100`-aligned, **unverified in `cpu.a`**)* | Supported in silicon by Puya `P25Q16H` (`Page Erase 0x81`) and defined in `inside_norflash.c` (`IOCTL_ERASE_PAGE = 204`), but **assumed/unverified in prebuilt `cpu.a`** until tested on live silicon. Design all firmware storage around standard `4 KiB` sector erases + `1 B` append writes. |
 
-- Flashing MUST go through `scripts/t3_flash_slot.py --slot <path>`, which enforces the `< 0x138000` upper bound and performs a full readback SHA-256 verification before resetting out of UBOOT.
-- At `v0.5.3` (single unified build `0.5.3-scpi`):
-  - **Unified (`0.5.3-scpi`):** `app.bin = 970,336 B` (`0xece60`), packed slot = `1,028,096 B` (`0xfb000`, **`81.8%`** of `0x133000`; `1,024,640 B` / **`81.5%`** unpadded payload, `224.0 KiB` free slot headroom).
-  - *(Historical baselines: `v0.5.2` unified `app.bin = 967,008 B` / slot `1,024,000 B` (`81.4%`); `v0.5.1` Release `app.bin = 938,496 B` / slot `995,328 B` (`79.2%`), DIAGS `app.bin = 953,536 B` / slot `1,011,712 B` (`80.5%`).)*
+### 2.3 Open-Firmware Flash Utilization & Stock-Restorability Policy
 
-### 2.1 UBOOT Backup & Reset Tooling Findings
+- **Through `v0.5.3`:** Open firmware flashes strictly `< 0x138000` (`0x005000..0x137FFF`), while `btstack`/`VM` uses JieLi's existing `VM` descriptor at `0x138000`.
+- **Planned `v0.6+` upper-flash partitioning:** Future releases may shrink `VM` (`app_area_head[2]`) to `64 KiB` (`0x138000..0x147FFF`) and utilize the freed `0x148000..0x1F3FFF` sectors and unallocated `0x1FE000..0x1FEFFF` sector for on-device calibration (`T3C1`), LittleFS logging, and OTA staging — while keeping **`< 0x005000` (`uboot.boot` / `isd_config.ini` / `otp_cfg`)**, **`0x1F4000..0x1FDFFF` (`DATA` OEM `KV00` factory `INA226` calibration)**, and **`0x1FF000..0x1FFFFF` (`key_mac`)** permanently protected.
+- **Two mandatory invariants for any flash layout change:**
+  1. Every user captures a verified **2-pass full `2 MiB` (`0x000000..0x1FFFFF`) backup** inside one halted UBOOT session before flashing; and
+  2. Every region modified by open firmware (`0x005000..0x1FEFFF`) is documented and restorable from **that exact physical unit's** backup so stock `V2.0.4` behavior and factory calibration can always be restored 100% intact.
+
+### 2.4 UBOOT Backup & Reset Tooling Findings
 
 Two BR35 / stock-firmware behaviors affect host backup and flashing tools:
 

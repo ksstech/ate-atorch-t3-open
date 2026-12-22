@@ -15,6 +15,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - **Zero-Error Disconnected Bench Standby & Single-Line `[Dis]Connect` Transition Logging (`gateway/pi/t3-ble-gateway.py`, `gateway/pi/t3-scpi-healthcheck.py`):**
   - Eliminated repeated `WARNING` / `ERROR` log spam and 60 s daemon restart thrash when bench T3 meters are powered off: `t3-ble-gateway.py` now logs one startup standby `INFO` line, emits zero warnings/errors during disconnected BLE polls or TCP standby queries (`BLE not connected\r\n`), jitters BLE reconnect intervals across instances, and logs strictly one `WARNING` transition message on each BLE connect or disconnect event; `t3-scpi-healthcheck.py` treats `BLE not connected` as healthy daemon standby (`exit 0`) unless `--require-ble` is passed.
+- **Complete `0x000000..0x1FFFFF` `SDFILE` Flash Map, Stock-Restore Regions & `v0.6+` Roadmap (`docs/hardware/ac707n-br35-technical-notes.md`, `docs/INSTALL.md`, `docs/TODO.md`):**
+  - Documented the byte-verified `2 MiB` Puya `P25Q16H` `SDFILE` partition table (`root`, `app_area_head`, `res`, `VM`, `BTIF`, `EXIF`, `DATA` `KV00`, unallocated `0x1FE000`, and `0x1FFF40..0x1FFF47` `key_mac`), programmatic `1 B` write vs. `4 KiB` erase granularity (`tzflash_write` / `IOCTL_ERASE_SECTOR`), region-by-region UBOOT stock-restore rules and quiet-standby troubleshooting in `docs/INSTALL.md` §10.1 / §13, and the `v0.6+` storage, calibration, OTA, `0xFFE0` removal, `ksstech/help`, and `littlefs` roadmap in `docs/TODO.md`.
 
 ---
 
