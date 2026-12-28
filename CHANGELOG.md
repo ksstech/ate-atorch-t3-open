@@ -17,6 +17,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Added `SYSTem:REBoot` (`DIAG_CMD_REBOOT = 28`, gated by `SYST:DIAG ON` or local `OTA ARM`) to flush LittleFS, stop capture/mic, cleanly disconnect BLE (`t3_ble_scpi_quiesce_disconnect()`), and execute `p33_soft_reset()`.
   - Added retained `RAM0` (`0x136600`) OTA stage/error tracking (`ota_status`, `ota_detail`) and read-only BLE queries `DIAGnostic:OTA:LAST?` and `DIAGnostic:CRASh?`, plus gated `DIAGnostic:CRASh:CLEar` (`DIAG_CMD_CRASH_CLEAR = 29`) and `SR3` (`0x15`) in `DIAGnostic:OTA:SPIProbe?`.
 
+### Fixed
+- **OTA Commit Screen `dbi_spi.c:726` LCD Bounds Assert (`firmware/ui/t3_ui_minimal.c`):**
+  - Clamped the `s_ota_committing_ui` bottom-fill loop (`y = 132..DISP_H` step `22`) so the final strip (`y = 220`) uses `h = 20` instead of `22` (`yend = 241 >= lcd_height 240`, which tripped SDK `dbi_spi.c:726 ASSERT-FAILD: yend < __this->lcd_height` and triggered a watchdog reset before `t3_bsp_ota_commit_enter()` could run), and added defensive `DISP_W`/`DISP_H` bounds clamping in `flush_rect_packed()`.
+
 ### Changed
 - **BLE OTA-While-In-Use Reliability (`vendor/open-atorch-t3/src/t3_bsp.c`, `firmware/core/t3_ota.{h,c}`, `scripts/t3_ota_push.py`):**
   - `t3_bsp_ota_commit_enter()` now runs `t3_ble_scpi_quiesce_disconnect(300)` and `ble_busy_wait_idle(0)` in XIP before entering `AT(.volatile_ram_code)` `ota_commit_ram_enter()`, and `t3_bsp_ota_spiprobe()` calls `ble_busy_wait_idle(0)` before probing `SPI0`.

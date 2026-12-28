@@ -587,7 +587,9 @@ static void strip_draw_str_med(int x, int y, int strip_h, const char *s, u16 fg)
 
 static void flush_rect_packed(int x, int y, int w, int h)
 {
-    if (!s_lcd || w <= 0 || h <= 0) return;
+    if (!s_lcd || w <= 0 || h <= 0 || x < 0 || y < 0 || x >= DISP_W || y >= DISP_H) return;
+    if (x + w > DISP_W) w = DISP_W - x;
+    if (y + h > DISP_H) h = DISP_H - y;
     int dst_x = x, dst_y = y;
     if (s_flip_180) {
         int n = w * h;
@@ -3958,8 +3960,9 @@ static void ui_task(void *priv)
                 strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
                 flush_strip(110, 22);
                 for (int y = 132; y < DISP_H; y += 22) {
-                    strip_clear(bg, 22);
-                    flush_strip(y, 22);
+                    int h = (DISP_H - y < 22) ? (DISP_H - y) : 22;
+                    strip_clear(bg, h);
+                    flush_strip(y, h);
                 }
                 s_ota_painted_once = 1U;
                 s_ota_painted_ack = 1U;
