@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **VirtualHere USB Claiming, Coexistence & Remote-Access Security Documentation (`docs/scpi/pi-gateway.md` §8, `docs/INSTALL.md` §13, `docs/TODO.md`):**
+  - Documented how `vhusbd` (`:7575`) claims ATORCH T3 USB identities (`0483:5750`, `0483:5b50`, `4c4a:2942`) via `usbfs`, why local Pi flashing (`EBUSY` / missing `/dev/sg*`), remote `--vh-port` APP → UBOOT re-enumeration, multi-T3 `usb.core.find()` ambiguity, and non-isolated `[HID]` ground loops occur.
+  - Compared four coexistence options (`IgnoredDevices` exclusion, client `Auto-Use` off, remote Linux `--vh-port`, and wireless BLE SCPI OTA), analyzed WireGuard VPN vs. WAN firewall port-NAT security risks for `:7575` and SCPI ports (`:5026`+), and added a medium-priority hardening item (including multi-T3 `--bus`/`--address` targeting) to `docs/TODO.md`.
+
 ---
 
 ## [0.6.1] — 2026-12-28

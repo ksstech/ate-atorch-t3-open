@@ -131,3 +131,70 @@ sudo -u <GW_USER> /opt/t3-songid-venv/bin/python gateway/pi/t3-song-id.py --help
 - By default, `t3-ble-gateway.conf` binds `bind_host = 0.0.0.0` on TCP `:5026` so any LAN host can query the T3.
 - On shared or untrusted networks, set `bind_host = <lan-ip>` in `/etc/t3-ble-gateway.conf` or restrict TCP `:5026` with `ufw` / `nftables` to trusted ATE hosts only.
 - BLE NUS uses unauthenticated connections by design for headless reconnect; deploy only in trusted lab RF environments.
+
+---
+
+## 8. VirtualHere (`vhusbd`) USB Claiming, Coexistence Options & Remote-Access Security
+
+When the Raspberry Pi (or Linux gateway host) also runs **VirtualHere Server** (`vhusbd`, TCP `:7575`) to share bench USB instruments over the network, VirtualHere and the ATORCH T3 USB tooling interact directly at the kernel driver layer.
+
+### 8.1 How VirtualHere Claims the ATORCH T3
+
+An ATORCH T3 connected via its side **`[HID]`** USB-C port presents three distinct USB identities across its lifecycle:
+
+| Mode | `VID:PID` | USB Class / Linux Driver | Purpose |
+|---|---|---|---|
+| Stock `V2.0.4` APP / `V1.0.1` HID-IAP | `0483:5750` | HID (`usbhid`) | Stock firmware (`mfr='APP'`) or 2-button HID-IAP recovery (`mfr='IAP'`) |
+| Open SCPI Firmware (`v0.5.x` / `v0.6.x`) | `0483:5b50` | HID (`usbhid`) | Running open firmware (`t3_uboot_probe.py` EP0 `0x00FC` hook) |
+| JieLi BR35 UBOOT Bootloader | `4c4a:2942` | Mass Storage (`usb-storage` + `/dev/sg*`) | Flash backup, slot flashing, and stock restore (`jluboottool.py`) |
+
+By default, `vhusbd` listens on `0.0.0.0:7575` and advertises **every** USB device on the host unless excluded in `config.ini` (`IgnoredDevices`). Whenever a remote VirtualHere client issues `USE` — or has **Auto-Use Device** / **Auto-Use Hub** enabled — `vhusbd` detaches the host kernel driver (`usbhid` or `usb-storage`) and claims the interface via **`usbfs`**.
+
+This causes four operational failure modes if left unconfigured:
+1. **Local Pi flashing fails (`EBUSY` / missing `/dev/sg*`):** While `vhusbd` holds `usbfs` for a remote client, local scripts (`t3_uboot_probe.py`, `t3_backup.py`, `t3_flash_slot.py`, `t3_restore_stock.py`) cannot claim the interface (`USBError: Resource busy`), and `usb-storage` cannot bind `/dev/sg*` in `BR35UBOOT1.00`.
+2. **Remote `--vh-port` flashing re-enumeration race & Linux-only limit:** Passing `--vh-port <hub.port>` to `t3_backup.py` / `t3_flash_slot.py` / `t3_restore_stock.py` triggers an APP (`0483:5750` or `0483:5b50`) → `BR35UBOOT1.00` (`4c4a:2942`) USB disconnect and class change, then loops `vhclientx86_64 -t USE,<vh-port>` until `/dev/sg*` appears. This requires a Linux VirtualHere client (macOS and Windows lack Linux `/dev/sg*`) and carries higher mid-write USB drop risk over TCP than local flashing on the Pi.
+3. **Multi-T3 `usb.core.find()` ambiguity:** When two or more T3 meters are attached to the same host (`0483:5b50`), `t3_uboot_probe.py` currently selects the first matching `usb.core.find()` device and has no `--bus` / `--address` / `--usb-path` filter, risking rebooting the wrong meter into UBOOT.
+4. **Non-isolated `[HID]` ground-loop & live-rail constraint:** Leaving side `[HID]` plugged into a non-isolated host USB port ties the T3 ground reference to the Pi while measuring a live rail. Use a USB isolator on `[HID]` when permanent USB attachment is required, or keep `[HID]` unplugged and use wireless BLE SCPI OTA (`v0.6.1+`).
+
+### 8.2 Coexistence & Configuration Options
+
+| Option | Summary | Pros | Cons / Caveats |
+|---|---|---|---|
+| **Option 1 — `IgnoredDevices` in VirtualHere `config.ini` *(Recommended for bench Pi)*** | Exclude all three T3 `VID:PID` pairs (`0483/5750,0483/5b50,4c4a/2942`) on the VH server | T3 always stays on local Pi `usbhid` / `/dev/sg*`; other VH USB devices remain shared; local SSH flashing works cleanly | Remote workstations cannot claim T3 raw USB via VH (use `:5026`+ SCPI & BLE OTA instead) |
+| **Option 2 — Client `Auto-Use` Off / Per-Port Ignore** | Keep T3 visible in VH, disable `Auto-Use` on all clients | Allows ad-hoc manual `USE` from a Linux VH client | Fragile — any client with `Auto-Use Hub/Device` re-claims `usbfs` and blocks local Pi tools |
+| **Option 3 — Remote Linux Client via `--vh-port`** | Keep T3 in VH and flash from a remote Linux host via `vhclientx86_64` | No SSH session to Pi needed for flashing | Linux-only; higher latency/drop risk across APP → UBOOT re-enumeration |
+| **Option 4 — Wireless BLE SCPI OTA (`v0.6.1+`) *(Recommended for routine updates)*** | Flash via `scripts/t3_ota_push.py` over BLE / `:5026`+ without `[HID]` attached | Zero VH claiming, zero ground loop, zero load interruption on live DUTs | Requires `v0.6.0+` already installed; initial stock backup and brick recovery still need `[HID]` USB |
+
+#### Option 1 Configuration (`/usr/local/etc/virtualhere/config.ini`)
+
+Append the three ATORCH T3 `VID/PID` entries to `IgnoredDevices` in `config.ini` (comma-separated, preserving any existing devices) and restart `virtualhere.service`:
+
+```ini
+# Preserve existing ignored devices and add ATORCH T3 (APP/IAP, open-fw, BR35UBOOT)
+IgnoredDevices=<existing_vid/pid,...>,0483/5750,0483/5b50,4c4a/2942
+```
+
+```bash
+sudo systemctl restart virtualhere.service
+lsusb -t   # Verify T3 shows Driver=usbhid (not Driver=usbfs)
+```
+
+*(Other instruments on the same Raspberry Pi remain unaffected in VirtualHere.)*
+
+### 8.3 Remote-Access Security Concerns (WireGuard vs. Firewall Port-NAT)
+
+Both **VirtualHere (`:7575`)** and the **SCPI TCP gateways (`:5026`+)** are **plaintext, unauthenticated LAN protocols** by default. Exposing either service through a WAN firewall port-forward (DNAT) creates severe compromise and physical bench hazards:
+
+| Exposed Port / Service | Default Auth & Encryption | Impact if Port-Forwarded (NAT) to Public Internet |
+|---|---|---|
+| **VirtualHere Server (`:7575`)** *(and `EasyFind` cloud relay if enabled)* | None (`0.0.0.0:7575`, plaintext) | Full remote raw USB host control: an attacker can send EP0 `0x00FC` to reboot any attached T3 into `BR35UBOOT1.00`, read the full 2 MiB flash (including unique `key_mac` and factory `INA226` calibration), flash arbitrary firmware, or take over every other USB programmer/serial/hub device on the bench Pi. |
+| **T3 SCPI Gateway (`:5026` / `:5027` / `:5028`)** *(and sibling bench PSU/load SCPI ports)* | None (`bind_host = 0.0.0.0`, plaintext) | Arbitrary remote SCPI control: enable `SYST:DIAG ON`, push unsigned/malicious firmware via `SYST:OTA:*`, trigger `SYST:REBoot`, format LittleFS (`MMEM:FORM`), alter `CAL:*` or `BLE:ACL`, lock out the local touchscreen (`SYST:LOCK ON`), and — on sibling PSU/electronic-load ports — change output voltages/currents remotely. |
+
+> **Important:** `SYSTem:COMMunicate:BLE:ACL` (`firmware/core/t3_ble_acl.c`) restricts **Bluetooth LE centrals** connecting to the T3 radio; it does **not** authenticate TCP clients connecting to `t3-ble-gateway.py` on `:5026`+.
+
+#### Recommended Remote-Access Architecture
+1. **Never port-forward/DNAT `:7575` or SCPI ports (`:5025..:5028`) to the public Internet**, and disable VirtualHere `EasyFind` if remote cloud relay is not strictly required.
+2. **Terminate remote access at a WireGuard VPN (or hardened SSH bastion):**
+   - With **WireGuard**, remote clients reach the Pi gateway cleanly using **Option 1 (`IgnoredDevices`) + Option 4 (`t3_ota_push.py` over `:5026`+)** with zero raw USB exposure and zero firmware-flash drop risk.
+   - Restrict `:7575` and SCPI TCP ports on the Pi host firewall (`ufw` / `nftables`) strictly to trusted LAN and WireGuard subnets (or set `bind_host` to the LAN/WireGuard IP in `/etc/t3-ble-gateway.conf`).
+3. **If VirtualHere must ever cross an untrusted link:** Enable VirtualHere TLS (`SSLPort`) and `ServerAuthorization` in `config.ini` in addition to VPN + source-IP firewalling.
