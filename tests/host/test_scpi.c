@@ -7414,6 +7414,42 @@ int main(int argc, char **argv)
         g_pass += 4;
     }
 
+    /* 46. Current-flow arrow direction (dead-band aligned, 4-way rotation) & PAGE_ATT 3D IN edge */
+    {
+        int8_t fwd = 99;
+        /* Invalid INA or dead-band zero -> idle (-1), fwd=0 across all rotations */
+        const uint16_t rots[4] = { 0U, 90U, 180U, 270U };
+        for (int i = 0; i < 4; i++) {
+            assert(t3_meas_curr_arrow_deg(0U, 500000, rots[i], &fwd) == -1 && fwd == 0);
+            assert(t3_meas_curr_arrow_deg(1U, 0, rots[i], &fwd) == -1 && fwd == 0);
+        }
+
+        /* +A (Bottom/female IN -> Top/male OUT): UP(0)@0, LEFT(270)@90, DOWN(180)@180, RIGHT(90)@270 */
+        const int exp_fwd_dir[4] = { 0, 270, 180, 90 };
+        const int exp_rev_dir[4] = { 180, 90, 0, 270 };
+        for (int i = 0; i < 4; i++) {
+            assert(t3_meas_curr_arrow_deg(1U, 1, rots[i], &fwd) == exp_fwd_dir[i] && fwd == 1);
+            assert(t3_meas_curr_arrow_deg(1U, 1250000, rots[i], &fwd) == exp_fwd_dir[i] && fwd == 1);
+            assert(t3_meas_curr_arrow_deg(1U, -1, rots[i], &fwd) == exp_rev_dir[i] && fwd == -1);
+            assert(t3_meas_curr_arrow_deg(1U, -500000, rots[i], &fwd) == exp_rev_dir[i] && fwd == -1);
+        }
+
+        /* PAGE_ATT 3D box IN edge (Bottom/female) across 0/90/180/270 deg */
+        const uint8_t exp_ea[4] = { 2U, 1U, 0U, 3U };
+        const uint8_t exp_eb[4] = { 3U, 2U, 1U, 0U };
+        for (int i = 0; i < 4; i++) {
+            t3_att_state_t st;
+            t3_att_box3d_t box;
+            t3_att_init(&st);
+            t3_att_update(&st, 0, 0, 1000, rots[i], 40U, 1U);
+            t3_att_project_box3d(&st, 120, 90, &box);
+            assert(box.in_edge_a == exp_ea[i] && box.in_edge_b == exp_eb[i]);
+            assert(box.in_lbl_x >= 0 && box.in_lbl_x <= 240);
+            assert(box.in_lbl_y >= 25 && box.in_lbl_y <= 171);
+        }
+        g_pass += 2;
+    }
+
     printf("[test_scpi] PASS: %d assertions passed.\n", g_pass);
     return 0;
 }

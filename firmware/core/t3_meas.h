@@ -748,6 +748,23 @@ static inline int32_t t3_curr_db_apply(t3_curr_db_t *db, int32_t i_ua)
     return i_ua;
 }
 
+/* Compute top-bar current-flow arrow screen direction (0=UP, 90=RIGHT, 180=DOWN, 270=LEFT,
+ * or -1 when idle/invalid). Dead-band-gated ibus_ua == 0 aligns idle state to DEADband.
+ * +A = Bottom (female, IN) -> Top (male, OUT) = UP (0 deg) at rot_deg = 0.
+ * CW display rotation moves physical port vectors CCW on screen: (base + 360 - rot) % 360. */
+static inline int t3_meas_curr_arrow_deg(uint8_t ina_valid, int32_t ibus_ua,
+                                         uint16_t rot_deg, int8_t *out_fwd)
+{
+    if (!ina_valid || ibus_ua == 0) {
+        if (out_fwd) *out_fwd = 0;
+        return -1;
+    }
+    uint16_t base = (ibus_ua > 0) ? 0U : 180U;
+    if (out_fwd) *out_fwd = (ibus_ua > 0) ? 1 : -1;
+    uint16_t rot = (uint16_t)(rot_deg % 360U);
+    return (int)((base + 360U - rot) % 360U);
+}
+
 /* P3 / D7: Gated-absolute Ah/Wh/active_time_ms integrator using measured dt_us
  * with exact microsecond remainder carry (eliminates truncation bias at 10..500 Hz). */
 typedef struct {

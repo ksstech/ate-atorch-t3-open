@@ -16,7 +16,7 @@ This guide describes every on-device screen, touch gesture, footer bar, and phys
 ### Touch Gestures
 - **Horizontal swipe left / right (`> 40 px`):** Cycle forward / backward through the screen ring.
 - **Footer bar (`y >= 214`, 3 equal zones):** Context-sensitive actions listed under each screen below.
-- **Top bar:** Shows page title, orientation-aware **4-way current-flow arrow** (green = forward `Top USB-C IN → Bottom USB-C OUT`, amber = reverse, grey `|` = `< 1 mA`), amber **`DG`** pill when runtime diagnostics are unlocked (`SYSTem:DIAGnostic ON`), **red lock dot** when local touch/buttons are locked (`SYSTem:LOCK ON` or active remote bench/capture operation), red **`REC`** badge during audio capture, and **`BLE:RDY`** / **`BLE:ADV`** / **`BLE:CON`** status.
+- **Top bar:** Shows page title, orientation-aware **4-way current-flow arrow** (green = forward `Bottom USB-C IN → Top USB-C OUT`, amber = reverse, grey `|` = dead-band zero), amber **`DG`** pill when runtime diagnostics are unlocked (`SYSTem:DIAGnostic ON`), **red lock dot** when local touch/buttons are locked (`SYSTem:LOCK ON` or active remote bench/capture operation), red **`REC`** badge during audio capture, and **`BLE:RDY`** / **`BLE:ADV`** / **`BLE:CON`** status.
 - **Auto-rotation (`0° / 90° / 180° / 270°`):** Controlled by `SC7A20` gravity (`SETTINGS` → `ROTATION` or `DISPlay:ROTation`). Touch coordinates remap automatically. On **`PAGE_ATT`**, auto-rotation locks while viewing and restores on exit.
 
 ---
@@ -28,7 +28,7 @@ This guide describes every on-device screen, touch gesture, footer bar, and phys
 Tap anywhere in the `HOME` card area (`y = 22..213`) or send `DISPlay:HOME[:LAYout] <HERO|MINMax|1|0>` to toggle between the two live meter layouts (preserved across `*RST`):
 
 - **`HERO` layout (boot default, `HOME=1`):**
-  - Three `36 px` color-coded rows (**Yellow** voltage `V`, **Cyan** signed current `A` where `+` = Top IN → Bottom OUT, **Green** power `W`, unit letters omitted for maximum digit size):
+  - Three `36 px` color-coded rows (**Yellow** voltage `V`, **Cyan** signed current `A` where `+` = Bottom IN → Top OUT, **Green** power `W`, unit letters omitted for maximum digit size):
     - **Left:** Giant `4×4` (`20×28 px`) **6-character extra-decimal `NOW` readout** (`0.1 mV / 0.1 mA / 0.1 mW` resolution below `10`, e.g. `5.0032`, `0.5124`, `-0.512`).
     - **Right:** Stacked `2×2` (`10×14 px`) dimmed **6-character session `MAX`** (top) and **`MIN`** (bottom).
 - **`MINMAX` layout (`HOME=0`):**
@@ -195,10 +195,10 @@ Follow these guidelines for clean, accurate current and energy readings:
    - Normal operation uses BLE (direct or via the Raspberry Pi gateway) with no USB cable attached to the side `[HID]` port.
    - Keeping `[HID]` connected to a non-isolated host creates ground-loop return paths and injects USB activity noise (`-2.80` to `+7.66 mA` scatter at `AVG = 4`, and `~0.55 mAh/h` idle creep at `AVG = 16`). Use the `[HID]` port only for UBOOT backup and firmware flashing, or power it through a galvanic USB isolator.
    - **Automatic `[HID]` advisory popup:** When a USB data host enumerates on `[HID]` (`usb_otg_online(0) == SLAVE_MODE` at startup after `1.5 s` or on live plug-in with a `30 s` cooldown), the T3 displays a C2-safe 5-second advisory (`USB HID CONNECTED / SELF-DRAW / GND LOOP / USE ISOLATED SUPPLY / OR RUN CURR ZERO`, dismissible early by tap/swipe without affecting `DISPlay:TEXT?` `ACK`). *Hardware limitation:* because `TCFG_OTG_MODE = OTG_SLAVE_MODE` detects USB data-host enumeration (D+/D- bus reset/SOF) and the PCB has no dedicated `[HID]` VBUS-sense pin, a charger-only (data-less) power cable on `[HID]` does not trigger the popup.
-2. **Use the bottom USB-C port for the power supply during low-current work:**
+2. **Use the bottom USB-C port (female) for the power supply and top USB-C port (male) for the load:**
    - The T3 internal power regulator taps the bottom side of the `5 mΩ` shunt.
-   - **Top-port supply:** Meter self-draw (`~45–55 mA` at `5 V`) flows through the shunt. Always run **`ZERO`** (`SENSe:CURRent:ZERO`) after a 25-second warm-up at your operating voltage, and re-zero if the supply voltage or microphone/backlight state changes.
-   - **Bottom-port supply:** Meter self-draw bypasses the shunt completely (`+0.23 mA` raw idle, `0.00 mA` microphone leak, up to `20×` lower loaded noise, and `0.03%` accuracy at `1.0 A`). Current displays as negative (`-A`, amber arrow), while power (`W`), `Ah`, and `Wh` remain positive.
+   - **Bottom-port supply (recommended):** Meter self-draw bypasses the shunt completely (`+0.23 mA` raw idle, `0.00 mA` microphone leak, up to `20×` lower loaded noise, and `0.03%` accuracy at `1.0 A`). Current displays as positive (`+A`, green arrow).
+   - **Top-port supply:** Meter self-draw (`~45–55 mA` at `5 V`) flows through the shunt. Always run **`ZERO`** (`SENSe:CURRent:ZERO`) after a 25-second warm-up at your operating voltage, and re-zero if the supply voltage or microphone/backlight state changes. Current displays as negative (`-A`, amber arrow), while power (`W`), `Ah`, and `Wh` remain positive.
    - **USB-C PD chargers:** An intelligent USB-C PD charger connected directly to the T3 and a passive load keeps `VBUS = 0 V` because neither device provides a `5.1 kΩ` `CC` pull-down resistor (`Rd`). Connect a downstream PD sink or inline PD trigger (for example, a KM003C) to wake `VBUS`.
 3. **Adjust `INA226 AVG`, conversion time, dead-band, and sampling rate for your workload (`SETTINGS` → `INA226 AVG` or SCPI):**
    - **`AVG = 4` (default, `8.8 ms` / `113.6 Hz`):** Best for fast transient and peak capture (`I MAX` / `V MIN`). On standalone BLE benches with `[HID]` disconnected, bottom-port idle reads `0.00 mA` (`100%` exact zero) immediately from fresh boot (`s_i_zero_ua = 0`; raw OEM `v_offset` and `i_zero` are logged in `OEM_CAL` while `VBUS` uses `v_gain` only per D11) and top-port post-zero reads `<= 1.7 mA` peak (`89–98%` zero).

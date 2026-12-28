@@ -95,7 +95,7 @@
 
 ## 3. Measurement Commands (`MEASure` & `FETCh`)
 
-Sign convention: positive current (`+A`) = **Top USB-C (IN) → Bottom USB-C (OUT)**.  
+Sign convention: positive current (`+A`) = **Bottom USB-C (female, IN) → Top USB-C (male, OUT)** (native `INA226` polarity; `0.2.3..0.6.0` prior to 2026-12-28 used `Top → Bottom = +A`).  
 `MEAS:VOLT|CURR|POW|RES` (including `MIN`/`MAX`) and `FETCh?` return `-200` while the INA226 has no valid reading. Current below `1 mA` (after the zero offset) reads `0`.
 
 | Command | Units | Format | Notes |

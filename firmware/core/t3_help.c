@@ -55,7 +55,7 @@ static const char s_t3_help_html[] =
     "</section>"
     "<section id=\"meas\" data-title=\"MEASURE\">"
       "<h1>LIVE MEASUREMENTS</h1>"
-      "<p><b>+A</b> = Top IN &rarr; Bottom OUT</p>"
+      "<p><b>+A</b> = Bot IN &rarr; Top OUT</p>"
       "<p><code>FETCh?</code> V,A,W,Ah,Wh,D+,D-,C</p>"
       "<p><code>MEAS:VOLT?</code> <code>CURR?</code> <code>POW?</code> <code>RES?</code></p>"
       "<p><code>MEAS:VOLT:MIN?|MAX?</code> <code>CURR:MAX?</code></p>"

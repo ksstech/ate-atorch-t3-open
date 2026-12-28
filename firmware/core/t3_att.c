@@ -386,8 +386,8 @@ static void proj_pt(float x, float y, float z, int cx, int cy,
                     float cp, float sp, float cr, float sr,
                     int16_t *ox, int16_t *oy, float *oz_cam)
 {
-    /* Body coordinates: +x = screen RIGHT, +y = screen TOP (IN in 0 deg), +z = OUT of screen.
-     * Positive pitch raises +y (top/IN); positive roll lowers -x (left) / raises +x (right). */
+    /* Body coordinates: +x = screen RIGHT, +y = screen TOP (OUT in 0 deg), +z = OUT of screen.
+     * Positive pitch raises +y (top/OUT); positive roll lowers -x (left) / raises +x (right). */
     /* 1. Roll about Y axis: roll < 0 raises +x (right edge), roll > 0 lowers +x (right edge) */
     float x1 = x * cr + z * sr;
     float y1 = y;
@@ -485,13 +485,13 @@ void t3_att_project_box3d(const t3_att_state_t *st, int cx, int cy, t3_att_box3d
     int32_t e2y = (int32_t)out->vy[3] - (int32_t)out->vy[0];
     out->top_visible = ((e1x * e2y - e1y * e2x) > 0) ? 1U : 0U;
 
-    /* USB-IN edge on top face according to locked rotation (90 CW puts IN at LEFT, 270 at RIGHT) */
+    /* USB-IN edge (bottom/female) on top face according to locked rotation (90 CW puts IN at RIGHT, 270 at LEFT) */
     float lx = 0.0f, ly = 0.0f;
     switch (rot) {
-    case 90U:  out->in_edge_a = 3U; out->in_edge_b = 0U; lx = -hx - 9.0f; ly =  0.0f; break;
-    case 180U: out->in_edge_a = 2U; out->in_edge_b = 3U; lx =  0.0f;      ly = -hy - 9.0f; break;
-    case 270U: out->in_edge_a = 1U; out->in_edge_b = 2U; lx =  hx + 9.0f; ly =  0.0f; break;
-    default:   out->in_edge_a = 0U; out->in_edge_b = 1U; lx =  0.0f;      ly =  hy + 9.0f; break;
+    case 90U:  out->in_edge_a = 1U; out->in_edge_b = 2U; lx =  hx + 9.0f; ly =  0.0f; break;
+    case 180U: out->in_edge_a = 0U; out->in_edge_b = 1U; lx =  0.0f;      ly =  hy + 9.0f; break;
+    case 270U: out->in_edge_a = 3U; out->in_edge_b = 0U; lx = -hx - 9.0f; ly =  0.0f; break;
+    default:   out->in_edge_a = 2U; out->in_edge_b = 3U; lx =  0.0f;      ly = -hy - 9.0f; break;
     }
     proj_pt(lx, ly, hz, cx, cy, cp, sp, cr, sr, &out->in_lbl_x, &out->in_lbl_y, NULL);
 }

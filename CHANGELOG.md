@@ -8,6 +8,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **Native `INA226` Shunt Polarity (`Bottom/Female IN → Top/Male OUT = +A`), Dead-Band-Aligned Arrow & `PAGE_ATT` `IN`/`OUT` Swap (`firmware/core/t3_sampler.c`, `firmware/core/t3_meas.h`, `firmware/ui/t3_ui_minimal.c`, `firmware/core/t3_att.{h,c}`, `firmware/core/t3_help.c`, `tests/host/test_scpi.c`, `docs/`):**
+  - Removed the unary negation of `m.raw_shunt` in `firmware/core/t3_sampler.c` so normal charging/load flow from the self-draw-free **Bottom USB-C (female, `IN`) → Top USB-C (male, `OUT`)** reads positive **`+A`** (matching native `INA226` shunt polarity and preserving the 4th decimal digit in `HERO` 6-character layout).
+  - Extracted pure-C99 `t3_meas_curr_arrow_deg()` in `firmware/core/t3_meas.h` and updated `draw_top_bar_col()` / `ui_top_sig()` in `firmware/ui/t3_ui_minimal.c`:
+    - Aligns the idle grey bar strictly to the active hysteretic `SENSe:CURRent:DEADband` (`ibus_ua == 0`) instead of a hardcoded `±2 mA` threshold.
+    - Displays bright green forward (`Bottom → Top`, `UP` at `0°`) for `+A` and amber reverse (`Top → Bottom`, `DOWN` at `0°`) for `-A`.
+    - Fixed a pre-existing landscape rotation bug (`(base + 360U - rot_deg) % 360U` instead of `+ s_rot_active`) so the arrow points in the true physical port-to-port direction at `90°` (`LEFT` for `+A`) and `270°` (`RIGHT` for `+A`) as well as `0°`/`180°`.
+  - Swapped `PAGE_ATT` 2D reticle (`render_att_2d_reticle_strip()`) and 3D wireframe (`t3_att_project_box3d()`) `IN`/`OUT` labels so green `IN` marks the Bottom (female) port and cyan `OUT` marks the Top (male) port across all 4 rotations, and updated `t3_help.c`, `USER-GUIDE.md`, `command-reference.md`, `calibration.md`, and `ac707n-br35-technical-notes.md`.
 - **Mobile & Cross-Platform Companion Client Options (`docs/TODO.md`):**
   - Documented the deferred BLE NUS (`6E400001..0005`) mobile/web companion client options and iOS distribution constraints in `docs/TODO.md`: clarified why EU DMA and Japan MSCA alternative iOS distribution still require a paid `$99/€99/yr` Apple Developer Program membership for Apple Notarization, and recorded the three `$0/yr` paths (static GitHub Pages Web Bluetooth PWA for Android/Desktop Chrome + iOS Bluefy, `t3-ble-gateway` LAN HTTP/WebSocket Safari PWA, and open-source `CoreBluetooth` `.ipa` free Personal Team sideloading via SideStore / AltStore Classic) alongside marking the `1280×640` GitHub social preview banner complete.
 

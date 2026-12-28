@@ -730,21 +730,15 @@ static void draw_top_bar_col(const char *title, const char *badge,
         strip_draw_str_med(49, 6, H, badge, badge_fg);
     }
 
-    /* Center: physical USB-C port-to-port current direction arrow (±2 mA threshold).
-     * Sign convention (verified 2026-12-16): Top IN -> Bottom OUT = +A (DOWN in 0 deg).
-     * Rotates with active screen orientation so arrow always points along physical flow.
+    /* Center: physical USB-C port-to-port current direction arrow (aligned to DEADband).
+     * Sign convention: Bottom (female, IN) -> Top (male, OUT) = +A (UP in 0 deg).
+     * Rotates CCW with CW screen rotation so arrow always points along physical flow.
      */
-    int dir_deg = -1;
-    u16 arr_col = rgb565(90, 108, 128);
-    if (snap->ina_valid) {
-        if (snap->ibus_ua > 2000) {
-            dir_deg = (int)((180U + s_rot_active) % 360U); /* Top IN -> Bottom OUT */
-            arr_col = rgb565(56, 240, 120); /* bright green forward */
-        } else if (snap->ibus_ua < -2000) {
-            dir_deg = (int)((0U + s_rot_active) % 360U);   /* Bottom -> Top reverse */
-            arr_col = rgb565(255, 180, 40); /* amber reverse */
-        }
-    }
+    int8_t fwd = 0;
+    int dir_deg = t3_meas_curr_arrow_deg(snap->ina_valid, snap->ibus_ua, s_rot_active, &fwd);
+    u16 arr_col = (fwd > 0) ? rgb565(56, 240, 120) /* bright green forward */
+                : ((fwd < 0) ? rgb565(255, 180, 40) /* amber reverse */
+                             : rgb565(90, 108, 128));
     draw_current_arrow_4way(118, 10, H, dir_deg, arr_col);
 
     /* P4 / D12: compact filled red lock dot (r=4 px, 1 px dark border) at (135, 10)
@@ -806,8 +800,8 @@ static uint32_t ui_top_sig(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
 {
     uint32_t dir = 0U;
     if (snap->ina_valid) {
-        if (snap->ibus_ua > 2000)       dir = 1U;
-        else if (snap->ibus_ua < -2000) dir = 2U;
+        if (snap->ibus_ua > 0)       dir = 1U;
+        else if (snap->ibus_ua < 0)  dir = 2U;
     }
     uint32_t ble_st = ble->connected ? (ble->notify_en ? 2U : 1U) : 0U;
     uint32_t rec    = (t3_audio_cap_get_state() != (uint8_t)T3_AUD_STATE_IDLE) ? 1U : 0U;
@@ -1622,16 +1616,16 @@ static void render_att_2d_reticle_strip(int sy, int sh, const t3_att_state_t *at
         }
     }
 
-    /* Physical USB-IN (green) and USB-OUT (dim cyan) labels for locked rotation
-     * (rot 0: IN top / OUT bot; rot 90 CW: IN left / OUT right; rot 180: IN bot; rot 270: IN right) */
+    /* Physical USB-IN (green, bottom/female) and USB-OUT (dim cyan, top/male) labels
+     * (rot 0: OUT top / IN bot; rot 90 CW: OUT left / IN right; rot 180: IN top; rot 270: IN left) */
     if (s_att_ui.locked_rot == 90U || s_att_ui.locked_rot == 270U) {
         if (103 + 7 > sy && 103 < sy + sh) {
-            int in_l = (s_att_ui.locked_rot == 90U) ? 1 : 0;
+            int in_l = (s_att_ui.locked_rot == 270U) ? 1 : 0;
             strip_draw_str_w(in_l ? 3 : 145, 103 - sy, W, sh, "IN",  GRN, 1);
             strip_draw_str_w(in_l ? 140 : 2, 103 - sy, W, sh, "OUT", LBL, 1);
         }
     } else {
-        int in_top = (s_att_ui.locked_rot == 0U) ? 1 : 0;
+        int in_top = (s_att_ui.locked_rot == 180U) ? 1 : 0;
         if (32 + 10 > sy && 32 < sy + sh) {
             strip_draw_str_med_w(in_top ? 74 : 70, 32 - sy, W, sh, in_top ? "IN" : "OUT", in_top ? GRN : LBL);
         }

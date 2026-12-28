@@ -973,8 +973,8 @@ static void sampler_task(void *priv)
             }
             if (ina_rc == 0 && m.valid) {
                 int32_t v_uv = t3_meas_apply_vbus_uv(m.raw_bus, s_v_uv_per_lsb, s_v_offset_uv);
-                /* Negate INA226 raw_shunt so Top USB-C (IN) -> Bottom USB-C (OUT) is positive +A */
-                int32_t raw_i_ua = -(int32_t)((float)m.raw_shunt * s_i_ua_per_lsb);
+                /* Native INA226 raw_shunt: Bottom USB-C (female, IN) -> Top USB-C (male, OUT) is +A */
+                int32_t raw_i_ua = (int32_t)((float)m.raw_shunt * s_i_ua_per_lsb);
 
                 if (t3_curr_zero_step(&curr_zero, raw_i_ua, now_ms, &s_i_zero_ua)) {
                     uint64_t z_ts_ms = 0ULL;

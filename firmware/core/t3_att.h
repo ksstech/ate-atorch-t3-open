@@ -5,7 +5,7 @@
  *
  * Measured SC7A20 axis ground truth in rot = 0 deg (reaction to gravity, mg):
  *   +X = screen RIGHT (ax ~ +1000 when right edge is up / HID left edge down, AUTO,90)
- *   +Y = USB-IN / TOP (ay ~ +1030 when IN end is up, AUTO,0)
+ *   +Y = USB-OUT / TOP (ay ~ +1030 when TOP/OUT end is up, AUTO,0)
  *   +Z = OUT of LCD   (az ~ +1074 flat screen up, -921 flat screen down)
  *
  * State struct is <= 36 B static RAM (0 B heap) so combined ATT RAM stays <= 64 B.
@@ -54,8 +54,8 @@ typedef struct {
 /* Projected 3D orthographic T3 wireframe output (stack-only, 0 B static RAM). */
 typedef struct {
     int16_t vx[8];        /* 8 box vertices: 0..3 = top (z=+hz), 4..7 = bottom (z=-hz)
-                           *   0:(-hx,+hy,+hz) top-left-IN   1:(+hx,+hy,+hz) top-right-IN
-                           *   2:(+hx,-hy,+hz) bot-right-OUT 3:(-hx,-hy,+hz) bot-left-OUT */
+                           *   0:(-hx,+hy,+hz) top-left-OUT  1:(+hx,+hy,+hz) top-right-OUT
+                           *   2:(+hx,-hy,+hz) bot-right-IN  3:(-hx,-hy,+hz) bot-left-IN */
     int16_t vy[8];
     int16_t scr_x[4];     /* inset screen-area quad on top face */
     int16_t scr_y[4];

@@ -1,7 +1,7 @@
 # Calibration Mechanism & Verification Report — ATORCH T3 (SN `000001`)
 
 **Date:** 2026-12-16  
-**DUT:** ATORCH T3, SN `000001`, Firmware `0.2.2-scpi-diag` (current sign inverted in `0.2.3-scpi` so `Top IN → Bottom OUT = +A`)  
+**DUT:** ATORCH T3, SN `000001`, Firmware `0.2.2-scpi-diag` *(Note: `0.2.3`..`0.6.0` inverted `raw_shunt` so `Top → Bottom = +A`; restored to native `INA226` polarity `Bottom (female, IN) → Top (male, OUT) = +A` post-`v0.6.0`)*  
 **Reference Load / Meter:** ALIENTEK EL15 (`ALIENTEK,EL15,<EL15_SERIAL>,1.8`, EL15 over LAN)  
 **Source:** Anker Prime 250 Port C1 → ChargerLAB POWER-Z KM003C (PD trigger)  
 **Galvanic Isolation:** EL15 powered from floating **Ivory PB2201** power bank (unplugged from mains); T3 side `[HID]` USB cable unplugged during sweeps.
@@ -24,7 +24,7 @@
   - *(Note: up to `v0.5.1`, `t3_bsp_read_oem_cal()` misread `rec + 40` (`v_offset` in V) as `i_zero_a`, introducing an ~`8–10 mA` boot current offset until `SENSe:CURRent:ZERO` was run; fixed in `v0.5.2`.)*
 - **Flash protection invariant:** Factory OEM FlashDB `KV00` (`0x1F4000..0x1FDFFF`), bootloader (`< 0x005000`), and factory Bluetooth MAC (`0x1FF000..0x1FFFFF`) are **permanently read-only** (inspectable via `CALibration:OEM?`). In `v0.6.0+`, user calibration (`SENSe:ACCel:CALibration`, `SENSe:RIPPle:CALibration`) is persisted separately via `CALibration:STORe` into dedicated append-only `128 B` `T3C1` ping-pong sectors at `0x1F0000..0x1F1FFF` + `0x1FE000` survival vault (restorable to virgin `0xFF` anytime via `scripts/t3_restore_stock.py`).
 - **Runtime zeroing:** `SENSe:CURRent:ZERO` (SCPI) or UI `[ZERO]` captures the current raw shunt reading into RAM `s_i_zero_ua` so no-load current reads `0.0000 A` (clears the T3's own VBUS buck self-draw at the active voltage — `0.25–0.42 W` measured on `v0.2.2` at 85% backlight; `v0.5.0+` runs the backlight at 100% pure DC and draws slightly more, so always run `SENSe:CURRent:ZERO`).
-- **Sign convention (`0.2.3+`):** `raw_shunt` is negated in `t3_sampler.c` so physical forward flow (**Top USB-C IN → Bottom USB-C OUT**) reports **positive `+A`** and drives the top-bar arrow **green `↓`** (pointing toward Bottom OUT, rotated automatically with screen orientation).
+- **Sign convention:** Native `INA226` `raw_shunt` polarity is used directly in `t3_sampler.c` so physical forward flow (**Bottom USB-C female IN → Top USB-C male OUT**, which also bypasses meter self-draw) reports **positive `+A`** and drives the top-bar arrow **green `↑`** (pointing toward Top OUT, rotated automatically with screen orientation). *(Historical `0.2.3`–`0.6.0` builds negated `raw_shunt` so `Top → Bottom = +A`; the 2026-12-16 and `v0.5.1`–`v0.5.2` tables below retain the sign observed on those firmware builds.)*
 
 ---
 
