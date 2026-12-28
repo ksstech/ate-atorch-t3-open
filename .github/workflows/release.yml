@@ -90,8 +90,9 @@ jobs:
             exit 1
           fi
 
-          # Copy unpacked app.bin only (never packed slots, OEM templates, or flash backups)
+          # Copy unpacked app.bin and pack wireless BLE OTA binary (zero OEM bytes)
           cp "${APP_SRC}" "${OUT_DIR}/${PREFIX}-app.bin"
+          python3 scripts/t3_ota_push.py --pack-only --app "${APP_SRC}" --out "${OUT_DIR}/${PREFIX}.t3ota"
 
           # Package complete corresponding source including submodules
           export STAGE
@@ -103,15 +104,33 @@ jobs:
           tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
             -czf "${TARBALL}" -C "${RUNNER_TEMP}" "${PREFIX}"
 
-          (cd "${OUT_DIR}" && sha256sum "${PREFIX}-app.bin" "${PREFIX}-src.tar.gz" > SHA256SUMS)
+          (cd "${OUT_DIR}" && sha256sum "${PREFIX}-app.bin" "${PREFIX}.t3ota" "${PREFIX}-src.tar.gz" > SHA256SUMS)
           APP_SHA="$(awk '/-app\.bin$/ {print $1}' "${OUT_DIR}/SHA256SUMS")"
-          printf '%s\n' \
-            "### Binary Provenance" \
-            "- **Unified \`app.bin\`** (\`${PREFIX}-app.bin\`) was built automatically by GitHub Actions from tag **\`${TAG}\`** (single unified build, pinned JieLi toolchain archives and SDK)." \
-            "- **SHA-256:** \`${APP_SHA}\` (verified in \`SHA256SUMS\`)." \
-            "- **Packed slots, OEM templates, and flash backups are never published.** Pack \`app.bin\` locally with \`scripts/pack_slot.sh\` and your own device backup template following \`docs/INSTALL.md\` (§6a Flash a Downloaded Release)." \
-            "- Complete corresponding source (including \`third_party/\` submodules) is attached as \`${PREFIX}-src.tar.gz\`." \
-            > "${OUT_DIR}/RELEASE_NOTES.md"
+          OTA_SHA="$(awk '/\.t3ota$/ {print $1}' "${OUT_DIR}/SHA256SUMS")"
+          export TAG OUT_DIR APP_SHA OTA_SHA PREFIX
+          python3 - <<'PY'
+          import os, pathlib, re
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          prefix = os.environ["PREFIX"]
+          app_sha = os.environ["APP_SHA"]
+          ota_sha = os.environ["OTA_SHA"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
+          notes = m.group(1).strip() if m else f"Release {tag}."
+          provenance = "\n".join([
+              notes,
+              "",
+              "---",
+              "",
+              "### Binary Provenance",
+              f"- **Unified `app.bin`** (`{prefix}-app.bin`, SHA-256 `{app_sha}`) was built automatically by GitHub Actions from tag **`{tag}`** (single unified build, pinned JieLi toolchain archives and SDK).",
+              f"- **Wireless BLE OTA image (`{prefix}.t3ota`, SHA-256 `{ota_sha}`):** `T3O1` + `LZMA1` image for `v0.6.0+` meters — push wirelessly without USB using `python3 scripts/t3_ota_push.py --host <gateway-ip> --port <port> --app {prefix}.t3ota --commit --expect-version {ver}-scpi`.",
+              "- **Packed slots, OEM templates, and flash backups are never published.** Pack `app.bin` locally with `scripts/pack_slot.sh` and your own device backup template following `docs/INSTALL.md` (§6a Flash a Downloaded Release).",
+              f"- Complete corresponding source (including `third_party/` submodules) is attached as `{prefix}-src.tar.gz` (checksums in `SHA256SUMS`).",
+          ])
+          pathlib.Path(os.environ["OUT_DIR"], "RELEASE_NOTES.md").write_text(provenance + "\n", encoding="utf-8")
+          PY
           cat "${OUT_DIR}/SHA256SUMS"
 
       - name: Upload staged release bundle
@@ -145,6 +164,7 @@ jobs:
           (cd "${OUT_DIR}" && sha256sum -c SHA256SUMS)
           gh release create "${TAG}" \
             "${OUT_DIR}/${PREFIX}-app.bin" \
+            "${OUT_DIR}/${PREFIX}.t3ota" \
             "${OUT_DIR}/${PREFIX}-src.tar.gz" \
             "${OUT_DIR}/SHA256SUMS" \
             --title "ATORCH T3 Open Firmware ${TAG}" \

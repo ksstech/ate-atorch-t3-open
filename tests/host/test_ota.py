@@ -255,7 +255,7 @@ class TestOtaPush(unittest.TestCase):
                             line = line_b.decode("ascii").strip()
                             if line == "*IDN?":
                                 if not state["committed"]:
-                                    conn.sendall(b"ATORCH,T3,00000002F222,0.6.0-scpi\n")
+                                    conn.sendall(b"ATORCH,T3,AABBCCDDEEFF,0.6.0-scpi\n")
                                 else:
                                     state["idn_polls"] += 1
                                     if state["idn_polls"] == 1:
@@ -263,7 +263,7 @@ class TestOtaPush(unittest.TestCase):
                                     elif state["idn_polls"] == 2:
                                         conn.sendall(b"Port already in use\n")
                                     else:
-                                        conn.sendall(b"ATORCH,T3,00000002F222,0.6.1-scpi\n")
+                                        conn.sendall(b"ATORCH,T3,AABBCCDDEEFF,0.6.1-scpi\n")
                             elif line == "SYST:UPT?":
                                 val = state["upt_after"] if state["committed"] else 120.5
                                 conn.sendall(f"{val:.3f}\n".encode("ascii"))
@@ -302,7 +302,7 @@ class TestOtaPush(unittest.TestCase):
                 "127.0.0.1", port, img, commit=True, poll_interval_s=0.05,
                 commit_wait_s=0.05, expect_version="0.6.1-scpi",
             )
-            self.assertEqual(res["idn_after"], "ATORCH,T3,00000002F222,0.6.1-scpi")
+            self.assertEqual(res["idn_after"], "ATORCH,T3,AABBCCDDEEFF,0.6.1-scpi")
             self.assertEqual(res["build_after"], "0.6.1-scpi+abc1234")
             self.assertEqual(state["idn_polls"], 3)
         finally:

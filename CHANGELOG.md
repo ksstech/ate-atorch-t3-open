@@ -7,11 +7,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Added
-- **VirtualHere USB Claiming, Coexistence & Remote-Access Security Documentation (`docs/scpi/pi-gateway.md` §8, `docs/INSTALL.md` §13, `docs/TODO.md`):**
-  - Documented how `vhusbd` (`:7575`) claims ATORCH T3 USB identities (`0483:5750`, `0483:5b50`, `4c4a:2942`) via `usbfs`, why local Pi flashing (`EBUSY` / missing `/dev/sg*`), remote `--vh-port` APP → UBOOT re-enumeration, multi-T3 `usb.core.find()` ambiguity, and non-isolated `[HID]` ground loops occur.
-  - Compared four coexistence options (`IgnoredDevices` exclusion, client `Auto-Use` off, remote Linux `--vh-port`, and wireless BLE SCPI OTA), analyzed WireGuard VPN vs. WAN firewall port-NAT security risks for `:7575` and SCPI ports (`:5026`+), and added a medium-priority hardening item (including multi-T3 `--bus`/`--address` targeting) to `docs/TODO.md`.
-
 ---
 
 ## [0.6.1] — 2026-12-28
@@ -21,6 +16,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Bumped `T3_FW_VERSION` to `0.6.1-scpi` and stamped `T3_BUILD_SHA` at overlay time; exposed `SYSTem:INFo:BUILD?` (`<version>+<sha>`) so automated OTA checks can distinguish builds unambiguously.
   - Added `SYSTem:REBoot` (`DIAG_CMD_REBOOT = 28`, gated by `SYST:DIAG ON` or local `OTA ARM`) to flush LittleFS, stop capture/mic, cleanly disconnect BLE (`t3_ble_scpi_quiesce_disconnect()`), and execute `p33_soft_reset()`.
   - Added retained `RAM0` (`0x136600`) OTA stage/error tracking (`ota_status`, `ota_detail`) and read-only BLE queries `DIAGnostic:OTA:LAST?` and `DIAGnostic:CRASh?`, plus gated `DIAGnostic:CRASh:CLEar` (`DIAG_CMD_CRASH_CLEAR = 29`) and `SR3` (`0x15`) in `DIAGnostic:OTA:SPIProbe?`.
+- **VirtualHere USB Claiming, Coexistence & Remote-Access Security Documentation (`docs/scpi/pi-gateway.md` §8, `docs/INSTALL.md` §13, `docs/TODO.md`):**
+  - Documented how `vhusbd` (`:7575`) claims ATORCH T3 USB identities (`0483:5750`, `0483:5b50`, `4c4a:2942`) via `usbfs`, why local Pi flashing (`EBUSY` / missing `/dev/sg*`), remote `--vh-port` APP → UBOOT re-enumeration, multi-T3 `usb.core.find()` ambiguity, and non-isolated `[HID]` ground loops occur.
+  - Compared four coexistence options (`IgnoredDevices` exclusion, client `Auto-Use` off, remote Linux `--vh-port`, and wireless BLE SCPI OTA), analyzed WireGuard VPN vs. WAN firewall port-NAT security risks for `:7575` and SCPI ports (`:5026`+), and added a medium-priority hardening item (including multi-T3 `--bus`/`--address` targeting) to `docs/TODO.md`.
+- **Release Workflow `.t3ota` Binary & Automated Changelog Notes (`.github/workflows/release.yml`, `tests/host/test_ota.py`):**
+  - Extended `.github/workflows/release.yml` to package and attach `${PREFIX}.t3ota` (`T3O1` + `LZMA1` wireless BLE OTA binary) alongside `${PREFIX}-app.bin` and `${PREFIX}-src.tar.gz`, include it in `SHA256SUMS`, and auto-populate GitHub Release notes from the matching `CHANGELOG.md` section.
+  - Replaced the unit MAC string in `tests/host/test_ota.py` mock fixtures with synthetic `AABBCCDDEEFF`.
 
 ### Fixed
 - **OTA Commit Screen `dbi_spi.c:726` LCD Bounds Assert (`firmware/ui/t3_ui_minimal.c`):**
