@@ -782,7 +782,9 @@ enum {
     DIAG_CMD_MMEM_FORMAT    = 24,
     DIAG_CMD_OTA_BEGIN      = 25,
     DIAG_CMD_OTA_SPIPROBE   = 26,
-    DIAG_CMD_BLE_ACL        = 27
+    DIAG_CMD_BLE_ACL        = 27,
+    DIAG_CMD_REBOOT         = 28,
+    DIAG_CMD_CRASH_CLEAR    = 29
 };
 
 static int scpi_diag_unlocked(int32_t cmd_id)
@@ -2083,6 +2085,38 @@ static int fn_diag_ota_spiprobe_q(scpi_t *x, const scpi_val_t *v, int n)
     return scpi_reply_str_op_strict(x, SCPI_OP(diag_ota_spiprobe), 128U);
 }
 
+static int fn_syst_reboot(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    if (!SCPI_OP(syst_reboot)) return -200;
+    int rc = s_ops->syst_reboot(s_ops_ctx);
+    if (rc == -221) {
+        if (SCPI_OP(diag_log_locked)) s_ops->diag_log_locked(s_ops_ctx, DIAG_CMD_REBOOT);
+        return -200;
+    }
+    return scpi_norm_rc(rc);
+}
+
+static int fn_diag_ota_last_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(diag_ota_last), 128U);
+}
+
+static int fn_diag_crash_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_str_op_strict(x, SCPI_OP(diag_crash_status), 192U);
+}
+
+static int fn_diag_crash_clear(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)v; (void)n;
+    if (!scpi_diag_unlocked(DIAG_CMD_CRASH_CLEAR)) return -221;
+    if (!SCPI_OP(diag_crash_clear)) return -200;
+    return scpi_norm_rc(s_ops->diag_crash_clear(s_ops_ctx));
+}
+
 /* --- v0.6.0 Phase 6 SYSTem:COMMunicate:BLE:{PEER?,ACL*} handlers --- */
 static int fn_syst_ble_peer_q(scpi_t *x, const scpi_val_t *v, int n)
 {
@@ -2319,9 +2353,18 @@ static int fn_syst_info_url_q(scpi_t *x, const scpi_val_t *v, int n)
     return 0;
 }
 
+static int fn_syst_info_build_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    vScpiReply(x, "%s+%s", T3_FW_VERSION, T3_BUILD_SHA);
+    return 0;
+}
+
 static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:UPTime",                 0, NULL, 0, NULL,            NULL, 0, fn_syst_uptime_q,     "monotonic uptime in seconds" },
     { "SYSTem:INFo:URL",               0, NULL, 0, NULL,            NULL, 0, fn_syst_info_url_q,   "canonical source repository URL (AGPLv3 s13)" },
+    { "SYSTem:INFo:BUILD",             0, NULL, 0, NULL,            NULL, 0, fn_syst_info_build_q, "firmware version+git build identifier" },
+    { "SYSTem:REBoot",                 0, NULL, 0, fn_syst_reboot,  NULL, 0, NULL,                 "flush FS/BLE and soft-reset device (DIAG/OTA-armed)" },
     { "SYSTem:HELP:TOPics",            0, NULL, 0, NULL,            NULL, 0, fn_syst_help_topics_q,"list on-device SCPI help topics: count,\"id:title\",..." },
     { "SYSTem:HELP",                   0, NULL, 0, NULL,            pSystHelp, 2, fn_syst_help_q,  "topic index or single-line paged help: id,start,ret,total|..." },
     { "SYSTem:OTA:BEGin",              0, pSystOtaBegin, 3, fn_syst_ota_begin, NULL, 0, NULL,         "begin OTA staging: total_len,file_crc32[,clear_logs]" },
@@ -2331,7 +2374,10 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:OTA:COMMit",             0, NULL, 0, fn_syst_ota_commit, NULL, 0, NULL,               "commit verified OTA image to NOR slot and reboot" },
     { "SYSTem:OTA:ABORt",              0, NULL, 0, fn_syst_ota_abort,  NULL, 0, NULL,               "abort OTA staging and remove /ota/stage.bin" },
     { "SYSTem:OTA:STATus",             0, NULL, 0, NULL,            NULL, 0, fn_syst_ota_status_q, "OTA status: state,armed,written,total,crc32,verified" },
-    { "DIAGnostic:OTA:SPIProbe",       0, NULL, 0, NULL,            NULL, 0, fn_diag_ota_spiprobe_q,"read-only AT(.data_code) SPI0 JEDEC/SR1/SR2/0x005000 match check" },
+    { "DIAGnostic:OTA:SPIProbe",       0, NULL, 0, NULL,            NULL, 0, fn_diag_ota_spiprobe_q,"read-only AT(.data_code) SPI0 JEDEC/SR1/SR2/SR3/0x005000 match check" },
+    { "DIAGnostic:OTA:LAST",           0, NULL, 0, NULL,            NULL, 0, fn_diag_ota_last_q,   "retained RAM0 last OTA commit stage/status" },
+    { "DIAGnostic:CRASh",              0, NULL, 0, NULL,            NULL, 0, fn_diag_crash_q,      "retained RAM0 boot/crash summary" },
+    { "DIAGnostic:CRASh:CLEar",        0, NULL, 0, fn_diag_crash_clear, NULL, 0, NULL,            "DIAG (unlock): clear retained RAM0 crash/OTA status" },
     { "SYSTem:DATE",                   0, pSystDate,  3, fn_syst_date,       NULL, 0, fn_syst_date_q,       "UTC calendar date yyyy,mm,dd" },
     { "SYSTem:TIME",                   0, pSystTime,  3, fn_syst_time,       NULL, 0, fn_syst_time_q,       "UTC wall-clock time hh,mm,ss" },
     { "SYSTem:TIME:EPOCH",             0, pSystEpoch, 1, fn_syst_time_epoch, NULL, 0, fn_syst_time_epoch_q, "UTC Unix epoch seconds[.mmm]" },

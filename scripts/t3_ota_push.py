@@ -117,6 +117,13 @@ class ScpiClient:
         return self.recv_line()
 
 
+def _is_valid_idn(line: str) -> bool:
+    if not line or line in ("BLE not connected", "Port already in use"):
+        return False
+    parts = [p.strip() for p in line.split(",")]
+    return len(parts) == 4 and all(bool(p) for p in parts)
+
+
 def push_ota(
     host: str,
     port: int,
@@ -126,12 +133,22 @@ def push_ota(
     window_lines: int = WINDOW_LINES,
     max_retries: int = 32,
     poll_interval_s: float = 2.0,
+    commit_wait_s: float = 75.0,
+    post_timeout_s: float = 180.0,
+    expect_version: str | None = None,
 ) -> dict[str, str]:
     file_crc = zlib.crc32(image) & 0xFFFFFFFF
     total_len = len(image)
     cli = ScpiClient(host, port, timeout=15.0)
     try:
         idn = cli.query("*IDN?")
+        if not _is_valid_idn(idn):
+            raise RuntimeError(f"Unexpected pre-OTA *IDN? reply: {idn!r}")
+        upt_before: float | None = None
+        try:
+            upt_before = float(cli.query("SYST:UPT?"))
+        except (ValueError, OSError, ConnectionError):
+            pass
         cli.send_line("SYST:DIAG ON")
         err = cli.query("SYST:ERR?")
         if not err.startswith("0,"):
@@ -209,20 +226,49 @@ def push_ota(
 
         result = {"idn_before": idn, "verify": verify_resp}
         if commit:
+            wait_s = commit_wait_s
+            if idn.rstrip().endswith("0.6.0-scpi") and wait_s >= 5.0 and wait_s < 115.0:
+                wait_s = 115.0
             cli.send_line("SYST:OTA:COMMit")
             cli.close()
-            time.sleep(2.0)
-            deadline = time.monotonic() + 60.0
+            time.sleep(wait_s)
+            post_poll_s = min(poll_interval_s, 3.0) if commit_wait_s < 1.0 else 3.0
+            deadline = time.monotonic() + post_timeout_s
             while time.monotonic() < deadline:
                 try:
                     c2 = ScpiClient(host, port, timeout=5.0)
                     try:
-                        result["idn_after"] = c2.query("*IDN?")
+                        idn_after = c2.query("*IDN?")
+                        if not _is_valid_idn(idn_after):
+                            time.sleep(post_poll_s)
+                            continue
+                        if expect_version and expect_version not in idn_after:
+                            raise RuntimeError(
+                                f"Post-OTA *IDN? {idn_after!r} missing expected {expect_version!r}"
+                            )
+                        if upt_before is not None and upt_before > 30.0:
+                            try:
+                                upt_after = float(c2.query("SYST:UPT?"))
+                                if upt_after >= upt_before:
+                                    raise RuntimeError(
+                                        f"Target did not reboot after OTA commit "
+                                        f"(upt_before={upt_before:.3f}, upt_after={upt_after:.3f})"
+                                    )
+                                result["uptime_after"] = f"{upt_after:.3f}"
+                            except (ValueError, OSError, ConnectionError):
+                                pass
+                        for k, qcmd in (("build_after", "SYST:INFo:BUILD?"),
+                                        ("ota_last", "DIAG:OTA:LAST?")):
+                            try:
+                                result[k] = c2.query(qcmd)
+                            except (OSError, ConnectionError):
+                                pass
+                        result["idn_after"] = idn_after
                         return result
                     finally:
                         c2.close()
                 except (OSError, ConnectionError):
-                    time.sleep(1.0)
+                    time.sleep(post_poll_s)
             raise TimeoutError("Timed out waiting for target reboot + *IDN? after OTA commit")
         return result
     finally:
@@ -238,6 +284,9 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=5027, help="SCPI gateway TCP port (default: 5027)")
     ap.add_argument("--commit", action="store_true", help="Execute SYST:OTA:COMMit after VERify?")
     ap.add_argument("--clear-logs", action="store_true", help="Delete /log/* before staging")
+    ap.add_argument("--commit-wait", type=float, default=75.0, help="Silent wait after COMMit (default: 75s)")
+    ap.add_argument("--post-timeout", type=float, default=180.0, help="Post-commit reconnect timeout (default: 180s)")
+    ap.add_argument("--expect-version", default=None, help="Require substring in post-OTA *IDN?")
     args = ap.parse_args()
 
     raw = args.app.read_bytes()
@@ -267,7 +316,16 @@ def main() -> int:
     if not args.host:
         ap.error("--host is required unless --pack-only is set")
 
-    res = push_ota(args.host, args.port, image, commit=args.commit, clear_logs=args.clear_logs)
+    res = push_ota(
+        args.host,
+        args.port,
+        image,
+        commit=args.commit,
+        clear_logs=args.clear_logs,
+        commit_wait_s=args.commit_wait,
+        post_timeout_s=args.post_timeout,
+        expect_version=args.expect_version,
+    )
     print(f"[t3_ota_push] Success: {res}")
     return 0
 

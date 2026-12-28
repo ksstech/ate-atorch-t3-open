@@ -3962,6 +3962,42 @@ static int ops_diag_ota_spiprobe(void *ctx, char *buf, size_t cap)
     return t3_bsp_ota_spiprobe(buf, (u32)cap);
 }
 
+static int ops_syst_reboot(void *ctx)
+{
+    (void)ctx;
+    if (!t3_sampler_diag_is_unlocked() && !t3_ui_is_ota_armed(NULL)) {
+        return -221;
+    }
+    os_mutex_pend(&s_fs_mutex, 0);
+    (void)t3_fs_log_stop(&s_fs, t3_now_ms(), 0);
+    os_mutex_post(&s_fs_mutex);
+    t3_audio_cap_hard_abort();
+    (void)t3_sampler_mic_set_state(0U, T3_CFG_SRC_SCPI);
+    t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "SYST_REBOOT", 0, 0);
+    os_time_dly(5);
+    t3_bsp_soft_reboot();
+    return 0;
+}
+
+static int ops_diag_ota_last(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    return t3_bsp_ota_last_status(buf, (u32)cap);
+}
+
+static int ops_diag_crash_status(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    return t3_bsp_diag_crash_status(buf, (u32)cap);
+}
+
+static int ops_diag_crash_clear(void *ctx)
+{
+    (void)ctx;
+    t3_usb_dbg_clear();
+    return 0;
+}
+
 static int ops_ble_peer_q(void *ctx, char *buf, size_t cap)
 {
     (void)ctx;
@@ -4149,6 +4185,10 @@ static const t3_meas_ops_t s_sampler_ops = {
     .ota_abort            = ops_ota_abort,
     .ota_status           = ops_ota_status,
     .diag_ota_spiprobe    = ops_diag_ota_spiprobe,
+    .syst_reboot          = ops_syst_reboot,
+    .diag_ota_last        = ops_diag_ota_last,
+    .diag_crash_status    = ops_diag_crash_status,
+    .diag_crash_clear     = ops_diag_crash_clear,
     .ble_peer_q           = ops_ble_peer_q,
     .ble_acl_q            = ops_ble_acl_q,
     .ble_acl_add          = ops_ble_acl_add,

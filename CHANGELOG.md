@@ -7,7 +7,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+---
+
+## [0.6.1] — 2026-12-28
+
+### Added
+- **Remote Soft-Reboot & BLE Post-Mortem Diagnostics (`firmware/core/t3_version.h`, `firmware/proto/t3_scpi.c`, `firmware/core/t3_sampler.c`, `vendor/open-atorch-t3/include/t3_bsp.h`, `vendor/open-atorch-t3/src/t3_bsp.c`, `scripts/apply_f1_overlay.py`):**
+  - Bumped `T3_FW_VERSION` to `0.6.1-scpi` and stamped `T3_BUILD_SHA` at overlay time; exposed `SYSTem:INFo:BUILD?` (`<version>+<sha>`) so automated OTA checks can distinguish builds unambiguously.
+  - Added `SYSTem:REBoot` (`DIAG_CMD_REBOOT = 28`, gated by `SYST:DIAG ON` or local `OTA ARM`) to flush LittleFS, stop capture/mic, cleanly disconnect BLE (`t3_ble_scpi_quiesce_disconnect()`), and execute `p33_soft_reset()`.
+  - Added retained `RAM0` (`0x136600`) OTA stage/error tracking (`ota_status`, `ota_detail`) and read-only BLE queries `DIAGnostic:OTA:LAST?` and `DIAGnostic:CRASh?`, plus gated `DIAGnostic:CRASh:CLEar` (`DIAG_CMD_CRASH_CLEAR = 29`) and `SR3` (`0x15`) in `DIAGnostic:OTA:SPIProbe?`.
+
 ### Changed
+- **BLE OTA-While-In-Use Reliability (`vendor/open-atorch-t3/src/t3_bsp.c`, `firmware/core/t3_ota.{h,c}`, `scripts/t3_ota_push.py`):**
+  - `t3_bsp_ota_commit_enter()` now runs `t3_ble_scpi_quiesce_disconnect(300)` and `ble_busy_wait_idle(0)` in XIP before entering `AT(.volatile_ram_code)` `ota_commit_ram_enter()`, and `t3_bsp_ota_spiprobe()` calls `ble_busy_wait_idle(0)` before probing `SPI0`.
+  - Cached `dcrc0` during `t3_ota_verify()` when `0x005000` has a valid `app_area_head` (cutting `SYST:OTA:COMMit` prep from ~49 s to ~1.5 s) and added `10 ms` RTOS yields during Step 3 `res_backup`.
+  - Hardened `scripts/t3_ota_push.py` with a silent post-`COMMit` wait (`--commit-wait`, auto-extending to `115 s` when upgrading from `0.6.0-scpi`), rejection of transient `"BLE not connected"` / `"Port already in use"` replies, `SYST:UPT?` reboot verification, and `--expect-version`.
 - **Native `INA226` Shunt Polarity (`Bottom/Female IN → Top/Male OUT = +A`), Dead-Band-Aligned Arrow & `PAGE_ATT` `IN`/`OUT` Swap (`firmware/core/t3_sampler.c`, `firmware/core/t3_meas.h`, `firmware/ui/t3_ui_minimal.c`, `firmware/core/t3_att.{h,c}`, `firmware/core/t3_help.c`, `tests/host/test_scpi.c`, `docs/`):**
   - Removed the unary negation of `m.raw_shunt` in `firmware/core/t3_sampler.c` so normal charging/load flow from the self-draw-free **Bottom USB-C (female, `IN`) → Top USB-C (male, `OUT`)** reads positive **`+A`** (matching native `INA226` shunt polarity and preserving the 4th decimal digit in `HERO` 6-character layout).
   - Extracted pure-C99 `t3_meas_curr_arrow_deg()` in `firmware/core/t3_meas.h` and updated `draw_top_bar_col()` / `ui_top_sig()` in `firmware/ui/t3_ui_minimal.c`:

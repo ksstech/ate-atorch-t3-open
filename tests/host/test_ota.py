@@ -143,7 +143,7 @@ class TestOtaPush(unittest.TestCase):
         th = threading.Thread(target=server_loop, daemon=True)
         th.start()
         try:
-            res = t3_ota_push.push_ota("127.0.0.1", port, img, commit=True)
+            res = t3_ota_push.push_ota("127.0.0.1", port, img, commit=True, commit_wait_s=0.05)
             self.assertEqual(res["idn_before"], "KSS,T3,000001,0.6.0-old")
             self.assertEqual(res["idn_after"], "KSS,T3,000001,0.6.0-new")
             self.assertTrue(state["dropped_once"])
@@ -218,11 +218,93 @@ class TestOtaPush(unittest.TestCase):
         th = threading.Thread(target=server_loop, daemon=True)
         th.start()
         try:
-            res = t3_ota_push.push_ota("127.0.0.1", port, img, commit=True, poll_interval_s=0.05)
+            res = t3_ota_push.push_ota("127.0.0.1", port, img, commit=True, poll_interval_s=0.05, commit_wait_s=0.05)
             self.assertEqual(res["idn_before"], "KSS,T3,000001,0.6.0-old")
             self.assertEqual(res["idn_after"], "KSS,T3,000001,0.6.0-new")
             self.assertGreaterEqual(state["stat_calls"], 2)
             self.assertEqual(bytes(state["buf"]), img)
+        finally:
+            srv.close()
+
+    def test_post_commit_ignores_transient_gateway_replies_and_checks_reboot(self) -> None:
+        app_raw = os.urandom(1024)
+        img, meta = t3_ota_push.pack_t3o1_bytes(app_raw)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+
+        state = {"buf": bytearray(), "total": 0, "committed": False, "idn_polls": 0, "upt_after": 4.2, "done": False}
+
+        def server_loop() -> None:
+            for _ in range(10):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                rx = b""
+                with conn:
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        rx += chunk
+                        while b"\n" in rx:
+                            line_b, rx = rx.split(b"\n", 1)
+                            line = line_b.decode("ascii").strip()
+                            if line == "*IDN?":
+                                if not state["committed"]:
+                                    conn.sendall(b"ATORCH,T3,00000002F222,0.6.0-scpi\n")
+                                else:
+                                    state["idn_polls"] += 1
+                                    if state["idn_polls"] == 1:
+                                        conn.sendall(b"BLE not connected\n")
+                                    elif state["idn_polls"] == 2:
+                                        conn.sendall(b"Port already in use\n")
+                                    else:
+                                        conn.sendall(b"ATORCH,T3,00000002F222,0.6.1-scpi\n")
+                            elif line == "SYST:UPT?":
+                                val = state["upt_after"] if state["committed"] else 120.5
+                                conn.sendall(f"{val:.3f}\n".encode("ascii"))
+                            elif line == "SYST:INFo:BUILD?":
+                                conn.sendall(b"0.6.1-scpi+abc1234\n")
+                            elif line == "DIAG:OTA:LAST?":
+                                conn.sendall(b"MAGIC=0x4F54,STAGE=5,RC=0,DETAIL=0x01856015,BOOTS=1\n")
+                                state["done"] = True
+                            elif line == "SYST:ERR?":
+                                conn.sendall(b'0,"No error"\n')
+                            elif line.startswith("SYST:OTA:BEGin "):
+                                state["total"] = int(line.split(" ", 1)[1].split(",")[0])
+                                state["buf"] = bytearray()
+                            elif line.startswith("SYST:OTA:DATA "):
+                                _off_s, b64_q = line.split(" ", 1)[1].split(",", 1)
+                                state["buf"].extend(base64.b64decode(b64_q.strip('"')))
+                            elif line == "SYST:OTA:POS?":
+                                crc = zlib.crc32(state["buf"]) & 0xFFFFFFFF
+                                conn.sendall(f"1,{len(state['buf'])},{state['total']},0x{crc:08X},0\n".encode("ascii"))
+                            elif line == "SYST:OTA:VERify?":
+                                conn.sendall(f'1,{meta["app_len"]},0x{meta["app_crc32"]:08X},0x{meta["app_dcrc1"]:04X},1,"ok"\n'.encode("ascii"))
+                            elif line == "SYST:OTA:COMMit":
+                                state["committed"] = True
+                                break
+                        else:
+                            continue
+                        if line == "SYST:OTA:COMMit":
+                            break
+                if state["done"]:
+                    break
+
+        th = threading.Thread(target=server_loop, daemon=True)
+        th.start()
+        try:
+            res = t3_ota_push.push_ota(
+                "127.0.0.1", port, img, commit=True, poll_interval_s=0.05,
+                commit_wait_s=0.05, expect_version="0.6.1-scpi",
+            )
+            self.assertEqual(res["idn_after"], "ATORCH,T3,00000002F222,0.6.1-scpi")
+            self.assertEqual(res["build_after"], "0.6.1-scpi+abc1234")
+            self.assertEqual(state["idn_polls"], 3)
         finally:
             srv.close()
 

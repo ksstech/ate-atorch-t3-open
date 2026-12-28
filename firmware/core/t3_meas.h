@@ -1208,6 +1208,12 @@ typedef struct {
     int  (*ota_status)(void *user_ctx, char *buf, size_t cap);
     int  (*diag_ota_spiprobe)(void *user_ctx, char *buf, size_t cap);
 
+    /* v0.6.1 remote soft-reboot & BLE post-mortem OTA/crash diagnostics */
+    int  (*syst_reboot)(void *user_ctx);
+    int  (*diag_ota_last)(void *user_ctx, char *buf, size_t cap);
+    int  (*diag_crash_status)(void *user_ctx, char *buf, size_t cap);
+    int  (*diag_crash_clear)(void *user_ctx);
+
     /* v0.6.0 Phase 6: Persistent BLE central peer-MAC allowlist */
     int  (*ble_peer_q)(void *user_ctx, char *buf, size_t cap);
     int  (*ble_acl_q)(void *user_ctx, char *buf, size_t cap);

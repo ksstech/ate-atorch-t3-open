@@ -130,6 +130,27 @@ def sync_f1_sources() -> list[str]:
     for h in header_copies:
         shutil.copy2(h, dst / "include" / h.name)
 
+    # Stamp T3_BUILD_SHA into overlaid t3_version.h
+    ver_h = dst / "include" / "t3_version.h"
+    build_sha = "nogit"
+    try:
+        sha_res = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True, text=True, check=True,
+        )
+        build_sha = sha_res.stdout.strip() or "nogit"
+        st_res = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
+            capture_output=True, text=True, check=True,
+        )
+        if st_res.stdout.strip():
+            build_sha += "-dirty"
+    except Exception:
+        pass
+    ver_txt = ver_h.read_text(encoding="utf-8")
+    ver_txt = ver_txt.replace('#define T3_BUILD_SHA    "dev"', f'#define T3_BUILD_SHA    "{build_sha}"')
+    ver_h.write_text(ver_txt, encoding="utf-8")
+
     # C-P2-1: allow -DscpiCHAN_MAX=1 override without modifying the third_party/scpi submodule
     subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "patch_scpi_h.py"),
@@ -495,6 +516,15 @@ def main() -> int:
         "int t3_ble_aud_notify(const u8 *data, u16 len)\n"
         "{\n"
         "    return t3_ble_send_norm(0x006A, data, len);\n"
+        "}\n\n"
+        "void t3_ble_force_disconnect(void)\n"
+        "{\n"
+        "    if (app_ble_get_hdl_con_handle(rcsp_server_ble_hdl)) {\n"
+        "        app_ble_disconnect(rcsp_server_ble_hdl);\n"
+        "    }\n"
+        "    if (app_ble_get_hdl_con_handle(rcsp_server_ble_hdl1)) {\n"
+        "        app_ble_disconnect(rcsp_server_ble_hdl1);\n"
+        "    }\n"
         "}\n\n"
         "uint16_t bt_rcsp_custom_att_read_callback(",
         "ble_rcsp_server.c (t3_ble_nus_notify)",

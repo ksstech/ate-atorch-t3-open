@@ -128,6 +128,8 @@ static const char s_t3_help_html[] =
         "<p><code>DIAG:MEM?</code> <code>LOG:BURS</code> <code>VIB:*</code></p>"
         "<p><code>DIAG:MIC:*</code> <code>DCAC:*</code> <code>AUD:*</code> <code>LCD:*</code></p>"
         "<p><code>DIAG:OTA:SPIP?</code> SPI0 JEDEC/probe</p>"
+        "<p><code>DIAG:OTA:LAST?</code> <code>DIAG:CRAS?</code> <code>CLE</code></p>"
+        "<p><code>SYST:INF:BUILD?</code> <code>SYST:REB</code></p>"
       "</div>"
       "<div data-sec=\"!diag\">"
         "<h2>DIAG LOCKED (OFF)</h2>"

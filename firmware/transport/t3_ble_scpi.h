@@ -33,6 +33,7 @@ void t3_ble_scpi_on_can_send(void);
 /* Wake t3_scpi priority-4 audio TX pump (safe from t3_audio). */
 void    t3_ble_scpi_wake_tx(void);
 uint8_t t3_ble_scpi_aud_ready(uint16_t *out_mtu);
+void    t3_ble_scpi_quiesce_disconnect(uint32_t timeout_ms);
 
 uint32_t t3_ble_scpi_get_rx_bytes(void);
 uint32_t t3_ble_scpi_get_tx_bytes(void);

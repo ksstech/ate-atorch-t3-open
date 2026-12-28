@@ -43,6 +43,7 @@
 
 #include "t3_board.h"
 #include "t3_bsp.h"
+#include "t3_ble_scpi.h"
 
 extern void go_mask_usb_updata(void);
 extern int lcd_drv_backlight_ctrl(u8 percent);
@@ -2119,6 +2120,8 @@ void t3_usb_dbg_clear(void)
     d->excpt_len = 0;
     d->flags = 0;
     d->stage = 0;
+    d->ota_status = 0;
+    d->ota_detail = 0;
     d->magic = T3_DBG_MAGIC;
 }
 
@@ -2325,6 +2328,7 @@ AT(.volatile_ram_code) __attribute__((noinline))
 static void ota_ram_reboot(void *ctx)
 {
     (void)ctx;
+    ((volatile t3_usb_dbg_t *)T3_DBG_ADDR)->ota_status = T3_DBG_OTA_MAGIC | (5U << 8);
     p33_soft_reset();
     for (;;) {
     }
@@ -2379,7 +2383,7 @@ static void ota_res_backup_prog_ram(u32 abs_addr, const u8 *buf, u32 len)
 }
 
 AT(.volatile_ram_code) __attribute__((noinline))
-static void ota_spiprobe_ram(u32 *out_jedec, u8 *out_sr1, u8 *out_sr2, u8 out_probe[16])
+static void ota_spiprobe_ram(u32 *out_jedec, u8 *out_sr1, u8 *out_sr2, u8 *out_sr3, u8 out_probe[16])
 {
     ota_ram_spi_enter();
 
@@ -2401,6 +2405,11 @@ static void ota_spiprobe_ram(u32 *out_jedec, u8 *out_sr1, u8 *out_sr2, u8 out_pr
     *out_sr2 = ota_spi_rx_byte();
     tzspi_cs(1);
 
+    tzspi_cs(0);
+    ota_spi_tx_byte(0x15U);
+    *out_sr3 = ota_spi_rx_byte();
+    tzspi_cs(1);
+
     (void)ota_spi_read(NULL, T3_OTA_SLOT_BASE, out_probe, 16U);
 
     ota_ram_spi_exit();
@@ -2416,18 +2425,23 @@ int t3_bsp_ota_spiprobe(char *buf, u32 cap)
         return -1;
     }
     u32 jedec = 0U;
-    u8 sr1 = 0U, sr2 = 0U;
-    ota_spiprobe_ram(&jedec, &sr1, &sr2, spi_probe);
+    u8 sr1 = 0U, sr2 = 0U, sr3 = 0U;
+    ble_busy_wait_idle(0);
+    ota_spiprobe_ram(&jedec, &sr1, &sr2, &sr3, spi_probe);
     u8 match = (memcmp(xip_probe, spi_probe, 16U) == 0) ? 1U : 0U;
-    snprintf(buf, cap, "JEDEC=0x%06X,SR1=0x%02X,SR2=0x%02X,MATCH=%u",
-             (unsigned)jedec, (unsigned)sr1, (unsigned)sr2, (unsigned)match);
+    snprintf(buf, cap, "JEDEC=0x%06X,SR1=0x%02X,SR2=0x%02X,SR3=0x%02X,MATCH=%u",
+             (unsigned)jedec, (unsigned)sr1, (unsigned)sr2, (unsigned)sr3, (unsigned)match);
     return 0;
 }
 
 AT(.volatile_ram_code) __attribute__((noinline))
-int t3_bsp_ota_commit_enter(const void *plan_ptr)
+static int ota_commit_ram_enter(const void *plan_ptr)
 {
     t3_ota_commit_plan_t *plan = (t3_ota_commit_plan_t *)(uintptr_t)plan_ptr;
+    volatile t3_usb_dbg_t *dbg = (volatile t3_usb_dbg_t *)T3_DBG_ADDR;
+    dbg->ota_status = T3_DBG_OTA_MAGIC | (1U << 8);
+    dbg->ota_detail = 0U;
+
     ota_ram_spi_enter();
 
     /* Mandatory non-destructive pre-erase SPI0 sanity gate */
@@ -2447,7 +2461,9 @@ int t3_bsp_ota_commit_enter(const void *plan_ptr)
             ok = 0U;
         }
     }
+    dbg->ota_detail = (jedec & 0x00FFFFFFU) | ((u32)ok << 24);
     if (!ok) {
+        dbg->ota_status = T3_DBG_OTA_MAGIC | (2U << 8) | 0xFEU;
         p33_soft_reset();
         for (;;) {
         }
@@ -2478,6 +2494,7 @@ int t3_bsp_ota_commit_enter(const void *plan_ptr)
     }
 
     ota_spi_global_unlock();
+    dbg->ota_status = T3_DBG_OTA_MAGIC | (3U << 8);
 
     t3_ota_ram_nor_t nor;
     nor.read_raw = ota_spi_read;
@@ -2487,9 +2504,88 @@ int t3_bsp_ota_commit_enter(const void *plan_ptr)
     nor.reboot = ota_ram_reboot;
 
     int rc = t3_ota_commit_core(plan, &nor);
+    dbg->ota_status = T3_DBG_OTA_MAGIC | (4U << 8) | ((u32)rc & 0xFFU);
     p33_soft_reset();
     for (;;) {
     }
     return rc;
+}
+
+int t3_bsp_ota_commit_enter(const void *plan_ptr)
+{
+    t3_ble_scpi_quiesce_disconnect(300U);
+    ble_busy_wait_idle(0);
+    return ota_commit_ram_enter(plan_ptr);
+}
+
+void t3_bsp_soft_reboot(void)
+{
+    t3_ble_scpi_quiesce_disconnect(300U);
+    ble_busy_wait_idle(0);
+    p33_soft_reset();
+    for (;;) {
+    }
+}
+
+int t3_bsp_ota_last_status(char *buf, u32 cap)
+{
+    if (!buf || cap == 0U) {
+        return -1;
+    }
+    volatile t3_usb_dbg_t *d = t3_dbg_ptr();
+    u32 raw = d->ota_status;
+    u32 magic16 = 0U;
+    u32 stage = 0U;
+    int rc = 0;
+    u32 detail = 0U;
+    if ((raw & 0xFFFF0000U) == T3_DBG_OTA_MAGIC) {
+        magic16 = (raw >> 16) & 0xFFFFU;
+        stage = (raw >> 8) & 0xFFU;
+        rc = (int)(s8)(raw & 0xFFU);
+        detail = d->ota_detail;
+    }
+    snprintf(buf, cap, "MAGIC=0x%04X,STAGE=%u,RC=%d,DETAIL=0x%08X,BOOTS=%lu",
+             (unsigned)magic16, (unsigned)stage, rc, (unsigned)detail,
+             (unsigned long)d->boot_count);
+    return 0;
+}
+
+int t3_bsp_diag_crash_status(char *buf, u32 cap)
+{
+    if (!buf || cap == 0U) {
+        return -1;
+    }
+    volatile t3_usb_dbg_t *d = t3_dbg_ptr();
+    u8 valid = (d->magic == T3_DBG_MAGIC && d->crash_magic == T3_DBG_CRASH_MAGIC) ? 1U : 0U;
+    char excpt_snip[84];
+    if (valid) {
+        u16 elen = d->excpt_len;
+        if (elen > T3_DBG_EXCPT_CAP) {
+            elen = T3_DBG_EXCPT_CAP;
+        }
+        u32 out = 0U;
+        for (u16 i = 0U; i < elen && out < 80U; i++) {
+            char c = d->excpt[i];
+            if (c == '\r' || c == '\n' || c == '\t') {
+                c = ' ';
+            } else if ((u8)c < 0x20U || (u8)c > 0x7EU) {
+                continue;
+            }
+            if (c == '"') {
+                c = '\'';
+            }
+            excpt_snip[out++] = c;
+        }
+        excpt_snip[out] = '\0';
+        if (out == 0U) {
+            snprintf(excpt_snip, sizeof(excpt_snip), "empty");
+        }
+    } else {
+        snprintf(excpt_snip, sizeof(excpt_snip), "none");
+    }
+    snprintf(buf, cap, "VALID=%u,BOOTS=%lu,STAGE=0x%08X,FLAGS=0x%04X,EXCPT_LEN=%u,LOG_LEN=%u,\"%s\"",
+             (unsigned)valid, (unsigned long)d->boot_count, (unsigned)d->stage,
+             (unsigned)d->flags, (unsigned)d->excpt_len, (unsigned)d->log_len, excpt_snip);
+    return 0;
 }
 

@@ -154,6 +154,8 @@ typedef struct {
     uint32_t             app_crc32;
     uint16_t             app_dcrc1;
     uint16_t             app_dcrc0;
+    uint8_t              dcrc0_valid;
+    uint8_t              verified_head_tail[T3_OTA_APP_HEAD_SIZE - 0x20U];
     uint32_t             extent_cnt;
     t3_ota_extent_t      extents[T3_OTA_MAX_EXTENTS];
     char                 last_detail[64];

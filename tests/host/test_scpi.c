@@ -1891,6 +1891,10 @@ typedef struct {
     uint32_t prog_calls;
     uint32_t erase_calls;
     uint32_t in_fs_spinlock;
+    int32_t  last_locked_cid;
+    uint32_t syst_reboots;
+    uint32_t crash_clears;
+    uint8_t  crash_cleared;
 } ota_sim_t;
 static ota_sim_t s_osim;
 
@@ -2047,7 +2051,34 @@ static int ota_scpi_diag_get(void *ctx, uint8_t *u) {
     *u = ((ota_sim_t *)ctx)->diag_unlocked; return 0;
 }
 static void ota_scpi_diag_log_locked(void *ctx, int32_t cid) {
-    (void)ctx; assert(cid == 25);
+    ((ota_sim_t *)ctx)->last_locked_cid = cid;
+}
+static int ota_scpi_syst_reboot(void *ctx) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    if (!s->diag_unlocked && !s->ota_armed) return -221;
+    s->syst_reboots++;
+    return 0;
+}
+static int ota_scpi_diag_ota_last(void *ctx, char *buf, size_t cap) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    snprintf(buf, cap, "MAGIC=0x4F54,STAGE=5,RC=0,DETAIL=0x01856015,BOOTS=%lu",
+             (unsigned long)s->reboots);
+    return 0;
+}
+static int ota_scpi_diag_crash_status(void *ctx, char *buf, size_t cap) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    if (s->crash_cleared) {
+        snprintf(buf, cap, "VALID=0,BOOTS=1,STAGE=0x00000000,FLAGS=0x0000,EXCPT_LEN=0,LOG_LEN=0,\"none\"");
+    } else {
+        snprintf(buf, cap, "VALID=1,BOOTS=2,STAGE=0x00000000,FLAGS=0x0000,EXCPT_LEN=9,LOG_LEN=12,\"WDT reset\"");
+    }
+    return 0;
+}
+static int ota_scpi_diag_crash_clear(void *ctx) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    s->crash_cleared = 1U;
+    s->crash_clears++;
+    return 0;
 }
 static void ota_test_b64_enc(const uint8_t *in, size_t n, char *out) {
     static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -5363,7 +5394,7 @@ int main(int argc, char **argv)
          * isolation, and top_sig DG pill repaint-cache trigger */
         {
             /* 40a: Single version string & boot defaults */
-            assert(strcmp(T3_FW_VERSION, "0.6.0-scpi") == 0);
+            assert(strcmp(T3_FW_VERSION, "0.6.1-scpi") == 0);
             send_and_expect(&ch, &cap, "*RST\n", "");
             send_and_expect(&ch, &cap, "SYST:DIAG?\n", "0\n");
             send_and_expect(&ch, &cap, "SYST:DIAG:STAT?\n", "0\n");
@@ -7297,6 +7328,7 @@ int main(int argc, char **argv)
         t3_scpi_chan_feed(&och, (const uint8_t *)"SYST:OTA:VER?\n", 14);
         assert(strncmp(ocap.buf, "1,98304,", 8) == 0);
         assert(s_osim.ota.extent_cnt >= 16U);
+        assert(s_osim.ota.dcrc0_valid == 1U);
 
         send_and_expect(&och, &ocap, "SYST:OTA:COMM\n", "");
         send_and_expect(&och, &ocap, "SYST:ERR?\n", "0,\"No error\"\n");
@@ -7448,6 +7480,58 @@ int main(int argc, char **argv)
             assert(box.in_lbl_y >= 25 && box.in_lbl_y <= 171);
         }
         g_pass += 2;
+    }
+
+    /* 47. v0.6.1 SYST:INF:BUILD?, SYST:REB gating, DIAG:OTA:LAST?, DIAG:CRAS?, DIAG:CRAS:CLE */
+    {
+        memset(&s_osim, 0, sizeof(s_osim));
+        t3_meas_ops_t d_ops = s_mock_ops;
+        d_ops.diag_set_unlocked = ota_scpi_diag_set;
+        d_ops.diag_get_unlocked = ota_scpi_diag_get;
+        d_ops.diag_log_locked = ota_scpi_diag_log_locked;
+        d_ops.syst_reboot = ota_scpi_syst_reboot;
+        d_ops.diag_ota_last = ota_scpi_diag_ota_last;
+        d_ops.diag_crash_status = ota_scpi_diag_crash_status;
+        d_ops.diag_crash_clear = ota_scpi_diag_crash_clear;
+        s_osim.reboots = 3U;
+
+        t3_scpi_config_t dcfg = {
+            .serial = "000001", .fw_version = T3_FW_VERSION,
+            .num_chans = 1, .meas_ops = &d_ops, .meas_ctx = &s_osim,
+        };
+        assert(t3_scpi_global_init(&dcfg) == 0);
+        t3_scpi_chan_t dch;
+        tx_capture_t dcap;
+        cap_clear(&dcap);
+        t3_scpi_chan_init(&dch, 0, cap_write, &dcap);
+
+        send_and_expect(&dch, &dcap, "SYST:INF:BUILD?\n", "0.6.1-scpi+dev\n");
+        send_and_expect(&dch, &dcap, "DIAG:OTA:LAST?\n", "MAGIC=0x4F54,STAGE=5,RC=0,DETAIL=0x01856015,BOOTS=3\n");
+        send_and_expect(&dch, &dcap, "DIAG:CRAS?\n", "VALID=1,BOOTS=2,STAGE=0x00000000,FLAGS=0x0000,EXCPT_LEN=9,LOG_LEN=12,\"WDT reset\"\n");
+
+        /* Locked: SYST:REB and DIAG:CRAS:CLE rejected */
+        send_and_expect(&dch, &dcap, "SYST:REB\n", "");
+        assert(s_osim.last_locked_cid == 28 && s_osim.syst_reboots == 0U);
+        send_and_expect(&dch, &dcap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
+
+        send_and_expect(&dch, &dcap, "DIAG:CRAS:CLE\n", "");
+        assert(s_osim.last_locked_cid == 29 && s_osim.crash_clears == 0U);
+        send_and_expect(&dch, &dcap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+
+        /* Armed (without DIAG ON): SYST:REB allowed */
+        s_osim.ota_armed = 1U;
+        send_and_expect(&dch, &dcap, "SYST:REB\n", "");
+        send_and_expect(&dch, &dcap, "SYST:ERR?\n", "0,\"No error\"\n");
+        assert(s_osim.syst_reboots == 1U);
+        s_osim.ota_armed = 0U;
+
+        /* DIAG ON: DIAG:CRAS:CLE allowed */
+        send_and_expect(&dch, &dcap, "SYST:DIAG ON\n", "");
+        send_and_expect(&dch, &dcap, "DIAG:CRAS:CLE\n", "");
+        send_and_expect(&dch, &dcap, "SYST:ERR?\n", "0,\"No error\"\n");
+        assert(s_osim.crash_clears == 1U);
+        send_and_expect(&dch, &dcap, "DIAG:CRAS?\n", "VALID=0,BOOTS=1,STAGE=0x00000000,FLAGS=0x0000,EXCPT_LEN=0,LOG_LEN=0,\"none\"\n");
+        g_pass += 4;
     }
 
     printf("[test_scpi] PASS: %d assertions passed.\n", g_pass);

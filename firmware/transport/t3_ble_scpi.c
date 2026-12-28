@@ -420,6 +420,19 @@ int t3_ble_scpi_get_link_info(t3_ble_link_info_t *out)
 uint32_t t3_ble_scpi_get_rx_bytes(void) { return s_rx_bytes; }
 uint32_t t3_ble_scpi_get_tx_bytes(void) { return s_tx_bytes; }
 
+extern void t3_ble_force_disconnect(void);
+
+void t3_ble_scpi_quiesce_disconnect(uint32_t timeout_ms)
+{
+    if (s_connected) {
+        t3_ble_force_disconnect();
+        uint32_t loops = (timeout_ms + 19U) / 20U;
+        for (uint32_t i = 0U; i < loops && s_connected; i++) {
+            os_time_dly(2);
+        }
+    }
+}
+
 int t3_ble_scpi_diag_aud_bench_start(uint16_t pkt_len, uint16_t dur_ms)
 {
     if (!s_connected || !s_aud_notify_en) return -221;

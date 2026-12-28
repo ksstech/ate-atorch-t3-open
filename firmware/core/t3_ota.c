@@ -835,6 +835,7 @@ int t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t
     ota->written_bytes = 0U;
     ota->running_crc32 = 0U;
     ota->seq_mismatches = 0U;
+    ota->dcrc0_valid = 0U;
     ota->extent_cnt = 0U;
     snprintf(ota->last_detail, sizeof(ota->last_detail), "staging");
     return 0;
@@ -991,6 +992,21 @@ static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR
     return 0;
 }
 
+static void ota_prepare_head_entries(uint8_t head_plain[T3_OTA_APP_HEAD_SIZE],
+                                     uint32_t app_len, uint16_t app_dcrc1)
+{
+    wr_le16(&head_plain[32 + 2], app_dcrc1);
+    wr_le32(&head_plain[32 + 8], app_len);
+    uint16_t hcrc1 = 0U;
+    for (uint32_t i = 2U; i < 32U; i++) hcrc1 = ota_crc16_xmodem_step(hcrc1, head_plain[32U + i]);
+    wr_le16(&head_plain[32 + 0], hcrc1);
+
+    wr_le32(&head_plain[64 + 8], T3_OTA_VM_SIZE);
+    uint16_t hcrc2 = 0U;
+    for (uint32_t i = 2U; i < 32U; i++) hcrc2 = ota_crc16_xmodem_step(hcrc2, head_plain[64U + i]);
+    wr_le16(&head_plain[64 + 0], hcrc2);
+}
+
 int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, size_t dcap)
 {
     if (!ota || !ota->fs || !ota->fs->mounted || !ota->ops || !ota->ops->raw_read) {
@@ -1099,6 +1115,22 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     ota_dryrun_ctx_t dr;
     memset(&dr, 0, sizeof(dr));
     dr.ota = ota;
+    uint8_t head_scr[T3_OTA_APP_HEAD_SIZE];
+    uint8_t head_plain[T3_OTA_APP_HEAD_SIZE];
+    uint8_t can_cache_dcrc0 = 0U;
+    if (ota->ops->raw_read(ota->ops_ctx, T3_OTA_SLOT_BASE, head_scr, T3_OTA_APP_HEAD_SIZE) == 0) {
+        for (uint32_t rel = 0U; rel < T3_OTA_APP_HEAD_SIZE; rel += 32U) {
+            ota_lfsr_crypt_32(&head_plain[rel], &head_scr[rel], rel);
+        }
+        if (memcmp(&head_plain[0], "app_area_head", 13) == 0 ||
+            memcmp(&head_plain[16], "app_area_head", 13) == 0) {
+            ota_prepare_head_entries(head_plain, app_len, app_dcrc1);
+            for (uint32_t i = 0x20U; i < T3_OTA_APP_HEAD_SIZE; i++) {
+                dr.dcrc0 = ota_crc16_xmodem_step(dr.dcrc0, head_plain[i]);
+            }
+            can_cache_dcrc0 = 1U;
+        }
+    }
     int drc = ota_lzma1_decompress(&rd, dict_buf, T3_OTA_LZMA_DICT_MAX,
                                    probs_buf, app_len, dryrun_emit_byte, &dr);
     free(dict_buf);
@@ -1106,6 +1138,7 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     free(io_buf);
 
     if (drc != 0 || dr.out_len != app_len || dr.app_crc32 != app_crc32 || dr.dcrc1 != app_dcrc1) {
+        ota->dcrc0_valid = 0U;
         if (detail && dcap) snprintf(detail, dcap, "lzma_verify_err_%d", drc);
         return -1;
     }
@@ -1115,13 +1148,21 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     ota->app_len = app_len;
     ota->app_crc32 = app_crc32;
     ota->app_dcrc1 = app_dcrc1;
+    if (can_cache_dcrc0) {
+        ota->app_dcrc0 = dr.dcrc0;
+        memcpy(ota->verified_head_tail, &head_plain[0x20], T3_OTA_APP_HEAD_SIZE - 0x20U);
+        ota->dcrc0_valid = 1U;
+    } else {
+        ota->app_dcrc0 = 0U;
+        ota->dcrc0_valid = 0U;
+    }
     ota->state = T3_OTA_VERIFIED;
     snprintf(ota->last_detail, sizeof(ota->last_detail), "verified");
     if (out_info) {
         out_info->app_len = app_len;
         out_info->app_crc32 = app_crc32;
         out_info->app_dcrc1 = app_dcrc1;
-        out_info->app_dcrc0 = 0U;
+        out_info->app_dcrc0 = ota->app_dcrc0;
         out_info->comp_len = comp_len;
         out_info->comp_crc32 = comp_crc32;
         out_info->extent_cnt = ota->extent_cnt;
@@ -1228,6 +1269,9 @@ int t3_ota_commit(t3_ota_t *ota)
             free(plan); free(dict_buf); free(probs_buf);
             return -200;
         }
+        if (ota->ops->delay_ms) {
+            ota->ops->delay_ms(ota->ops_ctx, 10U);
+        }
     }
     for (uint32_t off = 0U; off < res_len; off += 256U) {
         uint8_t page[256];
@@ -1246,6 +1290,9 @@ int t3_ota_commit(t3_ota_t *ota)
             free(plan); free(dict_buf); free(probs_buf);
             return -200;
         }
+        if (((off >> 8) & 0x0FU) == 0U && ota->ops->delay_ms) {
+            ota->ops->delay_ms(ota->ops_ctx, 10U);
+        }
     }
     uint32_t res_rb_crc = 0U;
     for (uint32_t off = 0U; off < res_len; off += 256U) {
@@ -1263,44 +1310,42 @@ int t3_ota_commit(t3_ota_t *ota)
     }
 
     /* 4. Build new 256 B app_area_head (entry[1] app.bin, entry[2] VM=0x8000, entry[0] dcrc0) */
-    wr_le16(&head_plain[32 + 2], ota->app_dcrc1);
-    wr_le32(&head_plain[32 + 8], ota->app_len);
-    uint16_t hcrc1 = 0U;
-    for (uint32_t i = 2U; i < 32U; i++) hcrc1 = ota_crc16_xmodem_step(hcrc1, head_plain[32U + i]);
-    wr_le16(&head_plain[32 + 0], hcrc1);
+    ota_prepare_head_entries(head_plain, ota->app_len, ota->app_dcrc1);
 
-    wr_le32(&head_plain[64 + 8], T3_OTA_VM_SIZE);
-    uint16_t hcrc2 = 0U;
-    for (uint32_t i = 2U; i < 32U; i++) hcrc2 = ota_crc16_xmodem_step(hcrc2, head_plain[64U + i]);
-    wr_le16(&head_plain[64 + 0], hcrc2);
+    uint16_t dcrc0 = 0U;
+    if (ota->dcrc0_valid &&
+        memcmp(&head_plain[0x20], ota->verified_head_tail, T3_OTA_APP_HEAD_SIZE - 0x20U) == 0) {
+        dcrc0 = ota->app_dcrc0;
+    } else {
+        /* Fallback: compute dcrc0 over head_plain[0x20..0xFF] + uncompressed app.bin stream */
+        t3_ota_ram_nor_t vnor;
+        memset(&vnor, 0, sizeof(vnor));
+        vnor.read_raw = verify_raw_nor_read;
+        ota_ext_reader_t rd;
+        memset(&rd, 0, sizeof(rd));
+        rd.nor = &vnor;
+        rd.nor_ctx = ota;
+        rd.extents = plan->extents;
+        rd.extent_cnt = plan->extent_cnt;
+        rd.io_buf = plan->io_buf;
+        rd.comp_len = plan->comp_len;
 
-    /* Compute dcrc0 over head_plain[0x20..0xFF] + uncompressed app.bin stream */
-    t3_ota_ram_nor_t vnor;
-    memset(&vnor, 0, sizeof(vnor));
-    vnor.read_raw = verify_raw_nor_read;
-    ota_ext_reader_t rd;
-    memset(&rd, 0, sizeof(rd));
-    rd.nor = &vnor;
-    rd.nor_ctx = ota;
-    rd.extents = plan->extents;
-    rd.extent_cnt = plan->extent_cnt;
-    rd.io_buf = plan->io_buf;
-    rd.comp_len = plan->comp_len;
-
-    ota_dryrun_ctx_t dr;
-    memset(&dr, 0, sizeof(dr));
-    dr.ota = ota;
-    for (uint32_t i = 0x20U; i < T3_OTA_APP_HEAD_SIZE; i++) {
-        dr.dcrc0 = ota_crc16_xmodem_step(dr.dcrc0, head_plain[i]);
+        ota_dryrun_ctx_t dr;
+        memset(&dr, 0, sizeof(dr));
+        dr.ota = ota;
+        for (uint32_t i = 0x20U; i < T3_OTA_APP_HEAD_SIZE; i++) {
+            dr.dcrc0 = ota_crc16_xmodem_step(dr.dcrc0, head_plain[i]);
+        }
+        if (ota_lzma1_decompress(&rd, dict_buf, T3_OTA_LZMA_DICT_MAX,
+                                 probs_buf, ota->app_len, dryrun_emit_byte, &dr) != 0) {
+            free(plan); free(dict_buf); free(probs_buf);
+            return -200;
+        }
+        dcrc0 = dr.dcrc0;
+        ota->app_dcrc0 = dcrc0;
     }
-    if (ota_lzma1_decompress(&rd, dict_buf, T3_OTA_LZMA_DICT_MAX,
-                             probs_buf, ota->app_len, dryrun_emit_byte, &dr) != 0) {
-        free(plan); free(dict_buf); free(probs_buf);
-        return -200;
-    }
-    ota->app_dcrc0 = dr.dcrc0;
 
-    wr_le16(&head_plain[2], dr.dcrc0);
+    wr_le16(&head_plain[2], dcrc0);
     wr_le32(&head_plain[8], T3_OTA_APP_HEAD_SIZE + ota->app_len);
     uint16_t hcrc0 = 0U;
     for (uint32_t i = 2U; i < 32U; i++) hcrc0 = ota_crc16_xmodem_step(hcrc0, head_plain[i]);
@@ -1346,6 +1391,7 @@ int t3_ota_abort(t3_ota_t *ota)
     ota->written_bytes = 0U;
     ota->running_crc32 = 0U;
     ota->seq_mismatches = 0U;
+    ota->dcrc0_valid = 0U;
     ota->extent_cnt = 0U;
     snprintf(ota->last_detail, sizeof(ota->last_detail), "aborted");
     return 0;

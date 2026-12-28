@@ -90,6 +90,9 @@ int  t3_bsp_ota_res_backup_erase(u32 abs_addr);
 int  t3_bsp_ota_res_backup_prog(u32 abs_addr, const u8 *buf, u32 len);
 int  t3_bsp_ota_commit_enter(const void *plan);
 int  t3_bsp_ota_spiprobe(char *buf, u32 cap);
+void t3_bsp_soft_reboot(void);
+int  t3_bsp_ota_last_status(char *buf, u32 cap);
+int  t3_bsp_diag_crash_status(char *buf, u32 cap);
 int  t3_bsp_audio_start(void);
 void t3_bsp_audio_stop(void);
 int  t3_bsp_audio_is_running(void);
@@ -125,6 +128,7 @@ void t3_bsp_enter_uboot(void);
 #define T3_DBG_SIZE         0x00000800UL
 #define T3_DBG_MAGIC        0x54334442UL /* "T3DB" */
 #define T3_DBG_CRASH_MAGIC  0x43525348UL /* "CRSH" */
+#define T3_DBG_OTA_MAGIC    0x4F540000UL /* "OT" in upper 16 bits */
 #define T3_DBG_LOG_CAP      992U
 #define T3_DBG_EXCPT_CAP    1024U
 
@@ -138,7 +142,8 @@ typedef struct __attribute__((packed)) {
     u16 excpt_len;
     u16 flags;       /* bit0=in_safe_mode, bit1=excpt_truncated */
     u32 stage;       /* (stage<<24)|(sub<<16)|progress */
-    u32 reserved[2]; /* pad header to 32 bytes */
+    u32 ota_status;  /* T3_DBG_OTA_MAGIC | (stage<<8) | (rc & 0xFF) */
+    u32 ota_detail;  /* pre-erase JEDEC | (probe_ok<<24) or error detail */
     char log[T3_DBG_LOG_CAP];
     char excpt[T3_DBG_EXCPT_CAP];
 } t3_usb_dbg_t;
