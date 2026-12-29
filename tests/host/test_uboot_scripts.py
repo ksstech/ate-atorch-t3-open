@@ -484,6 +484,19 @@ class TestConvertTemplateV203(unittest.TestCase):
         bad[0x130000] = 0x00
         refuse(bad, "unexpected data after")
 
+        # Largest resource blob that OTA preserves is accepted, one more 32-byte block is not
+        res_start = 0x5100 + len(self.APP)
+        limit = convert_v203.OTA_RES_MAX_SIZE
+        full = bytearray(good)
+        full[res_start : res_start + limit] = b"\x11" * limit
+        self.assertEqual(convert_v203.convert_template(bytes(full))[1], limit)
+        full[res_start + limit : res_start + limit + 32] = b"\x11" * 32
+        refuse(full, "too large")
+
+    def test_ota_limit_matches_firmware(self) -> None:
+        hdr = (pathlib.Path(convert_v203.__file__).parents[1] / "firmware/core/t3_ota.h").read_text(encoding="utf-8")
+        self.assertRegex(hdr, rf"T3_OTA_RES_MAX_SIZE\s+0x0*{convert_v203.OTA_RES_MAX_SIZE:X}U")
+
     def test_cli_never_overwrites(self) -> None:
         raw = bytes(self._v203_template())
         with tempfile.TemporaryDirectory() as td:

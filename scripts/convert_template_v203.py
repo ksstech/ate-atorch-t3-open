@@ -36,6 +36,7 @@ REF_DIR = SCRIPT_DIR.parent / ".ref"
 TEMPLATE_SIZE = APP_SLOT_OFFSET + APP_SLOT_MAX_SIZE  # 0x138000
 V203_VM_ADDR = 0x00133000
 V203_VM_SIZE = 0x000BF000
+OTA_RES_MAX_SIZE = 0xE000  # T3_OTA_RES_MAX_SIZE in firmware/core/t3_ota.h
 BLANK = b"\xff" * 32
 
 
@@ -98,6 +99,10 @@ def convert_template(raw: bytes) -> tuple[bytes, int]:
         res_end += 32
     if res_end == app_end:
         raise ValueError("no OEM resources found after app.bin")
+    if res_end - app_end > OTA_RES_MAX_SIZE:
+        raise ValueError(
+            f"OEM resources too large ({res_end - app_end} B): BLE OTA preserves at most {OTA_RES_MAX_SIZE} B"
+        )
     # Only the 32-byte programmer marker right before VM may follow; anything else is unknown data.
     if any(b != 0xFF for b in slot[res_end : vm_rel - 32]):
         raise ValueError(f"unexpected data after the OEM resources (0x{APP_SLOT_OFFSET + res_end:x})")
