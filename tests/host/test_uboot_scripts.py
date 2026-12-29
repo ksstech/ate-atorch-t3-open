@@ -35,6 +35,7 @@ t3_backup = _load_script("t3_backup", "t3_backup.py")
 t3_flash_slot = _load_script("t3_flash_slot", "t3_flash_slot.py")
 t3_restore_stock = _load_script("t3_restore_stock", "t3_restore_stock.py")
 patch_slot_header = _load_script("patch_slot_header", "patch_slot_header.py")
+convert_v203 = _load_script("convert_template_v203", "convert_template_v203.py")
 
 
 def _build_synthetic_2mb_backup(mac6_le: bytes = b"\x01\x00\x00\x00\x00\x02",
@@ -407,6 +408,94 @@ class TestBackupAndFlashContracts(unittest.TestCase):
             bad_p = pathlib.Path(td) / "bad_vm_name.bin"
             bad_p.write_bytes(bad_slot)
             self.assertEqual(patch_slot_header.main(["--slot", str(bad_p)]), 1)
+
+
+class TestConvertTemplateV203(unittest.TestCase):
+    APP = b"\xa5" * 128
+    RES = bytes(range(1, 97))  # 96 B of stand-in OEM resources
+    OLD_VM = b"\x5a\x5a\x5a\xffOLD-VM-RECORD"
+    MARKER = b"\x07" + b"\x00" * 15 + b"PROGRAMMER-MARK!"
+
+    def _v204_template(self) -> bytearray:
+        """0x138000 template with RES after app.bin and raw 0xFF behind it."""
+        img = _build_synthetic_2mb_backup(app_payload=self.APP)[:0x138000]
+        end = 0x100 + len(self.APP) + len(self.RES)
+        plain = patch_slot_header.transform_slot_prefix(img[0x5000:], end)
+        plain[end - len(self.RES) :] = self.RES
+        img[0x5000 : 0x5000 + end] = patch_slot_header.transform_slot_prefix(plain, end)
+        return img
+
+    def _v203_template(self) -> bytearray:
+        img = self._v204_template()
+        app_end = 0x100 + len(self.APP)
+        plain = patch_slot_header.transform_slot_prefix(img[0x5000:], app_end)
+        convert_v203._set_addr_len(plain, 2, 0x133000, 0xBF000)
+        convert_v203._set_addr_len(plain, 3, 0, 0x133000)
+        dcrc0 = patch_slot_header.crc16_xmodem(plain[0x20:app_end])
+        plain[2:4] = dcrc0.to_bytes(2, "little")
+        plain[0:2] = patch_slot_header.crc16_xmodem(plain[2:32]).to_bytes(2, "little")
+        img[0x5000 : 0x5000 + app_end] = patch_slot_header.transform_slot_prefix(plain, app_end)
+        img[0x132FE0:0x133000] = self.MARKER
+        img[0x133000 : 0x133000 + len(self.OLD_VM)] = self.OLD_VM
+        return img
+
+    def test_good_template_converted(self) -> None:
+        raw = bytes(self._v203_template())
+        out, res_len = convert_v203.convert_template(raw)
+        self.assertEqual((len(out), res_len), (0x138000, len(self.RES)))
+        self.assertEqual(out[:0x5000], raw[:0x5000])
+        res_end = 0x5100 + len(self.APP) + len(self.RES)
+        self.assertEqual(out[0x5100:res_end], raw[0x5100:res_end])
+
+        plain = bytes(patch_slot_header.transform_slot_prefix(out[0x5000:], 0x133000))
+        _app, _d0, _d1, vm_len = patch_slot_header.verify_plain_header_and_app(plain)
+        self.assertEqual(vm_len, 0xBA000)
+        self.assertEqual(convert_v203._entry(plain, 3)[2:4], (0, 0x138000))
+        self.assertEqual(plain[0x100 : res_end - 0x5000], self.APP + self.RES)
+        # Everything after the resources is blank, so no old VM bytes or marker survive in any form
+        self.assertEqual(plain[res_end - 0x5000 :].strip(b"\xff"), b"")
+        old_descrambled = bytes(patch_slot_header.transform_slot_prefix(raw[0x5000:], 0x133000))[0x12E000:0x12E020]
+        for needle in (self.OLD_VM, self.MARKER, old_descrambled):
+            self.assertNotIn(needle, out)
+            self.assertNotIn(needle, plain)
+
+    def test_other_templates_refused(self) -> None:
+        def refuse(img: bytes, msg: str) -> None:
+            with self.assertRaisesRegex(ValueError, msg):
+                convert_v203.convert_template(bytes(img))
+
+        good = self._v203_template()
+        refuse(self._v204_template(), "already at 0x138000")
+        refuse(good[:-32], "expected 1277952")
+
+        for off, msg in ((0x5000 + 70, "entry 2 checksum"), (0x5100, "dcrc1")):
+            bad = bytearray(good)
+            bad[off] ^= 0x01
+            refuse(bad, msg)
+
+        # Valid entry checksum but unknown VM length
+        plain = patch_slot_header.transform_slot_prefix(good[0x5000:], 0x100)
+        convert_v203._set_addr_len(plain, 2, 0x133000, 0xBE000)
+        bad = bytearray(good)
+        bad[0x5000:0x5100] = patch_slot_header.transform_slot_prefix(plain, 0x100)
+        refuse(bad, "unknown layout")
+
+        bad = bytearray(good)
+        bad[0x130000] = 0x00
+        refuse(bad, "unexpected data after")
+
+    def test_cli_never_overwrites(self) -> None:
+        raw = bytes(self._v203_template())
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = pathlib.Path(td) / "in.bin", pathlib.Path(td) / "out.bin"
+            src.write_bytes(raw)
+            self.assertEqual(convert_v203.main([str(src), str(src)]), 1)
+            self.assertEqual(convert_v203.main([str(src), str(dst)]), 0)
+            self.assertEqual(convert_v203.main([str(src), str(dst)]), 0)  # same content: no-op
+            dst.write_bytes(b"other")
+            self.assertEqual(convert_v203.main([str(src), str(dst)]), 1)
+            self.assertEqual(dst.read_bytes(), b"other")
+            self.assertEqual(src.read_bytes(), raw)
 
 
 if __name__ == "__main__":
