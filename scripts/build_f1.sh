@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build ATORCH T3 Open Firmware (F1 + BLE NUS SCPI) in Docker on Linux.
+# Build ATORCH T3 Open Firmware (F1 + BLE NUS SCPI) in Docker or Podman on Linux.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
 #
@@ -9,13 +9,14 @@
 #
 # Environment variables:
 #   PACK=0|1               Pack slot image with OEM template; 0 stops at app.bin (default: 1)
-#   JOBS=<n>               Parallel make jobs inside Docker (default: nproc)
+#   JOBS=<n>               Parallel make jobs inside the container (default: nproc)
 #   CLEAN=0|1              Run make clean before compiling (default: 0)
 #   ALLOW_UNPINNED_REF=0|1 Bypass .ref/Open-Atorch-T3 commit pin check (default: 0)
+#   CONTAINER_ENGINE=docker|podman  Container engine (default: docker if installed, else podman)
 set -euo pipefail
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 
@@ -46,13 +47,45 @@ elif [[ "${ALLOW_UNPINNED_REF}" != "1" ]]; then
     exit 1
 fi
 
+ENGINE="${CONTAINER_ENGINE:-}"
+if [[ -z "${ENGINE}" ]]; then
+    if command -v docker >/dev/null 2>&1; then ENGINE=docker; else ENGINE=podman; fi
+fi
+if [[ "${ENGINE}" != "docker" && "${ENGINE}" != "podman" ]]; then
+    echo "[build_f1] ERROR: CONTAINER_ENGINE must be 'docker' or 'podman', got '${ENGINE}'." >&2
+    exit 1
+fi
+if ! command -v "${ENGINE}" >/dev/null 2>&1; then
+    echo "[build_f1] ERROR: ${ENGINE} is not installed (Docker or Podman is required)." >&2
+    exit 1
+fi
+
+# JieLi's pi32v2 LTO linker needs a high open-file limit.
+NOFILE=65536
+if [[ "${ENGINE}" == "podman" && "${EUID}" -ne 0 ]]; then
+    # Rootless Podman cannot raise the limit above the caller's hard limit.
+    HARD_NOFILE="$(ulimit -Hn)"
+    if [[ "${HARD_NOFILE}" != "unlimited" ]] && (( HARD_NOFILE < NOFILE )); then
+        echo "[build_f1] WARNING: open-file hard limit is ${HARD_NOFILE} (< ${NOFILE}); linking may fail." >&2
+        NOFILE="${HARD_NOFILE}"
+    fi
+    # Rootless Podman cannot overwrite root-owned files left by earlier Docker builds.
+    # Files owned by a subordinate UID (e.g. 100999) come from Podman itself and are fine.
+    ROOT_FILE="$(find "${REF_DIR}" -user 0 -print -quit)"
+    if [[ -n "${ROOT_FILE}" ]]; then
+        echo "[build_f1] ERROR: ${ROOT_FILE} is owned by root (probably left by a Docker build)." >&2
+        echo "[build_f1] Run: sudo chown -R \"\$(id -u):\$(id -g)\" \"${REF_DIR}\"" >&2
+        exit 1
+    fi
+fi
+
 python3 "${REPO_ROOT}/scripts/fetch_sdk.py" --verify-only --dest "${REF_DIR}/sdk/ac707n"
 
 python3 "${REPO_ROOT}/scripts/apply_f1_overlay.py"
 
-if ! docker image inspect t3-ac707n-builder:latest >/dev/null 2>&1; then
-    echo "[build_f1] Building pinned Docker image t3-ac707n-builder:latest..."
-    docker build --platform linux/amd64 -t t3-ac707n-builder:latest -f "${REPO_ROOT}/docker/Dockerfile.builder" "${REPO_ROOT}/docker"
+if ! "${ENGINE}" image inspect t3-ac707n-builder:latest >/dev/null 2>&1; then
+    echo "[build_f1] Building pinned ${ENGINE} image t3-ac707n-builder:latest..."
+    "${ENGINE}" build --platform linux/amd64 -t t3-ac707n-builder:latest -f "${REPO_ROOT}/docker/Dockerfile.builder" "${REPO_ROOT}/docker"
 fi
 
 CLEAN_CMD=""
@@ -60,9 +93,9 @@ if [[ "${CLEAN}" == "1" ]]; then
     CLEAN_CMD="make -C /workspace/sdk/ac707n/SDK clean && "
 fi
 
-echo "[build_f1] Compiling AC707N unified F1 + BLE NUS SCPI firmware in Docker (PACK=${PACK}, jobs=${JOBS})..."
-docker run --rm -i --platform linux/amd64 \
-    --ulimit nofile=65536:65536 \
+echo "[build_f1] Compiling AC707N unified F1 + BLE NUS SCPI firmware in ${ENGINE} (PACK=${PACK}, jobs=${JOBS})..."
+"${ENGINE}" run --rm -i --platform linux/amd64 \
+    --ulimit "nofile=${NOFILE}:${NOFILE}" \
     -v "${REF_DIR}:/workspace" -w /workspace \
     t3-ac707n-builder:latest bash -lc \
     "mkdir -p /workspace/sdk/ac707n/SDK/tools/linux && cp -an /opt/jieli/postbuild/. /workspace/sdk/ac707n/SDK/tools/linux/ && rm -rf /workspace/sdk/ac707n/SDK/objs/apps/watch/t3_f1 && ${CLEAN_CMD}make -C /workspace/sdk/ac707n/SDK -j${JOBS}"

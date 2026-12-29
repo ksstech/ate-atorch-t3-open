@@ -7,6 +7,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Rootless Podman Support (`scripts/build_f1.sh`, `docs/BUILD-ENVIRONMENT.md`, `docs/INSTALL.md` §5):** `CONTAINER_ENGINE=docker|podman` selects the container engine. The default is still Docker, with Podman used when `docker` is not installed.
+
 ---
 
 ## [0.6.1] — 2026-12-28
