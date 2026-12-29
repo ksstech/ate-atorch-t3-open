@@ -62,6 +62,11 @@ fi
 
 # JieLi's pi32v2 LTO linker needs a high open-file limit.
 NOFILE=65536
+VOL_OPTS=""
+if [[ "${ENGINE}" == "podman" ]]; then
+    # Private SELinux label, needed on enforcing hosts such as Fedora. No effect without SELinux.
+    VOL_OPTS=":Z"
+fi
 if [[ "${ENGINE}" == "podman" && "${EUID}" -ne 0 ]]; then
     # Rootless Podman cannot raise the limit above the caller's hard limit.
     HARD_NOFILE="$(ulimit -Hn)"
@@ -96,7 +101,7 @@ fi
 echo "[build_f1] Compiling AC707N unified F1 + BLE NUS SCPI firmware in ${ENGINE} (PACK=${PACK}, jobs=${JOBS})..."
 "${ENGINE}" run --rm -i --platform linux/amd64 \
     --ulimit "nofile=${NOFILE}:${NOFILE}" \
-    -v "${REF_DIR}:/workspace" -w /workspace \
+    -v "${REF_DIR}:/workspace${VOL_OPTS}" -w /workspace \
     t3-ac707n-builder:latest bash -lc \
     "mkdir -p /workspace/sdk/ac707n/SDK/tools/linux && cp -an /opt/jieli/postbuild/. /workspace/sdk/ac707n/SDK/tools/linux/ && rm -rf /workspace/sdk/ac707n/SDK/objs/apps/watch/t3_f1 && ${CLEAN_CMD}make -C /workspace/sdk/ac707n/SDK -j${JOBS}"
 
