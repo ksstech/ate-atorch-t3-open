@@ -40,10 +40,15 @@ from t3_uboot_common import (
     APP_SLOT_MAX_SIZE,
     APP_SLOT_OFFSET,
     DEFAULT_FLASH_SIZE,
+    KEY_MAC_IN_SECTOR_OFFSET,
+    KEY_MAC_SECTOR_ADDR,
+    KEY_MAC_SECTOR_SIZE,
     TOOL_DIR,
     UbootError,
     build_uboot_base_cmd,
     ensure_uboot,
+    read_key_mac,
+    require_single_uboot,
     reset_uboot_device,
     sha256_file,
     wait_for_uboot_sg,
@@ -54,9 +59,6 @@ APP_SCRAMBLE_KEY = 0x8D07
 APP_HEAD_SIZE = 0x100
 ENTRY_FMT = "<HHIIBBH16s"
 
-KEY_MAC_SECTOR_ADDR = 0x1FF000
-KEY_MAC_SECTOR_SIZE = 0x1000
-KEY_MAC_IN_SECTOR_OFFSET = 0xF40
 KEY_MAC_ABS_OFFSET = KEY_MAC_SECTOR_ADDR + KEY_MAC_IN_SECTOR_OFFSET  # 0x1FFF40
 
 FULL_RESTORE_END = 0x1FF000   # 0x005000..0x1FEFFF (506 x 4 KiB = 2,072,576 B)
@@ -285,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         ensure_uboot(skip_reboot=args.skip_reboot, vh_port=args.vh_port, tag="t3_restore")
+        require_single_uboot(args.device)
     except UbootError as exc:
         print(f"[t3_restore] ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
@@ -342,6 +345,23 @@ def main(argv: list[str] | None = None) -> int:
             verified = False
             last_rc = 4
             for attempt in range(1, max_attempts + 1):
+                if attempt > 1:  # the meter was re-enumerated, so another one may be connected now
+                    keep_in_uboot_on_write_fail = True
+                    try:
+                        require_single_uboot(args.device)
+                    except UbootError as exc:
+                        print(f"[t3_restore] ERROR: {exc}", file=sys.stderr)
+                        return exc.exit_code
+                    now = read_key_mac(base_cmd, tdp)
+                    if now is None:
+                        print("[t3_restore] ERROR: could not check that this is still the same meter. "
+                              "Not writing again.", file=sys.stderr)
+                        return last_rc
+                    if now != info.key_mac_8b:
+                        print("[t3_restore] ERROR: a different meter is connected now. Nothing was written to it. "
+                              "Connect only the meter this backup is from and restore it again.", file=sys.stderr)
+                        return 7
+                    keep_in_uboot_on_write_fail = False
                 if verify_path.exists():
                     verify_path.unlink()
                 print(

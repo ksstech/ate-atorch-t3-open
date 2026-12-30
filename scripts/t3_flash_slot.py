@@ -8,6 +8,8 @@ SAFETY:
   - Strictly enforces slot size <= 0x133000 (0x5000..0x138000) so VM/BTIF/EXIF/
     key_mac at >= 0x138000 can NEVER be overwritten.
   - Refuses a slot built for another meter model than the firmware found in the device.
+  - Remembers the factory MAC read together with that firmware and compares it before every
+    retry, so a meter swapped after a USB drop is never written.
   - Reads back exact written length from 0x5000 and compares SHA-256 before reset.
 """
 from __future__ import annotations
@@ -23,6 +25,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from t3_model import MODELS, detect_app_model, detect_slot_model, detect_usb_model, may_be_d5p, unscramble_slot
+from t3_restore_stock import validate_key_mac_8b
 from t3_uboot_common import (
     APP_SLOT_MAX_SIZE,
     APP_SLOT_OFFSET,
@@ -35,6 +38,10 @@ from t3_uboot_common import (
     build_uboot_base_cmd,
     ensure_uboot,
     get_usb_backend,
+    key_mac_read_cmd,
+    load_key_mac,
+    read_key_mac,
+    require_single_uboot,
     reset_uboot_device,
     sha256_file,
     validate_slot_file,
@@ -120,6 +127,7 @@ def main() -> int:
 
     try:
         entered = ensure_uboot(skip_reboot=args.skip_reboot, vh_port=args.vh_port, tag="t3_flash")
+        require_single_uboot(args.device)
     except UbootError as exc:
         print(f"[t3_flash] ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
@@ -131,12 +139,15 @@ def main() -> int:
         verify_path = pathlib.Path(td) / "readback.bin"
         base_cmd = build_uboot_base_cmd(device=args.device)
 
-        old_path = pathlib.Path(td) / "installed.bin"
+        old_path, mac_path = pathlib.Path(td) / "installed.bin", pathlib.Path(td) / "key_mac.bin"
         print("[t3_flash] Reading the installed firmware to check the meter model...")
         res = subprocess.run(
-            base_cmd + [f"read 0x{APP_SLOT_OFFSET:x} 0x{APP_SLOT_MAX_SIZE:x} {old_path}"], cwd=str(TOOL_DIR)
+            base_cmd + [f"read 0x{APP_SLOT_OFFSET:x} 0x{APP_SLOT_MAX_SIZE:x} {old_path}", key_mac_read_cmd(mac_path)],
+            cwd=str(TOOL_DIR),
         )
-        if res.returncode != 0 or not old_path.exists() or old_path.stat().st_size != APP_SLOT_MAX_SIZE:
+        key_mac = load_key_mac(mac_path)
+        if (res.returncode != 0 or key_mac is None
+                or not old_path.exists() or old_path.stat().st_size != APP_SLOT_MAX_SIZE):
             print("[t3_flash] ERROR: could not read the installed firmware. Nothing was written.", file=sys.stderr)
             return 4
         installed = unscramble_slot(old_path.read_bytes())
@@ -146,6 +157,12 @@ def main() -> int:
             reset_uboot_device(base_cmd, tag="t3_flash")
             return 7
         print(f"[t3_flash] Meter model: {target}")
+        try:
+            validate_key_mac_8b(key_mac)
+        except ValueError:
+            print("[t3_flash] WARNING: this meter has no valid factory MAC, so it cannot be recognised again "
+                  "after a USB drop. Not retrying if the write fails.", file=sys.stderr)
+            max_attempts = 1
 
         # R1-10 + R2-02: write + readback BEFORE reset, with UBOOT re-wait & retry on transient USB drop
         wr_cmd = base_cmd + [
@@ -155,6 +172,22 @@ def main() -> int:
         verified = False
         last_rc = 4
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1:  # the meter was re-enumerated, so another one may be connected now
+                try:
+                    require_single_uboot(args.device)
+                except UbootError as exc:
+                    print(f"[t3_flash] ERROR: {exc}", file=sys.stderr)
+                    return exc.exit_code
+                now = read_key_mac(base_cmd, pathlib.Path(td))
+                if now is None:
+                    print("[t3_flash] ERROR: could not check that this is still the same meter. Not writing again.",
+                          file=sys.stderr)
+                    return last_rc
+                if now != key_mac:
+                    print("[t3_flash] ERROR: a different meter is connected now. Nothing was written to it.\n"
+                          "  The first meter may be partly written: connect only that one and flash it again. If its "
+                          "firmware is not recognised, add --model.", file=sys.stderr)
+                    return 7
             if verify_path.exists():
                 verify_path.unlink()
             print(f"[t3_flash] Attempt {attempt}/{max_attempts}: writing slot to 0x5000 and reading back (staying in UBOOT)...")

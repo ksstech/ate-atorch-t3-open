@@ -265,11 +265,11 @@ What `t3_flash_slot.py` enforces automatically:
 - **Hard upper bound:** refuses any slot that would write at or above `0x138000` (protects VM, BT MAC, and factory calibration).
 - **Meter model:** reads the installed firmware first and refuses a slot built for another model. A known mismatch is always refused; if the wrong firmware was flashed before, restore the meter's own backup first (§10.1). If the installed firmware cannot be recognised (for example after an interrupted write), confirm the model printed on the meter with `--model T3` or `--model XT369P`.
 - **Alignment:** verifies 32-byte alignment of the slot image.
-- **Verify-before-reset:** writes `0x5000..`, reads back the entire written range while still in `BR35UBOOT1.00`, compares exact SHA-256 against the source file, and **only then** issues `reset`. On mismatch, it retries (default `--retries 3`) and leaves the device in UBOOT if all retries fail.
+- **Verify-before-reset:** writes `0x5000..`, reads back the entire written range while still in `BR35UBOOT1.00`, compares exact SHA-256 against the source file, and **only then** issues `reset`. On mismatch, it retries (default `--retries 3`) after checking by the factory MAC that the same meter is still connected, and leaves the device in UBOOT if all retries fail.
 - **Useful flags:**
   - `--skip-reboot` — flash directly when the device is already sitting in `BR35UBOOT1.00` (e.g. after a retry or two-button entry).
   - `--retries <n>` — number of write+readback attempts (default `3`).
-  - `--device </dev/sgX>` — explicitly select a SCSI generic device if multiple exist.
+  - `--device </dev/sgX>` — explicitly select a SCSI generic device; required if several meters are in UBOOT.
 - **Physical two-button UBOOT entry:** While this firmware is running, pressing **both physical buttons together** (PB07 right + PA11 left) reboots the T3 into `BR35UBOOT1.00` (the screen freezes until flashed or power-cycled). Power-cycle to return to normal operation.
 
 ---
