@@ -151,6 +151,7 @@ scripts/build_f1.sh
   - `JOBS=<n>` — parallel make jobs (default `nproc`)
   - `CLEAN=0|1` — run `make clean` before compiling (default `0`)
   - `ALLOW_UNPINNED_REF=0|1` — bypass `.ref/Open-Atorch-T3` commit pin check (default `0`)
+  - `CONTAINER_ENGINE=docker|podman` — container engine (default: `docker` if installed, else `podman`)
 - **Why packed slots are never published:** GitHub Releases publish the CI-built unified `app.bin` and `SHA256SUMS`. Packed slot images embed `54,048 B` of copyrighted OEM resource data extracted from your own device backup and are never distributed — you always pack `app.bin` locally with your own template (§6 / §6a).
 
 ---

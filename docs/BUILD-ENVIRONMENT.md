@@ -108,6 +108,16 @@ scripts/build_f1.sh
 
 Expected output: `build/t3-f1-scpi-slot.bin` (`1,004 KiB` / `1,028,096 B`, `81.8%` of `0x133000` for unified `0.5.3-scpi`; `1,024,640 B` / `81.5%` unpadded payload) with printed SHA-256.
 
+#### Using Podman instead of Docker
+
+`scripts/build_f1.sh` also runs with rootless Podman (`sudo apt-get install -y podman`; no `docker` group needed):
+
+```bash
+CONTAINER_ENGINE=podman scripts/build_f1.sh
+```
+
+Podman keeps its own images, so the first run builds the image again. If an earlier Docker build left root-owned files in `.ref/Open-Atorch-T3`, the script stops and prints the `chown` command to run. `scripts/build_ref_meter.sh` still requires Docker Compose.
+
 ### Step 5 — Direct-USB Readback-Verified Flash
 
 ```bash
