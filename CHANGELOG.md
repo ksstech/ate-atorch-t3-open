@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+---
+
+## [0.6.2] — 2026-12-30
+
 ### Added
 - **Automatic Current Direction With Persistent Override (`SENSe:CURRent:REVerse ON|OFF`, `SENSe:CURRent:REVerse:AUTO ON|OFF`, `SETTINGS` → `REVERSE`, default `AUTO`; PR #5, thanks to Radek Sipka `@rsipka`):**
   - Some units (seen on a `T3/P/L` shipped with stock `V2.0.3`) read Bottom → Top flow as `-A`, with meter self-draw appearing on Bottom-port supply instead of Top. Reversing negates the zero-corrected shunt current, so the reading, arrow, graphs, and logs all follow the `Bottom → Top = +A` convention.
@@ -14,6 +18,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Stored as two flags in a previously reserved `T3C1` byte (`+92`, with `MASK` `0x04`; bit 0 = fixed `ON`, bit 1 = fixed `OFF`), so existing records load as `AUTO` and `<= v0.6.1` firmware still accepts new records. The on-device card saves immediately without persisting other unsaved calibration; over SCPI use `CALibration:STORe`.
 - **Rootless Podman Support (`scripts/build_f1.sh`, `docs/BUILD-ENVIRONMENT.md`, `docs/INSTALL.md` §5; PR #4, thanks to Radek Sipka `@rsipka`):** `CONTAINER_ENGINE=docker|podman` selects the container engine. The default is still Docker, with Podman used when `docker` is not installed.
 - **Stock `V2.0.3` Template Converter (`scripts/convert_template_v203.py`, `docs/INSTALL.md` §6; PR #3, thanks to Radek Sipka `@rsipka`):** Rewrites a local `V2.0.3` OEM slot template (`VM` at `0x133000`) to the `V2.0.4` layout (`VM` at `0x138000`) so `patch_slot_header.py` accepts the packed slot. Keeps `app.bin` and OEM resources byte-identical, drops old `VM` bytes, and refuses any other layout. Tested on one `V2.0.3` unit over USB; BLE OTA is untested.
+- **Hardware & Flash-Layout Revision Documentation (`docs/hardware/ac707n-br35-technical-notes.md` §2.6 & §6.1, `docs/USER-GUIDE.md` §9, `docs/INSTALL.md` §6):** Documented `ENS220`/`V2.0.4` vs `BMP280`/`GXCAS I340U`/`V2.0.3` differences, the `0x133000` vs `0x138000` `VM` layout and BLE OTA `0x12A000..0x137FFF` collision risk, and the self-draw-free Top/Bottom input port recommendations for each board revision.
+
+### Fixed
+- **Boot `0x77` I²C NACK on `ENS220` Boards (`firmware/core/t3_meas.h`):** Updated `t3_board_identify()` to probe `0x77` (`is_probe = 1`) before reading register `0xD0` (`is_probe = 0`), preventing an expected `BUS1` `NACK` and `consec_err++` during `ENS220` startup.
+- **`CALibration:LOAD` vs `REVERSE` Mutex Race (`firmware/core/t3_sampler.c`, `tests/host/test_cal_race.py`; PR #5):** Held `s_cfg_mutex` until loaded calibration values are applied to RAM.
+
+### Verification
+- **Host tests:** `1697/1697` C99 plain & ASan/UBSan/LSan (`-Wall -Wextra -Werror`, GCC 13.3.0 & Apple Clang), `23/23` `test_gateway.py`, `13/13` `test_uboot_scripts.py`, `5/5` `test_ota.py`, `1/1` `test_cal_race.py`.
+- **Live `ENS220` (`V2.0.4`) verification (`T3-Orange`):** Wireless BLE OTA of PR #5 (`93645c0`, zero power drop to RPi 5 load), `BOARD? = ENS220,OK`, `AUTO? = 1`, `REV? = 0`, `Bottom → Top = +A` parity, `*RST`/`CAL:STOR`/`CAL:LOAD`/`SYST:REBoot` persistence, 3-tap `SETTINGS → REVERSE` cycle, `t3_ui_autotest.py --no-camera` `21/21`, and `301.1 s` BLE soak (`LMAX = 12 ms`, `0` errors, `0` reboots, `0` new I²C faults).
 
 ---
 

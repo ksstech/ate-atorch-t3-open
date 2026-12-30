@@ -6,7 +6,7 @@
 #ifndef T3_VERSION_H
 #define T3_VERSION_H
 
-#define T3_FW_VERSION   "0.6.1-scpi"
+#define T3_FW_VERSION   "0.6.2-scpi"
 #ifndef T3_BUILD_SHA
 #define T3_BUILD_SHA    "dev"
 #endif
