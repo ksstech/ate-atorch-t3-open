@@ -337,7 +337,7 @@ Tags are at most 11 characters. All 68 tags in firmware:
 | `CFG_THEME` | `SYS` | `6` | theme number `0..5` | `0`=SCPI, `1`=UI |
 | `CFG_FONT` | `SYS` | `6` | `0`=PIXEL, `1`=SMOOTH | `0`=SCPI, `1`=UI |
 | `CFG_UNITS` | `SYS` | `6` | `0`=hidden, `1`=shown | `0`=SCPI, `1`=UI |
-| `CFG_UI_ERR` | `SYS` | `4` | `-1` = display settings could not be saved | `0` |
+| `CFG_UI_ERR` | `SYS` | `4` | `-1` = display settings could not be saved | failed tries: `1` = will retry, `5` = gave up until the next change |
 | `USB_HID_ADV` | `SYS` | `5` | `0`=boot, `1`=live attach | `0` (`usb_otg_online(0) == SLAVE_MODE`) |
 | `REM_LOCK` | `SYS` | `5` | `1`=locked, `0`=unlocked | `0`=SCPI, `1`=`*RST`, `2`=local 3 s hold, `3`=BLE disc |
 | `DIAG_BURST` | `SYS` | `7` | `i` | `n` |

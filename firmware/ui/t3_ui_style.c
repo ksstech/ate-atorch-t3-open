@@ -236,3 +236,38 @@ int t3_ui_cfg_load(t3_fs_engine_t *fs, t3_ui_cfg_t *cfg)
     if (rd != (lfs_ssize_t)sizeof(rec)) return -1;
     return t3_ui_cfg_decode(rec, cfg);
 }
+
+/* --- When to save --- */
+
+void t3_ui_save_changed(t3_ui_save_t *s)
+{
+    s->changed = 1U;
+}
+
+int t3_ui_save_due(t3_ui_save_t *s, uint32_t now_ms)
+{
+    if (s->changed) {
+        s->changed = 0U;
+        s->pending = 1U;
+        s->fails   = 0U;
+        s->from_ms = now_ms;
+        s->wait_ms = T3_UI_SAVE_DELAY_MS;
+    }
+    return (s->pending && (uint32_t)(now_ms - s->from_ms) >= s->wait_ms) ? 1 : 0;
+}
+
+int t3_ui_save_done(t3_ui_save_t *s, int ok, uint32_t now_ms)
+{
+    static const uint32_t retry_ms[T3_UI_SAVE_TRIES - 1U] = { 5000U, 30000U, 120000U, 600000U };
+    if (ok) {
+        s->pending = 0U;
+        return 0;
+    }
+    if (++s->fails >= T3_UI_SAVE_TRIES) {
+        s->pending = 0U;
+        return 1;
+    }
+    s->from_ms = now_ms;
+    s->wait_ms = retry_ms[s->fails - 1U];
+    return (s->fails == 1U) ? 1 : 0;
+}

@@ -1533,27 +1533,23 @@ void t3_sampler_fs_boot_init(void)
     }
 }
 
-#define T3_UI_CFG_SAVE_DELAY_MS 1000U
-static volatile uint32_t s_ui_cfg_changed_ms;
-static volatile uint8_t  s_ui_cfg_dirty;
+static t3_ui_save_t s_ui_save;
 
 void t3_sampler_ui_cfg_changed(void)
 {
-    s_ui_cfg_changed_ms = t3_now_ms();
-    s_ui_cfg_dirty      = 1U;
+    t3_ui_save_changed(&s_ui_save);
 }
 
 static void ui_cfg_save_tick(uint32_t now_ms)
 {
-    if (!s_ui_cfg_dirty || (uint32_t)(now_ms - s_ui_cfg_changed_ms) < T3_UI_CFG_SAVE_DELAY_MS) return;
-    s_ui_cfg_dirty = 0U; /* before reading the values: a change during the save triggers another one */
+    if (!t3_ui_save_due(&s_ui_save, now_ms)) return;
     t3_ui_cfg_t cfg = { t3_ui_get_theme(), t3_ui_get_font(), T3_HOME_DEFAULT, t3_ui_get_units() };
     (void)t3_ui_get_home_layout(&cfg.home);
     os_mutex_pend(&s_fs_mutex, 0);
     int rc = t3_ui_cfg_save(&s_fs, &cfg);
     os_mutex_post(&s_fs_mutex);
-    if (rc != 0) {
-        t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "CFG_UI_ERR", rc, 0);
+    if (t3_ui_save_done(&s_ui_save, rc == 0, t3_now_ms())) {
+        t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "CFG_UI_ERR", rc, (int32_t)s_ui_save.fails);
     }
 }
 
