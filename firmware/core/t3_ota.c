@@ -4,6 +4,7 @@
  * Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
  */
 #include "t3_ota.h"
+#include "t3_model.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -899,8 +900,13 @@ typedef struct {
     uint32_t app_crc32;
     uint16_t dcrc1;
     uint16_t dcrc0;
+    uint8_t  tag_len;  /* matched bytes of k_model_tag; all of them once it was found */
     t3_ota_t *ota;
 } ota_dryrun_ctx_t;
+
+/* Start of the *IDN? reply, present in every release. Its first letter does not occur again. */
+static const char k_model_tag[] = "ATORCH," T3_MODEL_NAME ",";
+#define OTA_MODEL_TAG_LEN (sizeof(k_model_tag) - 1U)
 
 static int dryrun_emit_byte(void *ctx, uint8_t b)
 {
@@ -909,6 +915,10 @@ static int dryrun_emit_byte(void *ctx, uint8_t b)
     d->dcrc1 = ota_crc16_xmodem_step(d->dcrc1, b);
     d->dcrc0 = ota_crc16_xmodem_step(d->dcrc0, b);
     d->out_len++;
+    if (d->tag_len < OTA_MODEL_TAG_LEN) {
+        if (b == (uint8_t)k_model_tag[d->tag_len]) d->tag_len++;
+        else d->tag_len = (b == (uint8_t)k_model_tag[0]) ? 1U : 0U;
+    }
     if ((d->out_len & 0x3FFFU) == 0U && d->ota && d->ota->ops && d->ota->ops->delay_ms) {
         d->ota->ops->delay_ms(d->ota->ops_ctx, 10U);
     }
@@ -1140,6 +1150,12 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     if (drc != 0 || dr.out_len != app_len || dr.app_crc32 != app_crc32 || dr.dcrc1 != app_dcrc1) {
         ota->dcrc0_valid = 0U;
         if (detail && dcap) snprintf(detail, dcap, "lzma_verify_err_%d", drc);
+        return -1;
+    }
+    /* Another meter's image has the same chip and format, but other voltage and current scaling */
+    if (dr.tag_len != OTA_MODEL_TAG_LEN) {
+        ota->dcrc0_valid = 0U;
+        if (detail && dcap) snprintf(detail, dcap, "wrong_model");
         return -1;
     }
 

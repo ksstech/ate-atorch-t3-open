@@ -27,6 +27,8 @@ _MARKERS = {
     "T3": (b"ATORCH,T3,", b"\x00T3_BLE\x00"),
     "XT369P": (b"ATORCH,XT369P,", b"\x00XT369P_BLE\x00"),
 }
+# The D5P runs the same stock firmware as the XT369P, but has another current scale.
+_D5P_STOCK_MARKER = b"\x00XT369P_BLE\x00"
 T3O1_MAGIC = b"T3O1"
 T3O1_HEADER_SIZE = 64
 
@@ -37,10 +39,26 @@ def detect_app_model(app: bytes | bytearray) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
+def unscramble_slot(slot: bytes | bytearray) -> bytes:
+    """Unscramble an image that starts at flash address 0x5000."""
+    return bytes(transform_slot_prefix(slot, len(slot) - len(slot) % 32))
+
+
 def detect_slot_model(slot: bytes | bytearray) -> str | None:
     """Return the model of a scrambled image that starts at flash address 0x5000."""
-    size = len(slot) - len(slot) % 32
-    return detect_app_model(transform_slot_prefix(slot, size))
+    return detect_app_model(unscramble_slot(slot))
+
+
+def may_be_d5p(app: bytes | bytearray) -> bool:
+    """True if this unscrambled firmware does not tell whether the meter is an XT369P or a D5P."""
+    return _D5P_STOCK_MARKER in app
+
+
+def detect_usb_model(product: str) -> str | None:
+    """Return "T3", "XT369P" or "D5P" from the USB product name of stock firmware, else None."""
+    words = product.split()  # the update bootloader reports "D5P_369P", which names no single model
+    found = [m for m in (*MODELS, "D5P") if m in words]
+    return found[0] if len(found) == 1 else None
 
 
 def detect_image_model(image: bytes) -> str | None:

@@ -103,15 +103,18 @@ def ensure_uboot(
     skip_reboot: bool,
     vh_port: str | None,
     tag: str = "t3_uboot",
-) -> None:
-    """Ensure a BR35UBOOT1.00 /dev/sg* device is present (entering UBOOT via EP0 if needed)."""
+) -> bool:
+    """Ensure a BR35UBOOT1.00 /dev/sg* device is present (entering UBOOT via EP0 if needed).
+
+    Returns True if this call moved a meter from APP mode to UBOOT, False if one was there already.
+    """
     if skip_reboot:
         if not wait_for_uboot_sg(timeout_s=25, vh_port=vh_port, tag=tag):
             raise UbootError("--skip-reboot set but no BR35UBOOT1.00 found on /dev/sg*", exit_code=3)
-        return
+        return False
 
     if wait_for_uboot_sg(timeout_s=2, vh_port=vh_port, tag=tag):
-        return
+        return False
 
     print(f"[{tag}] No BR35UBOOT device yet; triggering UBOOT via USB EP0...")
     rc = subprocess.run([sys.executable, str(PROBE_SCRIPT), "--reboot"]).returncode
@@ -120,6 +123,7 @@ def ensure_uboot(
     print(f"[{tag}] Waiting up to 25s for BR35UBOOT1.00 (/dev/sg*)...")
     if not wait_for_uboot_sg(timeout_s=25, vh_port=vh_port, tag=tag):
         raise UbootError("Timed out waiting for BR35UBOOT1.00 on /dev/sg*", exit_code=3)
+    return True
 
 
 def build_uboot_base_cmd(device: str | None = None) -> list[str]:

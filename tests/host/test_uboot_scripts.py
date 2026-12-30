@@ -151,7 +151,8 @@ class TestModelCheck(unittest.TestCase):
     T3_NEW, T3_STOCK = b"ATORCH,T3,%s,%s", b"\x00T3_BLE\x00"
     XT_NEW, XT_STOCK = b"ATORCH,XT369P,%s,%s", b"\x00XT369P_BLE\x00"
 
-    def _flash(self, slot_text: bytes, installed: bytes, *extra: str, product: str = "") -> tuple[int, list[str]]:
+    def _flash(self, slot_text: bytes, installed: bytes, *extra: str, product: str = "",
+               entered: bool = True) -> tuple[int, list[str]]:
         slot_bytes, cmds = _scrambled_slot(slot_text, 4096), []
 
         def fake_run(cmd, cwd=None, **kwargs):
@@ -168,29 +169,49 @@ class TestModelCheck(unittest.TestCase):
             slot = pathlib.Path(td) / "slot.bin"
             slot.write_bytes(slot_bytes)
             with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot), *extra]), \
-                 mock.patch.object(t3_flash_slot, "ensure_uboot"), \
+                 mock.patch.object(t3_flash_slot, "ensure_uboot", return_value=entered), \
                  mock.patch.object(t3_flash_slot, "read_app_product", return_value=product), \
                  mock.patch.object(subprocess, "run", side_effect=fake_run):
                 return t3_flash_slot.main(), cmds
 
+    FLASHED, REFUSED = (0, ["read", "write", "read", "reset"]), (7, ["read", "reset"])
+    XT_USB = "ATORCH XT369P V2.0.3"
+
     def test_matching_models_are_flashed(self) -> None:
-        for slot, installed in ((self.T3_NEW, self.T3_STOCK), (self.T3_NEW, self.T3_NEW),
-                                (self.XT_NEW, self.XT_STOCK), (self.XT_NEW, self.XT_NEW)):
-            self.assertEqual(self._flash(slot, installed), (0, ["read", "write", "read", "reset"]))
+        for slot, installed in ((self.T3_NEW, self.T3_STOCK), (self.T3_NEW, self.T3_NEW), (self.XT_NEW, self.XT_NEW)):
+            self.assertEqual(self._flash(slot, installed), self.FLASHED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, product=self.XT_USB), self.FLASHED)
 
     def test_other_model_is_never_written(self) -> None:
-        for slot, installed in ((self.T3_NEW, self.XT_STOCK), (self.XT_NEW, self.T3_STOCK),
-                                (self.XT_NEW, b"nothing known"), (self.T3_NEW, self.T3_NEW + self.XT_STOCK)):
-            self.assertEqual(self._flash(slot, installed), (7, ["read", "reset"]))
+        for slot, installed, model in ((self.T3_NEW, self.XT_STOCK, "T3"), (self.XT_NEW, self.T3_STOCK, "XT369P"),
+                                       (self.T3_NEW, self.XT_NEW, "T3"), (self.XT_NEW, self.T3_NEW, "XT369P")):
+            for extra in ((), ("--model", model), ("--model", model, "--skip-reboot")):
+                self.assertEqual(self._flash(slot, installed, *extra), self.REFUSED)
+        self.assertEqual(self._flash(self.T3_NEW, self.T3_STOCK, "--model", "T3", product=self.XT_USB), (7, []))
 
-    def test_model_option_and_unknown_slot(self) -> None:
-        self.assertEqual(self._flash(self.XT_NEW, b"", "--model", "XT369P"), (0, ["write", "read", "reset"]))
+    def test_unrecognised_firmware_needs_the_model(self) -> None:
+        for installed in (b"nothing known", self.T3_NEW + self.XT_STOCK):
+            self.assertEqual(self._flash(self.XT_NEW, installed), self.REFUSED)
+            self.assertEqual(self._flash(self.XT_NEW, installed, "--model", "XT369P"), self.FLASHED)
         self.assertEqual(self._flash(self.XT_NEW, b"", "--model", "T3"), (1, []))
         self.assertEqual(self._flash(b"other", self.T3_STOCK), (1, []))
+
+    def test_stock_shared_with_d5p_needs_usb_name_or_model(self) -> None:
+        # No USB name, bootloader started by hand, or the USB name of another meter
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK), self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, "--skip-reboot", product=self.XT_USB, entered=False),
+                         self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, product=self.XT_USB, entered=False), self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, "--model", "XT369P", "--skip-reboot"), self.FLASHED)
 
     def test_d5p_is_refused(self) -> None:
         for extra in ((), ("--model", "XT369P")):
             self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, *extra, product="ATORCH D5P V2.0.3"), (7, []))
+
+    def test_usb_names(self) -> None:
+        for product, model in (("ATORCH T3 V2.0.4", "T3"), (self.XT_USB, "XT369P"), ("ATORCH D5P V2.0.3", "D5P"),
+                               ("ATORCH D5P_369P V1.0.1", None), ("", None)):
+            self.assertEqual(t3_model.detect_usb_model(product), model)
 
     def test_pack_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:

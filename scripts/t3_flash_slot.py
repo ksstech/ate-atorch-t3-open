@@ -22,7 +22,7 @@ _SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from t3_model import MODELS, detect_slot_model
+from t3_model import MODELS, detect_app_model, detect_slot_model, detect_usb_model, may_be_d5p, unscramble_slot
 from t3_uboot_common import (
     APP_SLOT_MAX_SIZE,
     APP_SLOT_OFFSET,
@@ -58,6 +58,27 @@ def read_app_product() -> str:
     return ""
 
 
+def model_problem(target: str, installed: str | None, d5p_possible: bool,
+                  usb_model: str | None, confirmed: str | None) -> str | None:
+    """Say why a slot for the target model must not be written, or return None if it may be.
+
+    A known mismatch is always refused. --model (confirmed) only settles what the meter cannot tell.
+    """
+    if installed is not None and installed != target:
+        return (f"this slot is for {target}, but the meter runs {installed} firmware. If the wrong firmware "
+                "was flashed before, restore the meter's own backup first (docs/INSTALL.md §10.1).")
+    if confirmed == target:
+        return None
+    if installed is None:
+        return (f"the installed firmware is not recognised. If the name printed on the meter is {target}, "
+                f"run this again with --model {target}.")
+    if d5p_possible and usb_model != target:
+        return ("this stock firmware runs on both the XT369P and the unsupported D5P, and the USB name of the "
+                "meter could not be read. If the name printed on the meter is XT369P, run this again with "
+                "--model XT369P. Never do this on a D5P.")
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Flash & readback-verify T3 0x5000 slot")
     parser.add_argument("--slot", type=pathlib.Path, required=True, help="Packed slot .bin")
@@ -66,7 +87,8 @@ def main() -> int:
     parser.add_argument("--skip-reboot", action="store_true", help="Device is already in BR35UBOOT1.00")
     parser.add_argument("--retries", type=int, default=3, help="Max write+verify attempts on transient USB drop (default 3)")
     parser.add_argument("--model", choices=MODELS, default=None,
-                        help="Model of the connected meter; only needed when its firmware cannot be recognised")
+                        help="Confirm the model printed on the meter, when the script cannot tell it. "
+                             "Does not override a known mismatch")
     args = parser.parse_args()
 
     slot = args.slot.expanduser().resolve()
@@ -89,42 +111,41 @@ def main() -> int:
     print(f"[t3_flash] Slot: {slot} ({size} B = 0x{size:x}, SHA-256={want_sha})")
     print(f"[t3_flash] Write range: 0x{APP_SLOT_OFFSET:x}..0x{APP_SLOT_OFFSET + size:x} (< 0x138000 VM boundary)")
 
-    # Stock XT369P firmware also runs on the D5P, which has another current scale. Only the USB name differs.
-    if not args.skip_reboot and "D5P" in read_app_product():
-        print("[t3_flash] ERROR: the connected meter is a D5P, which is not supported.", file=sys.stderr)
+    target = slot_model or args.model
+    usb_model = None if args.skip_reboot else detect_usb_model(read_app_product())
+    if usb_model is not None and usb_model != target:
+        print(f"[t3_flash] ERROR: this slot is for {target}, but the connected meter is a {usb_model}. "
+              "Nothing was written.", file=sys.stderr)
         return 7
 
     try:
-        ensure_uboot(skip_reboot=args.skip_reboot, vh_port=args.vh_port, tag="t3_flash")
+        entered = ensure_uboot(skip_reboot=args.skip_reboot, vh_port=args.vh_port, tag="t3_flash")
     except UbootError as exc:
         print(f"[t3_flash] ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
+    if not entered:
+        usb_model = None  # another meter was in UBOOT already, so the USB name is not from this one
 
     max_attempts = max(1, args.retries)
     with tempfile.TemporaryDirectory() as td:
         verify_path = pathlib.Path(td) / "readback.bin"
         base_cmd = build_uboot_base_cmd(device=args.device)
 
-        if args.model is None:
-            old_path = pathlib.Path(td) / "installed.bin"
-            print("[t3_flash] Reading the installed firmware to check the meter model...")
-            res = subprocess.run(
-                base_cmd + [f"read 0x{APP_SLOT_OFFSET:x} 0x{APP_SLOT_MAX_SIZE:x} {old_path}"], cwd=str(TOOL_DIR)
-            )
-            if res.returncode != 0 or not old_path.exists() or old_path.stat().st_size != APP_SLOT_MAX_SIZE:
-                print("[t3_flash] ERROR: could not read the installed firmware. Nothing was written.", file=sys.stderr)
-                return 4
-            dev_model = detect_slot_model(old_path.read_bytes())
-            if dev_model != slot_model:
-                print(
-                    f"[t3_flash] ERROR: this slot is for {slot_model}, but the meter runs "
-                    f"{dev_model or 'unrecognised'} firmware. Nothing was written.\n"
-                    "  If you are sure which meter is connected, name it with --model.",
-                    file=sys.stderr,
-                )
-                reset_uboot_device(base_cmd, tag="t3_flash")
-                return 7
-            print(f"[t3_flash] Meter model: {dev_model}")
+        old_path = pathlib.Path(td) / "installed.bin"
+        print("[t3_flash] Reading the installed firmware to check the meter model...")
+        res = subprocess.run(
+            base_cmd + [f"read 0x{APP_SLOT_OFFSET:x} 0x{APP_SLOT_MAX_SIZE:x} {old_path}"], cwd=str(TOOL_DIR)
+        )
+        if res.returncode != 0 or not old_path.exists() or old_path.stat().st_size != APP_SLOT_MAX_SIZE:
+            print("[t3_flash] ERROR: could not read the installed firmware. Nothing was written.", file=sys.stderr)
+            return 4
+        installed = unscramble_slot(old_path.read_bytes())
+        problem = model_problem(target, detect_app_model(installed), may_be_d5p(installed), usb_model, args.model)
+        if problem:
+            print(f"[t3_flash] ERROR: {problem} Nothing was written.", file=sys.stderr)
+            reset_uboot_device(base_cmd, tag="t3_flash")
+            return 7
+        print(f"[t3_flash] Meter model: {target}")
 
         # R1-10 + R2-02: write + readback BEFORE reset, with UBOOT re-wait & retry on transient USB drop
         wr_cmd = base_cmd + [

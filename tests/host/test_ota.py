@@ -59,7 +59,7 @@ class TestOtaPush(unittest.TestCase):
         if not test_scpi_bin.exists():
             self.skipTest("build/host/test_scpi not built")
         # 80 KiB mixed compressible + incompressible app.bin -> real Python LZMA1 preset=6
-        app_raw = (b"\x01\x02\x03\x04\x05\x06\x07\x08" * 5120) + os.urandom(40960)
+        app_raw = (b"\x01\x02\x03\x04\x05\x06\x07\x08" * 5120) + b"ATORCH,T3,".ljust(32, b"\0") + os.urandom(40960)
         img, _ = t3_ota_push.pack_t3o1_bytes(app_raw)
         with tempfile.TemporaryDirectory() as td:
             t3o1_p = pathlib.Path(td) / "test.t3ota"
@@ -71,6 +71,26 @@ class TestOtaPush(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             self.assertIn("--verify-t3o1 PASS", res.stdout)
+
+    def test_meter_refuses_image_for_other_model(self) -> None:
+        host = REPO_ROOT / "build" / "host"
+        meters = {"T3": host / "test_scpi", "XT369P": host / "test_scpi_xt369p"}
+        if not all(p.exists() for p in meters.values()):
+            self.skipTest("host test programs not built")
+        images = {"T3": b"AATORCH,T3,%s,%s\0", "XT369P": b"ATORATORCH,XT369P,%s,%s\0",
+                  "stock T3": b"\0T3_BLE\0", "unmarked": b"ATORCH,T3"}
+        with tempfile.TemporaryDirectory() as td:
+            app_p, img_p = pathlib.Path(td) / "app.bin", pathlib.Path(td) / "app.t3ota"
+            for name, text in images.items():
+                app = bytes(8192) + text.ljust(64, b"\0") + os.urandom(8192)
+                app_p.write_bytes(app)
+                img_p.write_bytes(t3_ota_push.pack_t3o1_bytes(app)[0])
+                for meter, binary in meters.items():
+                    with self.subTest(image=name, meter=meter):
+                        res = subprocess.run([str(binary), "--verify-t3o1", str(img_p), str(app_p)],
+                                             capture_output=True, text=True)
+                        self.assertEqual(res.returncode, 0 if name == meter else 3, res.stdout + res.stderr)
+                        self.assertIn("PASS" if name == meter else "REFUSED (wrong_model)", res.stdout)
 
     def test_image_for_other_meter_is_not_sent(self) -> None:
         app = b"\xff" * 64 + b"ATORCH,XT369P,%s,%s\x00" + os.urandom(64)

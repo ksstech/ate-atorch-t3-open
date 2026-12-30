@@ -236,6 +236,8 @@ MODEL=XT369P scripts/pack_slot.sh ate-atorch-t3-open-<tag>-xt369p-app.bin
 .venv/bin/python scripts/t3_flash_slot.py --slot build/xt369p-f1-scpi-slot.bin
 ```
 
+The stock XT369P firmware also runs on the D5P, so the script tells them apart by the USB name. If the meter is already in `BR35UBOOT1.00`, or its USB name cannot be read, the script stops and asks you to check the name printed on the meter and add `--model XT369P`. Never do this on a D5P: it is not supported and its current reading would be wrong.
+
 Releases have no `.t3ota` file for the XT369P, because BLE OTA has not been tested on it.
 
 **Way back to stock:** while the new firmware runs, hold both buttons to enter `BR35UBOOT1.00` and restore your backup (§10.1). If it does not start, use the two-button bootloader (§10.3) with a file cut from your own backup, never with the T3's update file:
@@ -261,7 +263,7 @@ With the T3 side **`[HID]`** port connected to your Linux flash host:
 
 What `t3_flash_slot.py` enforces automatically:
 - **Hard upper bound:** refuses any slot that would write at or above `0x138000` (protects VM, BT MAC, and factory calibration).
-- **Meter model:** reads the installed firmware first and refuses a slot built for another model. If the installed firmware cannot be recognised (for example after an interrupted write), name the connected meter with `--model T3` or `--model XT369P`.
+- **Meter model:** reads the installed firmware first and refuses a slot built for another model. A known mismatch is always refused; if the wrong firmware was flashed before, restore the meter's own backup first (§10.1). If the installed firmware cannot be recognised (for example after an interrupted write), confirm the model printed on the meter with `--model T3` or `--model XT369P`.
 - **Alignment:** verifies 32-byte alignment of the slot image.
 - **Verify-before-reset:** writes `0x5000..`, reads back the entire written range while still in `BR35UBOOT1.00`, compares exact SHA-256 against the source file, and **only then** issues `reset`. On mismatch, it retries (default `--retries 3`) and leaves the device in UBOOT if all retries fail.
 - **Useful flags:**
