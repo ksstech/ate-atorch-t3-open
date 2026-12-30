@@ -7907,6 +7907,124 @@ int main(int argc, char **argv)
         g_pass += 4;
     }
 
+    /* 48. Local ZERO CURRENT? dialog: opens and cancels on a press, confirms only by a 1 s hold */
+    {
+        const t3_zdlg_in_t OK = T3_ZDLG_IN_CONFIRM, NO = T3_ZDLG_IN_CANCEL, ELSE = T3_ZDLG_IN_OTHER;
+        const t3_zdlg_hold_t TCH = T3_ZDLG_HOLD_TOUCH, KEY = T3_ZDLG_HOLD_KEY;
+        const uint32_t bases[] = { 1000U, 0xFFFFFFFFU - 200U, 0xFFFFFFFFU - 800U, 0xFFFFFFFFU - 9000U,
+                                   0x7FFFFFFFU - 200U };
+        for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+            const uint32_t t = bases[i];
+            const uint32_t s = t + 50U; /* first drawn */
+            t3_zdlg_t d;
+            memset(&d, 0, sizeof(d));
+#define ZD_OPEN() do { t3_zdlg_cancel(&d); assert(t3_zdlg_open(&d, 0U, t) == 1); t3_zdlg_shown(&d, s); } while (0)
+
+            /* 48a. Nothing happens while closed; a blocked dialog does not open */
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t) == 0 && t3_zdlg_hold_step(&d, 1U, 0U, t + 9000U) == 0);
+            assert(t3_zdlg_open(&d, 1U, t) == 0 && d.active == 0U);
+
+            /* 48b. No hold before the dialog is drawn */
+            assert(t3_zdlg_open(&d, 0U, t) == 1 && t3_zdlg_open(&d, 0U, t + 1U) == 0);
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t + 10U) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, t + 5000U) == 0 && d.active == 1U);
+
+            /* 48c. Fires once, exactly at 1000 ms, for touch and key */
+            for (int k = 0; k < 2; k++) {
+                ZD_OPEN();
+                assert(t3_zdlg_hold_start(&d, k ? KEY : TCH, 0U, s + 300U) == 1);
+                assert(t3_zdlg_hold_start(&d, k ? TCH : KEY, 0U, s + 600U) == 0); /* one hold at a time */
+                assert(t3_zdlg_progress(&d, 94U, s + 300U) == 0U);
+                assert(t3_zdlg_progress(&d, 94U, s + 800U) == 47U);
+                assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1299U) == 0 && d.active == 1U);
+                assert(t3_zdlg_progress(&d, 94U, s + 1300U) == 94U);
+                assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1300U) == 1 && d.active == 0U);
+                assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1340U) == 0);
+                assert(t3_zdlg_progress(&d, 94U, s + 1340U) == 0U);
+            }
+
+            /* 48d. Early release resets and keeps the dialog; holds do not add up. A release seen
+             * only after 1 s (slow loop) does not zero either. */
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 100U) == 1);
+            assert(t3_zdlg_hold_step(&d, 0U, 0U, s + 1099U) == 0 && d.active == 1U && d.hold == 0U);
+            assert(t3_zdlg_progress(&d, 94U, s + 1099U) == 0U);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1100U) == 0 && d.active == 1U);
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 1200U) == 1);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 2199U) == 0);
+            assert(t3_zdlg_hold_step(&d, 0U, 0U, s + 2300U) == 0 && d.active == 1U);
+
+            /* 48e. The key press that opened the dialog never confirms, also when its contact
+             * bounces; after 100 ms up it counts as a new press */
+            ZD_OPEN();
+            for (uint32_t k = 0U; k <= 3000U; k += 30U) t3_zdlg_key_down(&d, s + k);
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 3060U) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 6000U) == 0 && d.active == 1U);
+            t3_zdlg_key_down(&d, s + 6000U);
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 6099U) == 0);
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 6100U) == 1);
+
+            /* 48f. Taps never confirm; CANCEL works at once, a tap elsewhere after the guard */
+            ZD_OPEN();
+            t3_zdlg_input(&d, OK, 0U, s + 1000U, s + 1000U);
+            assert(d.active == 1U && d.hold == 0U);
+            t3_zdlg_input(&d, NO, 0U, t - 500U, s + 1000U); /* finger down before the dialog */
+            t3_zdlg_input(&d, ELSE, 0U, s + 399U, s + 1000U);
+            assert(d.active == 1U);
+            t3_zdlg_input(&d, ELSE, 0U, s + 400U, s + 1000U);
+            assert(d.active == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 500U) == 1);
+            t3_zdlg_input(&d, NO, 0U, s + 600U, s + 600U);
+            assert(d.active == 0U && t3_zdlg_hold_step(&d, 1U, 0U, s + 1500U) == 0);
+
+            /* 48g. Popup, lockout, OTA commit, page change or L+R cancel, also mid-hold and at 1 s */
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 100U) == 1);
+            assert(t3_zdlg_tick(&d, 1U, s + 600U) == 1 && d.active == 0U && d.hold == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 100U) == 1);
+            assert(t3_zdlg_hold_step(&d, 1U, 1U, s + 1100U) == 0 && d.active == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 100U) == 1);
+            assert(t3_zdlg_cancel(&d) == 1 && t3_zdlg_cancel(&d) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1100U) == 0);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 1U, s + 100U) == 0 && d.active == 0U);
+
+            /* 48h. 10 s auto-cancel from the last interaction; it does not cut off a hold */
+            ZD_OPEN();
+            assert(t3_zdlg_tick(&d, 0U, t + T3_ZDLG_TIMEOUT_MS - 1U) == 0);
+            assert(t3_zdlg_tick(&d, 0U, t + T3_ZDLG_TIMEOUT_MS) == 1 && d.active == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t + 9900U) == 1);
+            assert(t3_zdlg_tick(&d, 0U, t + 10899U) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, t + 10900U) == 1);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t + 9900U) == 1);
+            assert(t3_zdlg_hold_step(&d, 0U, 0U, t + 11000U) == 0);
+            assert(t3_zdlg_tick(&d, 0U, t + 20999U) == 0 && t3_zdlg_tick(&d, 0U, t + 21000U) == 1);
+#undef ZD_OPEN
+        }
+
+        /* 48i. Buttons lie inside the dialog and off the controls that open it */
+        int n_ok = 0, n_no = 0;
+        for (int16_t y = 0; y < 240; y++) {
+            for (int16_t x = 0; x < 240; x++) {
+                t3_zdlg_in_t h = t3_zdlg_hit(x, y);
+                if (h == ELSE) continue;
+                if (h == OK) n_ok++; else n_no++;
+                assert(x >= T3_ZDLG_X && x < T3_ZDLG_X + T3_ZDLG_W);
+                assert(y >= T3_ZDLG_Y && y < T3_ZDLG_Y + T3_ZDLG_H);
+                assert(!(y >= 214));                       /* HOME footer */
+                assert(!(x < 120 && y >= 86 && y < 118));  /* SETTINGS ZERO I card */
+            }
+        }
+        assert(n_ok == T3_ZDLG_BTN_W * T3_ZDLG_BTN_H && n_no == n_ok);
+        assert(t3_zdlg_hit(60, 150) == NO && t3_zdlg_hit(180, 150) == OK);
+        g_pass += 9;
+    }
+
     printf("[test_scpi] PASS: %d assertions passed.\n", g_pass);
     return 0;
 }
