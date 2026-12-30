@@ -10,8 +10,22 @@ This guide describes every on-device screen, touch gesture, footer bar, and phys
 | Button | Action |
 |---|---|
 | **Left button (`PA11`)** | Cycle to the next screen (`HOME → V+I → V+P → I+P → USB/TEMP → RIPPLE → VIB → ATT → MIC → SPEC → BARO → ABOUT → DIAG`) |
-| **Right button (`PB07`)** | Context zero: **BARO** = zero relative altitude (QNH); **ATT** = toggle orientation tare (`ZERO` / clear `REL`); **all other pages** = `SENSe:CURRent:ZERO` (32-sample shunt zero) |
+| **Right button (`PB07`)** | Context zero: **BARO** = zero relative altitude (QNH); **ATT** = toggle orientation tare (`ZERO` / clear `REL`); **`HELP` topic** = scroll down; **all other pages** = current zero, after confirmation ([below](#current-zero-confirmation)) |
 | **Both buttons together** | **Reboot into `BR35UBOOT1.00` bootloader** (`t3_bsp_enter_uboot()`). The display stops updating until flashed or power-cycled. |
+
+### Current Zero Confirmation
+`ZERO` on `HOME`, `ZERO I` in `SETTINGS`, and the right button open a `ZERO CURRENT?` dialog. Remove the load first, otherwise its current becomes the new zero.
+
+| Choice | Touch | Button |
+|---|---|---|
+| **Zero** | Hold `ZERO` (right half of the dialog) for `1 s` | Hold the right button for `1 s` |
+| **Cancel** | `CANCEL` (left half), a tap anywhere else, or a swipe | Left button |
+
+- The `ZERO` button fills up while you hold. Current is zeroed when it is full; you do not have to let go first. Releasing early or sliding off the button starts over and leaves the dialog open.
+- The press that opened the dialog does not count, even if you keep holding it. Release and press again.
+- The dialog closes without zeroing `10 s` after the last input, or when a `DISPlay:TEXT` popup, a touch lock, or a page change arrives. It does not open while a popup or a touch lock is active.
+- `LEFT KEY` and `RIGHT KEY` in the dialog mean the same two buttons as in the table above, also when the screen is rotated.
+- `SENSe:CURRent:ZERO` over SCPI still zeroes immediately, without the dialog.
 
 ### Touch Gestures
 - **Horizontal swipe left / right (`> 40 px`):** Cycle forward / backward through the screen ring.
@@ -38,7 +52,7 @@ Tap anywhere in the `HOME` card area (`y = 22..213`) or send `DISPlay:HOME[:LAYo
   - Accumulated charge & energy (`Ah` left, `Wh` right)
   - Continuous session timer (`HhMMmSS`, e.g. `0h05m09`, `26h03m04`, no leading zero on hours, runs regardless of load) + right-aligned barometric pressure (`HPA`, or `--HPA` if absent)
   - USB data lines & NTC temperature (`D+x.xx D-x.xx xx.xC`, `--C` on open/short thermistor)
-- **Footer:** `MENU` | `GRAPH` (`V+I`) | `ZERO` (shunt offset zero)
+- **Footer:** `MENU` | `GRAPH` (`V+I`) | `ZERO` (shunt offset zero, after [confirmation](#current-zero-confirmation))
 
 ---
 
@@ -168,7 +182,7 @@ All changes write through the same validated path as SCPI and emit `CFG_*` audit
 - `SETTINGS` uses a 5-card vertical layout (`y = 22..216`):
   - `ROTATION` (`y = 22..60`): cycles `AUTO → 0 → 90 → 180 → 270`.
   - `INA226 AVG` (`y = 60..98`): cycles `1 → 4 → 16 → 64 → 128`.
-  - `ZERO I` (left half of the third card): captures shunt zero offset (`SENSe:CURRent:ZERO`).
+  - `ZERO I` (left half of the third card): captures shunt zero offset (`SENSe:CURRent:ZERO`) after [confirmation](#current-zero-confirmation).
   - `REVERSE` (right half of the third card): cycles the current direction through `AUTO`, `FIXED: ON`, and `FIXED: OFF`, and saves it on the device (`SENSe:CURRent:REVerse`). `AUTO` (default) detects the board type and shows the direction it chose. `AUTO: UNKNOWN` and the popup `BOARD NOT DETECTED` mean that the barometer didn't answer and the normal direction is used, which may be wrong. If saving fails, the direction does not change and `REVERSE NOT SAVED` appears. Use a `FIXED` setting only if Bottom → Top flow still shows a minus sign and an amber arrow. On boards that need `ON`, self-draw appears on Bottom-port supply instead of Top.
   - `RESET STATS (AH/WH)` (`y = 136..174`): resets accumulators and session min/max (`SENSe:ACCumulator:RESet`).
   - `DIAGNOSTICS` (`y = 174..216`, red card): opens the read-only `PAGE_DIAG` screen (always available without unlocking `SYST:DIAG`; `PAGE_DIAG` is also in the `L`-key / `NEXT` page ring).

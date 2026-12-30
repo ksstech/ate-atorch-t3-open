@@ -7,6 +7,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **On-Device Confirmation Before Zeroing Current (`firmware/ui/t3_ui_minimal.c`, `firmware/core/t3_popup.{h,c}`):** `ZERO` on `HOME`, `SETTINGS` → `ZERO I`, and the right button now open a `ZERO CURRENT?` dialog instead of zeroing at once. Hold its `ZERO` button or the right button for `1 s` to confirm; the button fills up meanwhile, and letting go early starts over. Cancel with `CANCEL`, the left button, a tap elsewhere, or a swipe. The dialog closes without zeroing `10 s` after the last input or when a `DISPlay:TEXT` popup, a touch lock, or a page change arrives. `SENSe:CURRent:ZERO`, the `BARO` altitude zero, and the `ATT` tare still act immediately.
+
 ### Fixed
 - **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
 

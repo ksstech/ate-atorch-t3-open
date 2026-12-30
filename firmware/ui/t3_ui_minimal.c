@@ -388,6 +388,13 @@ static uint8_t  s_pop_was_active = 0U;
 static uint32_t s_adv_last_seq   = 0U;
 static uint8_t  s_adv_was_active = 0U;
 
+/* Local "ZERO CURRENT?" confirmation (UI task only) */
+static t3_zdlg_t s_zdlg;
+static uint8_t   s_zdlg_was_active = 0U;
+static uint8_t   s_tp_in_zdlg      = 0U; /* current touch began while the dialog was open */
+static uint8_t   s_tp_zero_hold    = 0U; /* current touch started a hold on the ZERO button */
+static uint16_t  s_zdlg_fill       = 0U; /* progress on screen, px */
+
 /* Gated DIAGS synthetic event queue */
 typedef enum {
     DIAG_EV_NONE = 0,
@@ -2089,6 +2096,72 @@ static void render_adv_overlay(const t3_adv_state_t *adv)
     }
 }
 
+/* --- Local ZERO CURRENT confirmation overlay --- */
+
+/* One dialog button into a strip of strip_w x sh whose top left corner is (ox, sy) on screen.
+ * fill = width of the progress bar behind the text. */
+static void draw_zero_button(int x, int ox, int sy, int strip_w, int sh,
+                             const char *label, const char *hint, u16 col, int fill)
+{
+    const int bx = x - ox, BY = T3_ZDLG_BTN_Y - sy;
+    const int BW = T3_ZDLG_BTN_W, BH = T3_ZDLG_BTN_H;
+    const u16 TXT = rgb565(235, 244, 255);
+    if (BY >= sh || BY + BH <= 0) return;
+    strip_fill_rect_w(bx, BY, BW, BH, strip_w, sh, col);
+    strip_fill_rect_w(bx + 2, BY + 2, BW - 4, BH - 4, strip_w, sh, rgb565(18, 28, 44));
+    strip_fill_rect_w(bx + 2, BY + 2, fill, BH - 4, strip_w, sh, rgb565(28, 68, 96));
+    strip_draw_str_w(bx + (BW - (int)strlen(label) * 12 + 2) / 2, BY + 8, strip_w, sh, label,
+                     fill ? TXT : col, 2);
+    strip_draw_str_med_w(bx + (BW - (int)strlen(hint) * 8) / 2, BY + 28, strip_w, sh, hint,
+                         fill ? TXT : rgb565(130, 155, 180));
+}
+
+static void draw_zero_confirm(int ox, int sy, int strip_w, int sh)
+{
+    draw_zero_button(T3_ZDLG_CONFIRM_X, ox, sy, strip_w, sh, "ZERO", "HOLD 1S",
+                     rgb565(56, 240, 120), s_zdlg_fill);
+}
+
+/* Progress update: repaints only the ZERO button */
+static void render_zero_confirm(void)
+{
+    for (int dy = 0; dy < T3_ZDLG_BTN_H; dy += STRIP_H) {
+        int sh = (dy + STRIP_H <= T3_ZDLG_BTN_H) ? STRIP_H : (T3_ZDLG_BTN_H - dy);
+        draw_zero_confirm(T3_ZDLG_CONFIRM_X, T3_ZDLG_BTN_Y + dy, T3_ZDLG_BTN_W, sh);
+        flush_rect_packed(T3_ZDLG_CONFIRM_X, T3_ZDLG_BTN_Y + dy, T3_ZDLG_BTN_W, sh);
+    }
+}
+
+static void render_zero_overlay(void)
+{
+    static const char TITLE[] = "ZERO CURRENT?";
+    static const char LOAD[]  = "REMOVE THE LOAD FIRST";
+    static const char HOW[]   = "HOLD ZERO OR RIGHT KEY";
+    const int PX = T3_ZDLG_X, PY = T3_ZDLG_Y, PW = T3_ZDLG_W, PH = T3_ZDLG_H;
+    const u16 BG  = rgb565(8, 16, 28);
+    const u16 AMB = rgb565(255, 190, 48);
+
+    for (int sy = PY; sy < PY + PH; sy += STRIP_H) {
+        int sh = (sy + STRIP_H <= PY + PH) ? STRIP_H : (PY + PH - sy);
+        for (int i = 0; i < PW * sh; i++) s_strip[i] = BG;
+
+        strip_fill_rect_w(0, PY - sy, PW, 2, PW, sh, AMB);
+        strip_fill_rect_w(0, PY + PH - 2 - sy, PW, 2, PW, sh, AMB);
+        strip_fill_rect_w(0, 0, 2, sh, PW, sh, AMB);
+        strip_fill_rect_w(PW - 2, 0, 2, sh, PW, sh, AMB);
+
+        strip_draw_str_w((PW - (int)(sizeof(TITLE) - 1U) * 12 + 2) / 2, PY + 12 - sy, PW, sh, TITLE, AMB, 2);
+        strip_draw_str_med_w((PW - (int)(sizeof(LOAD) - 1U) * 8) / 2, PY + 38 - sy, PW, sh, LOAD,
+                             rgb565(235, 244, 255));
+        strip_draw_str_med_w((PW - (int)(sizeof(HOW) - 1U) * 8) / 2, PY + 58 - sy, PW, sh, HOW,
+                             rgb565(130, 155, 180));
+
+        draw_zero_button(T3_ZDLG_CANCEL_X, PX, sy, PW, sh, "CANCEL", "LEFT KEY", rgb565(210, 226, 244), 0);
+        draw_zero_confirm(PX, sy, PW, sh);
+        flush_rect_packed(PX, sy, PW, sh);
+    }
+}
+
 /* --- Page: GRAPH_MIC (3-Zone Acoustic Sentinel dBrel + LOW/HIGH Lines) --- */
 
 static void fmt_mic_gain_short(uint8_t gain, char *out, size_t cap)
@@ -3298,8 +3371,46 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
 
 /* --- Page navigation & input handling --- */
 
+/* Conditions under which current must not be zeroed from the screen or keys. */
+static uint8_t zero_dlg_blocked(void)
+{
+    uint8_t pop_active = 0U;
+    (void)t3_sampler_popup_get_status(&pop_active, NULL, NULL);
+    return (pop_active || s_ota_committing_ui || t3_sampler_get_lock_mask() != T3_LOCK_NONE) ? 1U : 0U;
+}
+
+static void zero_dlg_open(void)
+{
+    if (t3_zdlg_open(&s_zdlg, zero_dlg_blocked(), (uint32_t)jiffies_msec())) {
+        (void)t3_sampler_adv_dismiss();
+        s_need_redraw = 1;
+    }
+}
+
+/* Taps, swipes and synthetic keys: can cancel, never confirm */
+static void zero_dlg_input(t3_zdlg_in_t in, uint32_t press_ms)
+{
+    t3_zdlg_input(&s_zdlg, in, zero_dlg_blocked(), press_ms, (uint32_t)jiffies_msec());
+}
+
+static void zero_dlg_hold_step(uint8_t held)
+{
+    if (t3_zdlg_hold_step(&s_zdlg, held, zero_dlg_blocked(), (uint32_t)jiffies_msec())) {
+        t3_sampler_zero_current();
+    }
+}
+
+static void zero_dlg_touch(int16_t x1, int16_t y1, int16_t x2, int16_t y2, uint32_t press_ms)
+{
+    /* A button counts only if the finger went down and up on it; anything else is "elsewhere" */
+    t3_zdlg_in_t in = t3_zdlg_hit(x1, y1);
+    if (in != t3_zdlg_hit(x2, y2)) in = T3_ZDLG_IN_OTHER;
+    zero_dlg_input(in, press_ms);
+}
+
 static void set_page(ui_page_t p)
 {
+    (void)t3_zdlg_cancel(&s_zdlg);
     if (p >= PAGE_COUNT) p = PAGE_HOME;
     if (s_page != p) {
         ui_page_t prev = s_page;
@@ -3398,6 +3509,10 @@ static void handle_tap(int16_t x, int16_t y)
         t3_ui_cache_invalidate(&s_ui_cache);
         return;
     }
+    if (s_zdlg.active) {
+        zero_dlg_touch(x, y, x, y, (uint32_t)jiffies_msec());
+        return;
+    }
     /* P2b / C2: dismiss non-interfering advisory without touching operator ACK */
     if (t3_sampler_adv_dismiss()) {
         s_need_full_clear       = 1;
@@ -3412,7 +3527,7 @@ static void handle_tap(int16_t x, int16_t y)
         if (s_page == PAGE_HOME) {
             if (zone == 0) set_page(PAGE_MENU);
             else if (zone == 1) set_page(PAGE_GRAPH_VI);
-            else t3_sampler_zero_current();
+            else zero_dlg_open();
         } else if (s_page == PAGE_MENU) {
             if (zone == 0) set_page(PAGE_HOME);
             else if (zone == 1) set_page(PAGE_ABOUT);
@@ -3744,7 +3859,7 @@ static void handle_tap(int16_t x, int16_t y)
         else if (y >= 54 && y < 86)   cycle_avg_setting();
         else if (y >= 86 && y < 118) {
             if (x < DISP_W / 2) {
-                t3_sampler_zero_current();
+                zero_dlg_open();
             } else {
                 t3_sampler_cycle_curr_reverse_local();
                 t3_ui_cache_invalidate(&s_ui_cache);
@@ -3785,6 +3900,10 @@ static void handle_swipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2)
         }
         return;
     }
+    if (s_zdlg.active) {
+        zero_dlg_input(T3_ZDLG_IN_OTHER, (uint32_t)jiffies_msec());
+        return;
+    }
     if (s_adv_was_active) {
         if (t3_sampler_adv_dismiss()) {
             s_need_full_clear       = 1;
@@ -3807,10 +3926,18 @@ static void handle_swipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2)
     }
 }
 
-static void handle_key_event(uint8_t key_mask)
+/* real = 1 for a physical key, which can be held; 0 for a synthetic one */
+static void handle_key_event(uint8_t key_mask, uint8_t real)
 {
     if (key_mask == 3U) {
+        (void)t3_zdlg_cancel(&s_zdlg);
         t3_bsp_enter_uboot();
+    } else if (s_zdlg.active && key_mask == 2U && real) {
+        (void)t3_zdlg_hold_start(&s_zdlg, T3_ZDLG_HOLD_KEY, zero_dlg_blocked(), (uint32_t)jiffies_msec());
+    } else if (s_zdlg.active) {
+        /* Dialog owns both keys: left = CANCEL (no page change), right only counts when held */
+        zero_dlg_input((key_mask == 2U) ? T3_ZDLG_IN_CONFIRM : T3_ZDLG_IN_CANCEL,
+                       (uint32_t)jiffies_msec());
     } else if (key_mask == 1U) {
         /* Left key: scroll up on HELP_TOPIC or cycle pages */
         if (s_page == PAGE_HELP_TOPIC) {
@@ -3831,7 +3958,7 @@ static void handle_key_event(uint8_t key_mask)
             else (void)t3_sampler_att_zero();
             s_need_redraw = 1;
         } else {
-            t3_sampler_zero_current();
+            zero_dlg_open();
         }
     }
 }
@@ -3852,6 +3979,10 @@ static void poll_inputs(void)
             s_tp_down    = 1;
             s_tp_start_x = lx;
             s_tp_start_y = ly;
+            s_tp_in_zdlg = s_zdlg.active;
+            s_tp_zero_hold = (s_zdlg.active && t3_zdlg_hit(lx, ly) == T3_ZDLG_IN_CONFIRM &&
+                              t3_zdlg_hold_start(&s_zdlg, T3_ZDLG_HOLD_TOUCH, zero_dlg_blocked(), now_ms))
+                                 ? 1U : 0U;
             s_att_ui.tp_down_ms    = now_ms;
             s_att_ui.tp_long_fired = 0U;
         } else if (lmask != T3_LOCK_NONE) {
@@ -3872,10 +4003,22 @@ static void poll_inputs(void)
         }
         s_tp_last_x = lx;
         s_tp_last_y = ly;
+        if (s_tp_zero_hold && s_zdlg.hold == T3_ZDLG_HOLD_TOUCH) {
+            zero_dlg_hold_step((t3_zdlg_hit(lx, ly) == T3_ZDLG_IN_CONFIRM) ? 1U : 0U);
+        }
     } else if (s_tp_down) {
         s_tp_down = 0;
+        if (s_tp_zero_hold && s_zdlg.hold == T3_ZDLG_HOLD_TOUCH) {
+            zero_dlg_hold_step(0U);
+        }
         if (s_att_ui.tp_long_fired) {
             s_att_ui.tp_long_fired = 0U;
+        } else if (s_tp_zero_hold) {
+            /* Nothing more to do: the hold confirmed, or was reset and left the dialog open */
+        } else if (s_tp_in_zdlg || (!s_pop_was_active && s_zdlg.active)) {
+            /* The dialog consumes every touch that began or ended on it, also one that outlived
+             * it (hold, timeout, popup), so nothing leaks to the page or popup underneath. */
+            zero_dlg_touch(s_tp_start_x, s_tp_start_y, s_tp_last_x, s_tp_last_y, s_att_ui.tp_down_ms);
         } else if (!s_pop_was_active && !s_adv_was_active &&
                    t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
             /* D12: block page-level tap/swipe while locked and show rate-limited C2 advisory */
@@ -3898,18 +4041,24 @@ static void poll_inputs(void)
     static u32 s_prev_keys = 0;
     u32 keys = t3_bsp_scan_keys();
     u32 rising = keys & ~s_prev_keys;
+    if (keys & s_prev_keys & (1U << 0)) {
+        t3_zdlg_key_down(&s_zdlg, (uint32_t)jiffies_msec());
+    }
     s_prev_keys = keys;
     if (rising) {
         u8 both = ((keys & (1U << 0)) && (keys & (1U << 1))) ? 1U : 0U;
         if (both) {
-            handle_key_event(3U);
+            handle_key_event(3U, 1U);
         } else if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
             t3_sampler_lock_on_blocked_input();
         } else if (rising & (1U << 1)) {
-            handle_key_event(1U);
+            handle_key_event(1U, 1U);
         } else if (rising & (1U << 0)) {
-            handle_key_event(2U);
+            handle_key_event(2U, 1U);
         }
+    }
+    if (s_zdlg.hold == T3_ZDLG_HOLD_KEY) {
+        zero_dlg_hold_step((keys & (1U << 0)) ? 1U : 0U); /* L+R has already closed the dialog */
     }
 
     /* 3. Gated DIAGS synthetic input queue */
@@ -3923,7 +4072,7 @@ static void poll_inputs(void)
             s_need_redraw = 1;
             break;
         case DIAG_EV_SWIPE: handle_swipe(ev.x1, ev.y1, ev.x2, ev.y2); break;
-        case DIAG_EV_KEY:   handle_key_event(ev.key_mask); break;
+        case DIAG_EV_KEY:   handle_key_event(ev.key_mask, 0U); break;
         case DIAG_EV_PAGE:  set_page(ev.page); break;
         default: break;
         }
@@ -3973,10 +4122,27 @@ static void ui_task(void *priv)
         s_pop_last_seq   = pop_seq;
         s_pop_last_rem_s = pop_rem_s;
 
+        /* Popup, lockout, OTA commit or timeout closes the zero dialog without zeroing */
+        if (s_zdlg.active) {
+            (void)t3_zdlg_tick(&s_zdlg, (pop.active || zero_dlg_blocked()) ? 1U : 0U,
+                               (uint32_t)jiffies_msec());
+        }
+        uint8_t zdlg_vis = s_zdlg.active;
+        if (s_zdlg_was_active && !zdlg_vis) {
+            s_need_full_clear       = 1;
+            s_att_ui.reticle_drawn  = 0U;
+            s_att_ui.prev_tag_valid = 0U;
+            t3_ui_cache_invalidate(&s_ui_cache);
+        }
+        s_zdlg_was_active = zdlg_vis;
+        uint16_t zdlg_fill = t3_zdlg_progress(&s_zdlg, T3_ZDLG_BTN_W - 4, (uint32_t)jiffies_msec());
+        int zdlg_fill_changed = (zdlg_vis && zdlg_fill != s_zdlg_fill) ? 1 : 0;
+        s_zdlg_fill = zdlg_fill;
+
         t3_adv_state_t adv;
         uint32_t adv_seq = 0U;
         t3_sampler_adv_get_ui(&adv, &adv_seq);
-        uint8_t adv_vis = (!pop.active && adv.active) ? 1U : 0U;
+        uint8_t adv_vis = (!pop.active && !zdlg_vis && adv.active) ? 1U : 0U;
         if (s_adv_was_active && !adv_vis) {
             s_need_full_clear       = 1;
             s_att_ui.reticle_drawn  = 0U;
@@ -4093,8 +4259,8 @@ static void ui_task(void *priv)
         int do_draw = (s_need_full_clear || s_need_redraw || pop_changed || adv_changed || (tick % 8U) == 0U) ? 1 : 0;
         int full_chrome = do_draw;
         int att_readouts = 0;
-        if (pop.active || adv_vis) {
-            /* Keep background calm and overlay crisp while popup/advisory is displayed */
+        if (pop.active || adv_vis || zdlg_vis) {
+            /* Keep background calm and overlay crisp while popup/advisory/zero dialog is displayed */
             do_draw = (s_need_full_clear || s_need_redraw || pop_changed || adv_changed) ? 1 : 0;
             full_chrome = do_draw;
             att_readouts = do_draw;
@@ -4128,12 +4294,12 @@ static void ui_task(void *priv)
                                 s_page == PAGE_HELP_TOPIC || s_page == PAGE_CFG_VIB ||
                                 s_page == PAGE_CFG_MIC || s_page == PAGE_CFG_AUD) ? 1 : 0;
             int safety_refresh = (tick != 0U && (tick % T3_UI_CACHE_SAFETY_TICKS) == 0U &&
-                                  is_cached_pg && !pop.active && !adv_vis) ? 1 : 0;
+                                  is_cached_pg && !pop.active && !adv_vis && !zdlg_vis) ? 1 : 0;
             if (safety_refresh) {
                 s_need_full_clear = 1;
                 t3_ui_cache_invalidate(&s_ui_cache);
             }
-            int draw_bg = ((!pop.active && !adv_vis) || s_need_full_clear) ? 1 : 0;
+            int draw_bg = ((!pop.active && !adv_vis && !zdlg_vis) || s_need_full_clear) ? 1 : 0;
             int home_chrome = (s_need_full_clear || s_need_redraw) ? 1 : 0;
             int static_chrome = (home_chrome || safety_refresh) ? 1 : 0;
             s_need_redraw = 0;
@@ -4177,6 +4343,10 @@ static void ui_task(void *priv)
             if (pop.active) {
                 t3_ui_cache_invalidate(&s_ui_cache);
                 render_popup_overlay(&pop, pop_rem_s);
+            } else if (zdlg_vis) {
+                t3_ui_cache_invalidate(&s_ui_cache);
+                render_zero_overlay();
+                t3_zdlg_shown(&s_zdlg, (uint32_t)jiffies_msec());
             } else if (adv_vis) {
                 t3_ui_cache_invalidate(&s_ui_cache);
                 render_adv_overlay(&adv);
@@ -4200,6 +4370,10 @@ static void ui_task(void *priv)
                     if (tlat > s_tap_lat_max_us) s_tap_lat_max_us = tlat;
                 }
             }
+        }
+
+        if (zdlg_fill_changed && !do_draw) {
+            render_zero_confirm();
         }
 
         tick++;
