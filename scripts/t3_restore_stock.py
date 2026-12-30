@@ -44,10 +44,11 @@ from t3_uboot_common import (
     KEY_MAC_SECTOR_ADDR,
     KEY_MAC_SECTOR_SIZE,
     TOOL_DIR,
+    OTHER_METER_EXIT_CODE,
     UbootError,
+    build_same_meter_cmd,
     build_uboot_base_cmd,
     ensure_uboot,
-    read_key_mac,
     require_single_uboot,
     reset_uboot_device,
     sha256_file,
@@ -337,31 +338,22 @@ def main(argv: list[str] | None = None) -> int:
             verify_path = tdp / "readback.bin"
             payload_path.write_bytes(payload)
 
-            wr_cmd = base_cmd + [
+            # Checks the MAC again over the same open USB device as the write
+            wr_cmd = build_same_meter_cmd(base_cmd, info.key_mac_8b, [
                 f"write 0x{write_start:x} {payload_path}",
                 f"read 0x{write_start:x} 0x{write_len:x} {verify_path}",
-            ]
+            ])
             max_attempts = max(1, args.retries)
             verified = False
             last_rc = 4
             for attempt in range(1, max_attempts + 1):
-                if attempt > 1:  # the meter was re-enumerated, so another one may be connected now
-                    keep_in_uboot_on_write_fail = True
+                if attempt > 1:
                     try:
                         require_single_uboot(args.device)
                     except UbootError as exc:
+                        keep_in_uboot_on_write_fail = True
                         print(f"[t3_restore] ERROR: {exc}", file=sys.stderr)
                         return exc.exit_code
-                    now = read_key_mac(base_cmd, tdp)
-                    if now is None:
-                        print("[t3_restore] ERROR: could not check that this is still the same meter. "
-                              "Not writing again.", file=sys.stderr)
-                        return last_rc
-                    if now != info.key_mac_8b:
-                        print("[t3_restore] ERROR: a different meter is connected now. Nothing was written to it. "
-                              "Connect only the meter this backup is from and restore it again.", file=sys.stderr)
-                        return 7
-                    keep_in_uboot_on_write_fail = False
                 if verify_path.exists():
                     verify_path.unlink()
                 print(
@@ -369,6 +361,11 @@ def main(argv: list[str] | None = None) -> int:
                     "and reading back (staying in UBOOT)..."
                 )
                 res = subprocess.run(wr_cmd, cwd=str(TOOL_DIR))
+                if res.returncode == OTHER_METER_EXIT_CODE:
+                    keep_in_uboot_on_write_fail = True
+                    print("[t3_restore] ERROR: a different meter is connected now. Nothing was written to it. "
+                          "Connect only the meter this backup is from and restore it again.", file=sys.stderr)
+                    return 7
                 if res.returncode != 0:
                     print(
                         f"[t3_restore] WARNING: write/read failed (rc={res.returncode}) on attempt {attempt}/{max_attempts}",

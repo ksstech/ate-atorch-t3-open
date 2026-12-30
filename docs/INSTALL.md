@@ -264,8 +264,9 @@ With the T3 side **`[HID]`** port connected to your Linux flash host:
 What `t3_flash_slot.py` enforces automatically:
 - **Hard upper bound:** refuses any slot that would write at or above `0x138000` (protects VM, BT MAC, and factory calibration).
 - **Meter model:** reads the installed firmware first and refuses a slot built for another model. A known mismatch is always refused; if the wrong firmware was flashed before, restore the meter's own backup first (§10.1). If the installed firmware cannot be recognised (for example after an interrupted write), confirm the model printed on the meter with `--model T3` or `--model XT369P`.
+- **Same meter:** checks the factory MAC before every write and retry over the same USB connection, and never writes to a meter that was swapped in between. A meter without a valid factory MAC is refused.
 - **Alignment:** verifies 32-byte alignment of the slot image.
-- **Verify-before-reset:** writes `0x5000..`, reads back the entire written range while still in `BR35UBOOT1.00`, compares exact SHA-256 against the source file, and **only then** issues `reset`. On mismatch, it retries (default `--retries 3`) after checking by the factory MAC that the same meter is still connected, and leaves the device in UBOOT if all retries fail.
+- **Verify-before-reset:** writes `0x5000..`, reads back the entire written range while still in `BR35UBOOT1.00`, compares exact SHA-256 against the source file, and **only then** issues `reset`. On mismatch, it retries (default `--retries 3`) and leaves the device in UBOOT if all retries fail.
 - **Useful flags:**
   - `--skip-reboot` — flash directly when the device is already sitting in `BR35UBOOT1.00` (e.g. after a retry or two-button entry).
   - `--retries <n>` — number of write+readback attempts (default `3`).

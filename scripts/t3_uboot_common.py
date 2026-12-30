@@ -15,6 +15,8 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOL_DIR = REPO_ROOT / "third_party" / "jl-uboot-tool"
 PROBE_SCRIPT = REPO_ROOT / "scripts" / "t3_uboot_probe.py"
+SAME_METER_SCRIPT = REPO_ROOT / "scripts" / "t3_uboot_same_meter.py"
+OTHER_METER_EXIT_CODE = 9
 
 T3_VID = 0x0483
 T3_PIDS = (0x5750, 0x5B50)
@@ -156,20 +158,20 @@ def load_key_mac(sector_path: pathlib.Path) -> bytes | None:
     return sector_path.read_bytes()[KEY_MAC_IN_SECTOR_OFFSET : KEY_MAC_IN_SECTOR_OFFSET + 8]
 
 
-def read_key_mac(base_cmd: list[str], work_dir: pathlib.Path) -> bytes | None:
-    """Read the factory MAC record of the meter in UBOOT, or return None if that fails."""
-    path = work_dir / "key_mac_now.bin"
-    path.unlink(missing_ok=True)
-    res = subprocess.run(base_cmd + [key_mac_read_cmd(path)], cwd=str(TOOL_DIR))
-    return load_key_mac(path) if res.returncode == 0 else None
-
-
 def build_uboot_base_cmd(device: str | None = None) -> list[str]:
     """Build the base jluboottool.py command line for BR35."""
     cmd = [sys.executable, str(TOOL_DIR / "jluboottool.py"), "--chip", "br35"]
     if device:
         cmd.extend(["--device", device])
     return cmd
+
+
+def build_same_meter_cmd(base_cmd: list[str], key_mac: bytes, commands: list[str]) -> list[str]:
+    """Run jluboottool commands only if the meter has this factory MAC, all over one open USB device.
+
+    The program exits with OTHER_METER_EXIT_CODE before the first command if it is another meter.
+    """
+    return [base_cmd[0], str(SAME_METER_SCRIPT), *base_cmd[2:], f"check_mac {key_mac.hex()}", *commands]
 
 
 def reset_uboot_device(base_cmd: list[str], tag: str = "t3_uboot") -> int:
