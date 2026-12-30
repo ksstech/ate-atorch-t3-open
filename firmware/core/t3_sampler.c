@@ -302,11 +302,12 @@ static int sampler_nvcal_load_apply(void)
     os_mutex_pend(&s_cfg_mutex, 0);
     int rc = t3_nvcal_load(&s_nvcal, &limu, &lripp, &ltrim);
     t3_nvcal_status_t pst = s_nvcal.persisted;
-    os_mutex_post(&s_cfg_mutex);
     if (rc != 0) {
+        os_mutex_post(&s_cfg_mutex);
         t3_sampler_log_event(T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 0);
         return -200;
     }
+    /* Keep s_cfg_mutex until RAM matches the record, or a REVERSE tap in between would be undone. */
     os_mutex_pend(&s_snap_mutex, 0);
     s_acc_cal      = limu;
     s_ripp_cal     = lripp;
@@ -318,6 +319,7 @@ static int sampler_nvcal_load_apply(void)
     s_cal_ripp_ts  = pst.valid ? pst.ripp_epoch_s : 0U;
     s_cal_trim_ts  = pst.valid ? pst.trim_epoch_s : 0U;
     os_mutex_post(&s_snap_mutex);
+    os_mutex_post(&s_cfg_mutex);
     if (pst.valid) {
         t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "NVCAL_LOAD",
                              (int32_t)pst.seq, (int32_t)pst.valid_mask);
