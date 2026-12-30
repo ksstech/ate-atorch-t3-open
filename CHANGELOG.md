@@ -7,6 +7,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
+
 ---
 
 ## [0.6.2] — 2026-12-30

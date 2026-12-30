@@ -1230,6 +1230,8 @@ class T3BleGateway:
             async with client_cls(
                 self.cfg.mac, disconnected_callback=_on_disc, timeout=15.0
             ) as client:
+                # Ignore disconnected callbacks fired during internal Bleak connect retries
+                disconnected.clear()
                 self._ble_client = client
                 self._rx_buf.clear()
                 self._log_buf.clear()

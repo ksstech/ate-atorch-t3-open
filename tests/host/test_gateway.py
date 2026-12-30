@@ -1095,6 +1095,64 @@ class TestSongIdCli(unittest.TestCase):
         self.assertEqual(gw_mod._scpi_query_timeout_sec("*IDN?"), 4.5)
         self.assertEqual(gw_mod._scpi_query_timeout_sec("SYST:OTA:STAT?"), 4.5)
 
+    def test_ble_connect_ignores_stale_disconnect_from_retry(self):
+        class FakeServices:
+            def get_characteristic(self, _uuid):
+                return None
+
+        class RetryingBleClient:
+            def __init__(self, _mac, disconnected_callback=None, timeout=15.0):
+                self._on_disc = disconnected_callback
+                self.services = FakeServices()
+                self.mtu_size = 247
+
+            async def __aenter__(self):
+                if self._on_disc is not None:
+                    self._on_disc(self)
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def start_notify(self, _uuid, _cb):
+                return None
+
+        async def _scenario():
+            cfg = gw_mod.GatewayConfig(
+                mac="AA:BB:CC:DD:EE:02",
+                bind_host="127.0.0.1",
+                port=0,
+                audio_enabled=False,
+                enable_log_notify=False,
+                imu_cal_enabled=False,
+                instance="unit-retry",
+            )
+            gw = gw_mod.T3BleGateway(cfg)
+
+            async def _noop_sync():
+                return True
+
+            gw.sync_time_and_anchor = _noop_sync
+            task = asyncio.create_task(gw._ble_connect_once(RetryingBleClient))
+            try:
+                await asyncio.sleep(0.05)
+                self.assertFalse(task.done(), "gateway disconnected immediately after connect retry")
+                self.assertEqual(gw._link_state, "connected")
+                self.assertTrue(gw._ble_connected)
+                gw._stop.set()
+                await asyncio.wait_for(task, timeout=1.0)
+            finally:
+                if not task.done():
+                    gw._stop.set()
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                gw.sink.close()
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
