@@ -170,8 +170,9 @@ static inline uint8_t t3_board_identify(void *ctx,
                                         int (*bmp280_answers)(void *ctx),
                                         int (*ens220_answers)(void *ctx))
 {
-    if (bmp280_id_ok(ctx)) return T3_BOARD_BMP280;
-    if (ens220_answers(ctx) && !bmp280_answers(ctx)) return T3_BOARD_ENS220;
+    int bmp_ans = bmp280_answers(ctx);
+    if (bmp_ans && bmp280_id_ok(ctx)) return T3_BOARD_BMP280;
+    if (ens220_answers(ctx) && !bmp_ans) return T3_BOARD_ENS220;
     return T3_BOARD_UNKNOWN;
 }
 

@@ -102,6 +102,25 @@ Two BR35 / stock-firmware behaviors affect host backup and flashing tools:
 2. **`SFC0` ↔ `JL_SPI0` Handoff:** `sfc_suspend(1)` → mode-matched continuous-read exit (`6 × 0xFF` at `0x0800` Quad `(mode | 4) == 0x17` / `0x0400` Dual `mode == 0x16`), `JL_SPI0_CON |= 0x0008U` 1-wire RX enable + `csync`, `1 µs` `tSHSL` CS-high guard, and `sfc_resume(1)` *before* `sfc0_continue_switch(0)/(1)` (never call `sfc_drop_cache` while SFC is suspended).
 3. **Puya `P25Q16SH` (`0x856015`) WPS `0x98` Global Block Unlock (`GBULK`):** SDK `flash_code_protect_cb` blocks `tzflash_*` `< 0x138000` and Puya WPS locks sectors independently of `SR1 = 0x00`; issuing `0x06` `WREN` + `0x98` `GBULK` in `.volatile_ram_code` unlocks `< 0x138000` for slot & `0x12A000` `res` backup writes.
 
+### 2.6 Hardware & Flash-Layout Revisions (`ENS220`/`V2.0.4` vs. `BMP280`/`V2.0.3`)
+
+Two retail PCB revisions of the ATORCH T3 (`AC707N / BR35`, `0x8D07`) have been confirmed on hardware (maintainer's two `ENS220`/`V2.0.4` units and a community-reported `T3/P/L` `BMP280`/`V2.0.3` unit, [Discussion #2](https://github.com/ksstech/ate-atorch-t3-open/discussions/2)):
+
+| Attribute | Revision A (`V2.0.4`, two maintainer units) | Revision B (`T3/P/L`, stock `V2.0.3`, community report) |
+|---|---|---|
+| **Barometer (board marker)** | ScioSense `ENS220` (`0x20`) | Bosch `BMP280` (`0x77`, `ID=0x58`) |
+| **Current-sense IC** | `INA226`-compatible (`0x40`, `DIE_ID=0x2260`) | `GXCAS I340U 2546D01` (`0x40`, `DIE_ID=0x2260`) |
+| **Stock `app_area_head` `VM`** | `0x138000`, len `0x0BA000` | **`0x133000`, len `0x0BF000`** (`20 KiB` lower) |
+| **Stock `app_area_head` `PRCT`** | `0x000000`, len `0x138000` | **`0x000000`, len `0x133000`** |
+| **`BTIF` / `EXIF`** | `0x1F2000` / `0x1F3000` | `0x1F2000` / `0x1F3000` *(unchanged)* |
+| **Self-draw-free input port** | **Bottom (female)** (`0.000 A` idle) | **Top (male)** (`0.0000 A` idle) |
+| **Raw `Bottom → Top` shunt sign** | **Positive (`+A`)** | **Negative (`-A`)** *(shunt side mirrored)* |
+
+**Flash-Map Logic & Impact:**
+- **Why `patch_slot_header.py` fails on `V2.0.3`:** Stock `V2.0.3` places `VM` at `0x133000` (`20 KiB` below `V2.0.4`'s `0x138000`). `scripts/patch_slot_header.py` strictly expects `VM @ 0x138000` and aborts with `entry[2] VM addr 0x00133000 != expected 0x00138000`, leaving an **unpatched** slot file in `build/`.
+- **Why flashing an unpatched `V2.0.3` slot is dangerous for BLE OTA:** `scripts/t3_flash_slot.py` currently checks only slot size (`<= 0x133000`) and 32-byte alignment, so it accepts the unpatched file. On-device firmware boots with it, **but wireless BLE OTA (`firmware/core/t3_ota.c`) erases `0x12A000..0x137FFF` as temporary OEM-resource scratch space — which overlaps and destroys the start of the live `VM` area at `0x133000`.**
+- **Mitigation:** Convert a `V2.0.3` OEM template once to the `V2.0.4` layout (`VM @ 0x138000`, `PRCT len 0x138000`, recalculated CRCs, old `VM` blanked, OEM resources `<= 56 KiB` preserved) using `scripts/convert_template_v203.py` (PR #3) before packing. Keep the original full `2 MiB` backup unchanged for stock restoration. *(BLE OTA after template conversion has not yet been tested on `V2.0.3` hardware.)*
+
 ---
 
 ## 3. Memory Architecture (`RAM0`, `.dcache_ram_bss`, Heap & Tasks)
@@ -261,8 +280,13 @@ $$F_{\text{DBI}} = \frac{F_{\text{src}}}{\text{div\_odd} \times \text{div\_pow2}
 | **Anker PD + KM, `0.400 A`** | `+400.92` (`std 0.46 mA`) / `+400.81 mA` (`std 0.27 mA`) | **`-400.11` (`std 0.10 mA`)** / **`-400.13 mA` (`std 0.00 mA`)** | `399.70–399.79 mA` |
 | **Anker PD + KM, `1.000 A`** | `+1001.95` (`std 0.46 mA`) / `+1001.73 mA` (`std 0.20 mA`) | **`-1000.41` (`std 0.24 mA`)** / **`-1000.24 mA` (`std 0.07 mA`)** | `999.93–1000.08 mA` |
 
-- **Reverse Supply (Bottom Port) & Output-Open Hardware Conclusions (Verified on Silicon):**
-  - **Bottom Port Bypasses Shunt for Meter Self-Draw:** Because the T3's internal buck regulator draws from the Bottom side of the `5 mΩ` shunt, powering exclusively from the **Bottom USB-C port** (with `[HID]` unplugged) eliminates meter self-draw (`+0.233 mA` raw vs. `~45 mA` on Top), cuts loaded current noise up to **20×** (`std = 0.07 mA` vs. `1.44 mA`), removes `MIC ON` self-draw leakage (`0.00 mA` vs. `+1.24 mA`), and removes `VBUS`-sag buck current error (`0.031%` error at `1.000 A` vs. `0.165%` on Top). Under native `INA226` polarity, Bottom-port supply reads positive (`+I_load`, while historical `0.2.3..0.6.0` tables below read `-I_load`), and `power_uw`, `Ah`, `Wh`, and `I_max` use `|i_ua|` (matching `V × |I| × t` to `<= 0.1%`).
+- **Reverse Supply (Bottom vs. Top Port) & Output-Open Hardware Conclusions (Verified on Silicon):**
+  - **Self-Draw-Free Port Depends on Board Revision (`ENS220` vs. `BMP280`):**
+    - On **`ENS220` (`V2.0.4`) boards**, the T3's internal buck regulator draws from the **Bottom** side of the `5 mΩ` shunt: powering exclusively from the **Bottom (female) USB-C port** (with `[HID]` unplugged) eliminates meter self-draw (`+0.233 mA` raw vs. `~45 mA` on Top), cuts loaded current noise up to **20×** (`std = 0.07 mA` vs. `1.44 mA`), removes `MIC ON` self-draw leakage (`0.00 mA` vs. `+1.24 mA`), and removes `VBUS`-sag buck current error (`0.031%` error at `1.000 A` vs. `0.165%` on Top). Raw `Bottom → Top` reads **positive (`+I_load`)**.
+    - On **`BMP280` (`T3/P/L`, `GXCAS I340U`, `V2.0.3`) boards**, the shunt side is **mirrored**: powering exclusively from the **Top (male) USB-C port** bypasses the shunt (`0.0000 A` idle vs. `-0.058 A` self-draw on Bottom), and raw `Bottom → Top` reads **negative (`-I_load`)**. Community disassembly of both stock `V2.0.3` and `V2.0.4` confirms stock firmware probes `BMP280` first then `ENS220` and uses the barometer solely to select the arrow direction (displaying current unsigned).
+    - **Recommended wiring for lowest noise & zero self-draw:** **`Bottom (female) = PSU`** on `ENS220` boards; **`Top (male) = PSU`** on `BMP280` boards.
+    - Firmware (PR #5) automatically reverses `BMP280` boards in `AUTO` mode (`SETTINGS → REVERSE` overrides `AUTO` / `FIXED: ON` / `FIXED: OFF`, stored in reserved `T3C1` byte `+92`).
+    - In all orientations, `power_uw`, `Ah`, `Wh`, and `I_max` use `|i_ua|` (matching `V × |I| × t` to `<= 0.1%`).
   - **USB-C PD Wakeup Requirement:** Connecting an intelligent USB-C PD supply directly to either port with a passive electronic load leaves `VBUS = 0 V` (screen dark) because neither the T3 nor a passive load presents a `5.1 kΩ` `Rd` pull-down on `CC1`/`CC2`; placing a PD sink/trigger inline wakes `VBUS` cleanly in both directions.
   - **No Dedicated Output-Connected / Open-Port Hardware Sense:** Static reverse-engineering of OEM `V2.0.4` confirms the ATORCH T3 PCB has **no USB-PD PHY/controller IC** (no `FUSB302`/`HUSB238`/etc.), **no `CC1`/`CC2` GPIO or ADC tap**, **no per-port load-switch/FET**, and **only a single `VBUS` tap and single `D+`/`D-` passthrough tap (`PC03`/`PC02`)**. Hardware therefore cannot distinguish an unplugged output port from a connected zero-current load.
 

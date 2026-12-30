@@ -166,7 +166,7 @@ dd if="${BACKUP_FILE}" of=.ref/t3_oem_slot_template_138000.bin bs=4096 count=312
 chmod 444 .ref/t3_oem_slot_template_138000.bin
 ```
 
-**Stock `V2.0.3` only:** its settings area (`VM`) starts at `0x133000` instead of `0x138000`, so packing stops with `entry[2] VM addr 0x00133000 != expected 0x00138000`. Do not flash the slot file left behind by that error. Convert the template once, then pass the new file as the template:
+**Stock `V2.0.3` only:** its settings area (`VM`) starts at `0x133000` instead of `0x138000`, so packing stops with `entry[2] VM addr 0x00133000 != expected 0x00138000`. **Do not flash the unpatched slot file left behind by that error:** wireless BLE OTA uses `0x12A000..0x137FFF` as temporary scratch space and would overwrite the start of live `VM` at `0x133000`. Convert the template once, then pass the new file as the template (see [ac707n-br35-technical-notes.md](hardware/ac707n-br35-technical-notes.md) §2.6):
 
 ```bash
 python3 scripts/convert_template_v203.py
