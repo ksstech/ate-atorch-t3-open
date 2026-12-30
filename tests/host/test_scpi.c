@@ -254,6 +254,7 @@ typedef struct {
     t3_att_cal_t       acc_cal;
     t3_ripple_cal_t    ripp_cal;
     t3_trim_cal_t      trim_cal;
+    uint8_t             i_rev_auto; /* board default direction */
     t3_oem_cal_t       oem_cal;
     uint8_t            oem_cal_valid;
     uint8_t            cal_ram_mask;
@@ -581,6 +582,34 @@ static int mock_ripp_cal_clear(void *ctx)
     return 0;
 }
 
+static uint8_t mock_i_reverse(const mock_state_t *m)
+{
+    return t3_meas_i_reverse_eff(m->trim_cal.i_rev_mode, m->i_rev_auto);
+}
+
+static int mock_curr_rev_set(void *ctx, uint8_t mode)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    uint8_t old_rev = mock_i_reverse(m);
+    m->trim_cal.i_rev_mode = mode;
+    if (mock_i_reverse(m) != old_rev) t3_meas_flip_current(&m->snap);
+    m->cal_ram_mask |= (uint8_t)T3_NVCAL_MASK_TRIM;
+    m->cal_trim_ts   = mock_now_epoch_s(m);
+    return 0;
+}
+
+static int mock_curr_rev_get(void *ctx, uint8_t *reverse)
+{
+    *reverse = mock_i_reverse((mock_state_t *)ctx);
+    return 0;
+}
+
+static int mock_curr_rev_auto_get(void *ctx, uint8_t *is_auto)
+{
+    *is_auto = (((mock_state_t *)ctx)->trim_cal.i_rev_mode == T3_I_REV_AUTO) ? 1U : 0U;
+    return 0;
+}
+
 static int mock_cal_store(void *ctx)
 {
     mock_state_t *m = (mock_state_t *)ctx;
@@ -602,12 +631,14 @@ static int mock_cal_store(void *ctx)
 static int mock_cal_load(void *ctx)
 {
     mock_state_t *m = (mock_state_t *)ctx;
+    uint8_t old_rev = mock_i_reverse(m);
     int rc = t3_nvcal_load(&m->nvcal, &m->acc_cal, &m->ripp_cal, &m->trim_cal);
     if (rc != 0) {
         t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
                       T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 0);
         return -200;
     }
+    if (mock_i_reverse(m) != old_rev) t3_meas_flip_current(&m->snap);
     m->cal_ram_mask = m->nvcal.persisted.valid ? m->nvcal.persisted.valid_mask : 0U;
     m->cal_imu_ts   = m->nvcal.persisted.valid ? m->nvcal.persisted.imu_epoch_s : 0U;
     m->cal_ripp_ts  = m->nvcal.persisted.valid ? m->nvcal.persisted.ripp_epoch_s : 0U;
@@ -1558,6 +1589,9 @@ static const t3_meas_ops_t s_mock_ops = {
     .ripp_cal_set       = mock_ripp_cal_set,
     .ripp_cal_get       = mock_ripp_cal_get,
     .ripp_cal_clear     = mock_ripp_cal_clear,
+    .curr_rev_set       = mock_curr_rev_set,
+    .curr_rev_get       = mock_curr_rev_get,
+    .curr_rev_auto_get  = mock_curr_rev_auto_get,
     .cal_store          = mock_cal_store,
     .cal_load           = mock_cal_load,
     .cal_get_status     = mock_cal_get_status,
@@ -6694,6 +6728,88 @@ int main(int argc, char **argv)
                 }
                 g_pass++;
 
+                /* 5b. Current-direction flag: persisted alone, other blocks carried over, and
+                 *     records written before the flag existed decode as AUTO */
+                {
+                    nor_sim_init(&sim);
+                    t3_nvcal_init(&eng, &k_nor_sim_ops, &sim);
+                    /* Blank flash: load gives AUTO, mode-only save creates a TRIM record */
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0 && ltrim.i_rev_mode == T3_I_REV_AUTO);
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_ON, 1700000100U) == 0);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                    assert(ltrim.i_rev_mode == T3_I_REV_ON && ltrim.i_gain_mul == 1.0f);
+                    assert(eng.persisted.valid_mask == T3_NVCAL_MASK_TRIM);
+                    assert(sim.sec_a[92] == T3_NVCAL_FLAG_I_REVERSE && sim.sec_a[93] == 0U);
+
+                    /* Existing IMU record without the flag: AUTO, then set without losing IMU */
+                    t3_att_cal_t c_imu = { 12.0f, 1.0f, 2.0f, 1.0f, 1.0f, 1.0f };
+                    assert(t3_nvcal_save(&eng, (uint8_t)T3_NVCAL_MASK_IMU, &c_imu, 1700000101U,
+                                         NULL, 0U, NULL, 0U) == 0);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0 && ltrim.i_rev_mode == T3_I_REV_AUTO);
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_ON, 1700000102U) == 0);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0);
+                    assert(ltrim.i_rev_mode == T3_I_REV_ON && fabsf(limu.ox - 12.0f) < 1e-4f);
+                    assert(eng.persisted.valid_mask == (T3_NVCAL_MASK_IMU | T3_NVCAL_MASK_TRIM));
+                    assert(eng.persisted.imu_epoch_s == 1700000101U);
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_OFF, 1700000103U) == 0);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0 && ltrim.i_rev_mode == T3_I_REV_OFF);
+
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_AUTO, 1700000103U) == 0);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0 && ltrim.i_rev_mode == T3_I_REV_AUTO);
+                    assert(t3_nvcal_save_i_rev_mode(&eng, 3U, 1700000103U) < 0);
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_OFF, 1700000103U) == 0);
+
+                    /* Failed save: error, and a reload still gives the old direction */
+                    sim.fail_write_after = (int)sim.write_calls;
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_ON, 1700000104U) < 0);
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0 && ltrim.i_rev_mode == T3_I_REV_OFF);
+                    /* Primary record written, vault mirror failed: the new direction is persisted */
+                    sim.fail_write_after = -1;
+                    uint32_t wc = sim.write_calls;
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_OFF, 1700000105U) == 0);
+                    uint32_t per_slot = (sim.write_calls - wc) / 2U;
+                    sim.fail_write_after = (int)(sim.write_calls + per_slot);
+                    assert(t3_nvcal_save_i_rev_mode(&eng, T3_I_REV_ON, 1700000106U) == 0);
+                    sim.fail_write_after = -1;
+                    assert(t3_nvcal_load(&eng, &limu, &lripp, &ltrim) == 0 && ltrim.i_rev_mode == T3_I_REV_ON);
+
+                    /* A numeric trim update must not clear the direction */
+                    ltrim.i_rev_mode = T3_I_REV_ON;
+                    assert(t3_trim_cal_set(&ltrim, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f) == 0);
+                    assert(ltrim.i_rev_mode == T3_I_REV_ON);
+
+                    /* Board default (BMP280 = mirrored shunt) and manual override */
+                    assert(t3_meas_i_reverse_auto(1U) == 1U && t3_meas_i_reverse_auto(0U) == 0U);
+                    assert(t3_meas_i_reverse_eff(T3_I_REV_AUTO, 1U) == 1U);
+                    assert(t3_meas_i_reverse_eff(T3_I_REV_AUTO, 0U) == 0U);
+                    assert(t3_meas_i_reverse_eff(T3_I_REV_ON, 1U) == 1U); /* fixed ON is not flipped twice */
+                    assert(t3_meas_i_reverse_eff(T3_I_REV_ON, 0U) == 1U);
+                    assert(t3_meas_i_reverse_eff(T3_I_REV_OFF, 1U) == 0U);
+
+                    /* Sign, zero offset, arrow and signed session min/max */
+                    assert(t3_meas_apply_ibus_ua(-1091000, 0, 0U) == -1091000);
+                    assert(t3_meas_apply_ibus_ua(-1091000, 0, 1U) == 1091000);
+                    assert(t3_meas_apply_ibus_ua(-1091000, -50000, 0U) == -1041000);
+                    assert(t3_meas_apply_ibus_ua(-1091000, -50000, 1U) == 1041000);
+                    int8_t fwd = 0;
+                    assert(t3_meas_curr_arrow_deg(1U, t3_meas_apply_ibus_ua(-1091000, 0, 1U),
+                                                  0U, &fwd) == 0 && fwd == 1);
+                    t3_meas_snapshot_t fs;
+                    memset(&fs, 0, sizeof(fs));
+                    fs.ibus_ua = -1091000; fs.ibus_min_ua = -1097000; fs.ibus_smax_ua = -11000;
+                    t3_meas_flip_current(&fs);
+                    assert(fs.ibus_ua == 1091000 && fs.ibus_min_ua == 11000 && fs.ibus_smax_ua == 1097000);
+
+                    /* Sample taken before a direction change, published after it */
+                    int32_t late = t3_meas_apply_ibus_ua(-1091000, 0, 0U);
+                    fs.minmax_valid = 1U;
+                    t3_meas_minmax_sample(&fs, 5000000, t3_meas_resign_ibus_ua(late, 0U, 1U), 5455000);
+                    assert(fs.ibus_min_ua == 11000 && fs.ibus_smax_ua == 1097000);
+                    assert(t3_meas_resign_ibus_ua(late, 1U, 1U) == late);
+                    assert(t3_meas_resign_ibus_ua(late, 0U, 0U) == late);
+                }
+                g_pass++;
+
                 /* 6. Full SCPI round-trip: CAL:STAT?, CAL:OEM?, SENS:RIPP:CAL, MEAS:VOLT:RIPP?,
                  *    *RST survival, CAL:STOR, RAM mutation, CAL:LOAD restore, and error codes */
                 nor_sim_init(&mock.nor_sim);
@@ -6710,6 +6826,48 @@ int main(int argc, char **argv)
                 send_and_expect(&ch, &cap, "CAL:OEM?\n",
                                 "VALID=1,VGAIN=0.999085,IGAIN=0.996016,VOFF_V=0.009665,IZERO_A=0.000500\n");
                 send_and_expect(&ch, &cap, "SENS:RIPP:CAL?\n", "1.0000,0.00,0.0,0.0\n");
+
+                /* SENS:CURR:REV: default OFF, flips the reading, survives *RST and CAL:STOR/LOAD */
+                mock.snap.ina_valid = 1U;
+                mock.snap.ibus_ua   = -1091000;
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "0\n");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV ON\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+                send_and_expect(&ch, &cap, "MEAS:CURR?\n", "1.091000\n");
+                send_and_expect(&ch, &cap, "CAL:STOR\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV OFF\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "0\n");
+                send_and_expect(&ch, &cap, "CAL:LOAD\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+                send_and_expect(&ch, &cap, "*RST\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+
+                /* REV:AUTO on a BMP280 board: board default, override, and AUTO OFF keeping the direction */
+                mock.i_rev_auto = 1U;
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:AUTO?\n", "0\n");
+                send_and_expect(&ch, &cap, "MEAS:CURR?\n", "1.091000\n");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:AUTO ON\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:AUTO?\n", "1\n");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+                send_and_expect(&ch, &cap, "MEAS:CURR?\n", "1.091000\n");
+                send_and_expect(&ch, &cap, "CAL:STOR\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV OFF\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:AUTO?\n", "0\n");
+                send_and_expect(&ch, &cap, "MEAS:CURR?\n", "-1.091000\n");
+                send_and_expect(&ch, &cap, "CAL:LOAD\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:AUTO?\n", "1\n");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:AUTO OFF\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:AUTO?\n", "0\n");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+                send_and_expect(&ch, &cap, "*RST\n", "");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+                mock.i_rev_auto = 0U;
+                nor_sim_init(&mock.nor_sim);
+                t3_nvcal_init(&mock.nvcal, &k_nor_sim_ops, &mock.nor_sim);
+                t3_trim_cal_init(&mock.trim_cal);
+                mock.cal_ram_mask = 0U;
+                mock.cal_trim_ts  = 0U;
 
                 /* Raw ripple = 40.0 mV (40000 uV); apply 2-arg & 4-arg SENS:RIPP:CAL */
                 mock.snap.ripple_valid  = 1U;

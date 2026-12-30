@@ -1517,6 +1517,40 @@ static int fn_sens_ripp_cal_clr(scpi_t *x, const scpi_val_t *v, int n)
     return scpi_call_void_strict(SCPI_OP(ripp_cal_clear));
 }
 
+static int fn_sens_curr_rev(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    uint8_t en = 0U;
+    int err = parse_on_off(v[0].s, &en);
+    if (err != 0) return err;
+    return scpi_call_u8_hw(x, SCPI_OP(curr_rev_set), en ? T3_I_REV_ON : T3_I_REV_OFF);
+}
+
+static int fn_sens_curr_rev_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_u8_op(x, SCPI_OP(curr_rev_get), 1);
+}
+
+/* AUTO OFF keeps the direction that is in effect now. */
+static int fn_sens_curr_rev_auto(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    uint8_t en = 0U, rev = 0U;
+    int err = parse_on_off(v[0].s, &en);
+    if (err != 0) return err;
+    if (en) return scpi_call_u8_hw(x, SCPI_OP(curr_rev_set), T3_I_REV_AUTO);
+    int (*get)(void *, uint8_t *) = SCPI_OP(curr_rev_get);
+    if (!get || get(s_ops_ctx, &rev) != 0) return -200;
+    return scpi_call_u8_hw(x, SCPI_OP(curr_rev_set), rev ? T3_I_REV_ON : T3_I_REV_OFF);
+}
+
+static int fn_sens_curr_rev_auto_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_u8_op(x, SCPI_OP(curr_rev_auto_get), 1);
+}
+
 static int fn_cal_store(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)x; (void)v; (void)n;
@@ -2425,6 +2459,8 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SENSe:CURRent:ZERO",            0, NULL, 0, fn_sens_curr_zero, NULL, 0, NULL,               "capture zero-current offset" },
     { "SENSe:CURRent:ZERO:TIME",       0, NULL, 0, NULL,            NULL, 0, fn_sens_curr_zero_time_q, "timestamp (ms) and synced flag of last current zero" },
     { "SENSe:CURRent:DEADband",        0, pCurrDb, 1, fn_sens_curr_db, NULL, 0, fn_sens_curr_db_q, "hysteretic current dead-band in mA (0.00..10.00, DEF 1.00; resets on *RST)" },
+    { "SENSe:CURRent:REVerse",         0, pOnOff, 1, fn_sens_curr_rev, NULL, 0, fn_sens_curr_rev_q, "fix reversed current sign ON|OFF, ends AUTO; ? = direction in effect (survives *RST; persist via CAL:STOR)" },
+    { "SENSe:CURRent:REVerse:AUTO",    0, pOnOff, 1, fn_sens_curr_rev_auto, NULL, 0, fn_sens_curr_rev_auto_q, "current sign from board type ON|OFF, DEF ON (survives *RST; persist via CAL:STOR)" },
     { "SENSe:PEAK:VOLTage:TIME",       0, NULL, 0, NULL,            NULL, 0, fn_sens_peak_volt_time_q, "timestamp (ms) and synced flag of session VBUS max" },
     { "SENSe:PEAK:CURRent:TIME",       0, NULL, 0, NULL,            NULL, 0, fn_sens_peak_curr_time_q, "timestamp (ms) and synced flag of session |I| max" },
     { "SENSe:AVERage:COUNt",           0, pAvgCount, 1, fn_sens_avg_count, NULL, 0, fn_sens_avg_count_q, "INA226 averaging count (1,4,16,64,128)" },

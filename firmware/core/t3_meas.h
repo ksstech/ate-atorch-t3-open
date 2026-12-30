@@ -157,6 +157,46 @@ static inline void t3_meas_minmax_sample(t3_meas_snapshot_t *snap,
     }
 }
 
+/* Shunt side of the detected board. Stock V2.0.3/V2.0.4 firmware tells the two board types apart
+ * by the barometer, probing BMP280 first: BMP280 boards read Bottom -> Top as negative, ENS220
+ * boards as positive. Without a known barometer the direction stays normal. */
+static inline uint8_t t3_meas_i_reverse_auto(uint8_t bmp280_ok)
+{
+    return bmp280_ok ? 1U : 0U;
+}
+
+/* Effective direction (1 = negate) for a T3_I_REV_* mode. */
+static inline uint8_t t3_meas_i_reverse_eff(uint8_t mode, uint8_t auto_rev)
+{
+    if (mode == T3_I_REV_ON)  return 1U;
+    if (mode == T3_I_REV_OFF) return 0U;
+    return auto_rev ? 1U : 0U;
+}
+
+/* Zero-corrected shunt current. The zero offset is kept in the raw sensor domain so it
+ * stays valid when the direction is toggled. */
+static inline int32_t t3_meas_apply_ibus_ua(int32_t raw_i_ua, int32_t i_zero_ua, uint8_t i_reverse)
+{
+    int32_t i_ua = raw_i_ua - i_zero_ua;
+    return i_reverse ? -i_ua : i_ua;
+}
+
+/* A sample computed under one direction and published under another needs its sign flipped. */
+static inline int32_t t3_meas_resign_ibus_ua(int32_t i_ua, uint8_t rev_sampled, uint8_t rev_now)
+{
+    return ((rev_sampled != 0U) != (rev_now != 0U)) ? -i_ua : i_ua;
+}
+
+/* Re-express the live and session min/max current after a direction change. */
+static inline void t3_meas_flip_current(t3_meas_snapshot_t *snap)
+{
+    if (!snap) return;
+    int32_t old_min    = snap->ibus_min_ua;
+    snap->ibus_ua      = -snap->ibus_ua;
+    snap->ibus_min_ua  = -snap->ibus_smax_ua;
+    snap->ibus_smax_ua = -old_min;
+}
+
 static inline void t3_meas_minmax_display(const t3_meas_snapshot_t *snap,
                                           int32_t *vmin, int32_t *vmax,
                                           int32_t *imin, int32_t *imax,
@@ -1107,6 +1147,9 @@ typedef struct {
     int  (*ripp_cal_set)(void *user_ctx, const t3_ripple_cal_t *cal);
     int  (*ripp_cal_get)(void *user_ctx, t3_ripple_cal_t *out);
     int  (*ripp_cal_clear)(void *user_ctx);
+    int  (*curr_rev_set)(void *user_ctx, uint8_t mode); /* T3_I_REV_*; survives *RST; persist via CAL:STOR */
+    int  (*curr_rev_get)(void *user_ctx, uint8_t *reverse); /* effective direction, 1 = negated */
+    int  (*curr_rev_auto_get)(void *user_ctx, uint8_t *is_auto);
     int  (*cal_store)(void *user_ctx);
     int  (*cal_load)(void *user_ctx);
     int  (*cal_get_status)(void *user_ctx, char *buf, size_t cap);
