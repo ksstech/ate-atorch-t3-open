@@ -17,6 +17,7 @@
 #include "system/includes.h"
 #include "ui/lcd/lcd_drive.h"
 #include "t3_ui.h"
+#include "t3_model.h"
 #include "t3_version.h"
 #include "t3_bsp.h"
 #include "t3_sampler.h"
@@ -842,7 +843,7 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
     u16 bg_main = rgb565(0, 0, 0);
     u16 bg_card = rgb565(10, 18, 30);
 
-    draw_top_bar("T3", snap, ble);
+    draw_top_bar(T3_MODEL_SHORT, snap, ble);
 
     /* Session MIN / NOW / MAX values (falls back to NOW before first sample after reset) */
     int32_t vmin_uv = 0, vmax_uv = 0, imin_ua = 0, imax_ua = 0;
@@ -955,8 +956,15 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
     /* Bottom row: "D+2.38 D-2.35 27.4C" ("--C" on NTC fault), scale 2, 19 chars */
     {
         char line[24];
+#if T3_MODEL_HAS_USB_DATA
         t3_fmt_home_bottom(snap->dp_uv, snap->dm_uv, snap->temp_valid, snap->temp_deci_c,
                            line, sizeof(line));
+#else
+        char tmp[10];
+        if (snap->temp_valid) t3_fmt_deci1(tmp, sizeof(tmp), snap->temp_deci_c);
+        else                  snprintf(tmp, sizeof(tmp), "--");
+        snprintf(line, sizeof(line), "NTC %sC", tmp);
+#endif
         strip_clear(bg_card, lh);
         strip_draw_str(6, ly_txt, lh, line, rgb565(180, 198, 220), 2);
         flush_strip(y_bt, lh);
@@ -1264,6 +1272,7 @@ static void render_graph_pair(int mode, const t3_meas_snapshot_t *snap, const t3
     draw_footer("MENU", "PREV", "NEXT");
 }
 
+#if T3_MODEL_HAS_USB_DATA
 /* --- Page: GRAPH_USB (D+ / D- shared Left V axis + NTC Right C axis) --- */
 
 static void render_graph_usb(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
@@ -1347,6 +1356,53 @@ static void render_graph_usb(const t3_meas_snapshot_t *snap, const t3_ble_link_i
 
     draw_footer("MENU", "PREV", "NEXT");
 }
+
+#else
+/* --- Page: GRAPH_USB on meters without D+/D-: NTC temperature only --- */
+
+static void render_graph_usb(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
+{
+    uint16_t win_s = s_twin_opts[s_twin_idx & 3U];
+    char badge[8];
+    snprintf(badge, sizeof(badge), "%3uS", (unsigned)win_s);
+
+    t3_sampler_get_history_masked(&s_ui_hist, win_s, T3_HIST_CH_TEMP);
+    draw_top_bar_ext("TEMP", badge, snap, ble);
+
+    u16 c_tp = rgb565(255, 128, 56);  /* Coral */
+    char cur[10] = "--", mn[10] = "--", av[10] = "--", mx[10] = "--";
+    if (snap->temp_valid) fmt_deci1(cur, sizeof(cur), snap->temp_deci_c);
+    if (s_ui_hist.temp_stat_valid) {
+        fmt_deci1(mn, sizeof(mn), s_ui_hist.temp_stat.min);
+        fmt_deci1(av, sizeof(av), s_ui_hist.temp_stat.avg);
+        fmt_deci1(mx, sizeof(mx), s_ui_hist.temp_stat.max);
+    }
+
+    char lhi[12], llo[12];
+    snprintf(lhi, sizeof(lhi), "%sC", mx);
+    snprintf(llo, sizeof(llo), "%sC", mn);
+    graph_trace_t tr[1] = {
+        { NULL, s_ui_hist.temp_dc, NULL, s_ui_hist.temp_stat_valid ? s_ui_hist.count : 0U,
+          s_ui_hist.temp_stat.min, s_ui_hist.temp_stat.max, c_tp },
+    };
+    graph_axes_t axes = { lhi, llo, c_tp, NULL, NULL, 0 };
+    draw_graph_canvas(tr, 1, &axes);
+
+    draw_stat_row2(182, 18, 1, "C", c_tp, cur, mn, av, mx);
+
+    /* Second row: only the lower halves of the '<' / '>' buttons */
+    strip_clear(rgb565(10, 16, 26), 18);
+    strip_fill_rect(0, 0, 16, 18, 18, rgb565(18, 30, 48));
+    strip_fill_rect(16, 0, 1, 18, 18, rgb565(42, 64, 92));
+    strip_fill_rect(223, 0, 1, 18, 18, rgb565(42, 64, 92));
+    strip_fill_rect(224, 0, 16, 18, 18, rgb565(18, 30, 48));
+    strip_draw_str(3, -7, 18, "<", rgb565(160, 215, 255), 2);
+    strip_draw_str(227, -7, 18, ">", rgb565(160, 215, 255), 2);
+    flush_strip(200, 18);
+
+    draw_footer("MENU", "PREV", "NEXT");
+}
+#endif
 
 /* --- Page: GRAPH_RIPP (256-pt Ripple Scope) --- */
 
@@ -2726,7 +2782,7 @@ static void render_about(const t3_meas_snapshot_t *snap, const t3_ble_link_info_
         flush_strip(28, 24);
 
         strip_clear(bg, 24);
-        strip_draw_str_med(8, 7, 24, "ATORCH T3 OPEN FIRMWARE", c2);
+        strip_draw_str_med(8, 7, 24, "ATORCH " T3_MODEL_NAME " OPEN FIRMWARE", c2);
         flush_strip(56, 24);
 
         strip_clear(bg, 24);
@@ -2995,7 +3051,7 @@ static void render_diag(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
     u16 c_gr = rgb565(56, 240, 120);
     u16 c_am = rgb565(255, 190, 48);
 
-    snprintf(line, sizeof(line), "BLE:T3_MTR MTU:%u NTF:%u R:%u",
+    snprintf(line, sizeof(line), "BLE:" T3_BLE_NAME " MTU:%u NTF:%u R:%u",
              (unsigned)ble->mtu, ble->notify_en ? 1U : 0U, (unsigned)s_rot_active);
     draw_diag_row(24, line, c_cy, 0);
 
@@ -3156,7 +3212,7 @@ static void draw_single_tile(int x0, int y0, int th, const menu_tile_t *t,
 }
 
 static const menu_tile_t s_menu_tiles[6] = {
-    { "GRAPHS",   "V I P USB RIPP", 0x3F8F, 0 }, /* rgb(56,240,120) green */
+    { "GRAPHS",   T3_MODEL_HAS_USB_DATA ? "V I P USB RIPP" : "V I P NTC RIPP", 0x3F8F, 0 }, /* rgb(56,240,120) green */
     { "VIB/IMU",  "GRAPH LVL ATT",  0xFDE6, 0 }, /* rgb(255,190,48) amber */
     { "MIC",      "DB GAIN ZONES",  0x2F5F, 0 }, /* rgb(46,232,255) cyan */
     { "SPECTRUM", "FFT WATERFALL",  0xFB6B, 0 }, /* rgb(255,110,90) coral */
@@ -3168,7 +3224,8 @@ static const menu_tile_t s_graphs_tiles[6] = {
     { "V + I",    "VOLT + CURRENT", 0xFDE6, 0 }, /* amber */
     { "V + P",    "VOLT + POWER",   0x3F8F, 0 }, /* green */
     { "I + P",    "CURRENT+POWER",  0x2F5F, 0 }, /* cyan */
-    { "USB/TEMP", "D+ D- NTC",      0xFB1C, 0 }, /* rgb(255,96,230) magenta */
+    { T3_MODEL_HAS_USB_DATA ? "USB/TEMP" : "TEMP",
+      T3_MODEL_HAS_USB_DATA ? "D+ D- NTC" : "NTC", 0xFB1C, 0 }, /* rgb(255,96,230) magenta */
     { "RIPPLE",   "WAVE + EST HZ",  0x47F2, 0 }, /* rgb(64,255,144) mint green */
     { "BACK",     "TO MENU",        0x0000, 1 }, /* dark back tile, no accent */
 };
@@ -3251,7 +3308,7 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     uint8_t acl_esc = (t3_sampler_ble_acl_is_enabled() && !ble->connected) ? 1U : 0U;
     uint8_t i_rev = t3_sampler_get_curr_reverse();
     uint8_t i_rev_auto = (t3_sampler_get_curr_rev_mode() == T3_I_REV_AUTO) ? 1U : 0U;
-    uint8_t i_rev_unk = (i_rev_auto && t3_sampler_get_board() == T3_BOARD_UNKNOWN) ? 1U : 0U;
+    uint8_t i_rev_unk = (T3_MODEL_BARO_SETS_DIR && i_rev_auto && t3_sampler_get_board() == T3_BOARD_UNKNOWN) ? 1U : 0U;
     uint64_t bsig = ((uint64_t)(uint16_t)s_rot_cfg) |
                     ((uint64_t)(s_rot_active & 0x1FFU) << 16) |
                     ((uint64_t)snap->ina_avg_count << 32) |

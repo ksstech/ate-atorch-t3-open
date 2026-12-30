@@ -6,6 +6,7 @@
 #include "system/includes.h"
 #include "user_cfg.h"
 #include "t3_bsp.h"
+#include "t3_model.h"
 #include "t3_version.h"
 #include "t3_dbg.h"
 #include "t3_sampler.h"
@@ -53,7 +54,7 @@ void t3_app_get_task_rcs(int out4[4])
 void t3_app_start(void *lcd_cfg)
 {
     const char *serial = build_unit_serial();
-    T3_DBG_LOG(T3_DBG_INFO, "[t3-f1] Booting ATORCH T3 Open Firmware %s (SN %s)\n", T3_FW_VERSION, serial);
+    T3_DBG_LOG(T3_DBG_INFO, "[t3-f1] Booting ATORCH " T3_MODEL_NAME " Open Firmware %s (SN %s)\n", T3_FW_VERSION, serial);
 
     t3_bsp_init();
 

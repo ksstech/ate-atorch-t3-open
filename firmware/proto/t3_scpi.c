@@ -4,6 +4,7 @@
  * Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
  */
 #include "t3_scpi.h"
+#include "t3_model.h"
 #include "t3_version.h"
 #include "t3_time.h"
 #include "t3_mic.h"
@@ -473,13 +474,21 @@ static int fn_meas_freq_ripp_q(scpi_t *x, const scpi_val_t *v, int n)
     return 0;
 }
 
+#if !T3_MODEL_HAS_USB_DATA
+#define T3_SCPI_NAN "9.91E37" /* SCPI "not a number": this meter has no D+/D- inputs */
+#endif
+
 static int fn_meas_volt_dplus_q(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)v; (void)n;
     t3_meas_snapshot_t snap;
     int err = get_snap(&snap);
     if (err != 0) return err;
+#if T3_MODEL_HAS_USB_DATA
     vScpiReply(x, "%.4f", (double)snap.dp_uv / 1e6);
+#else
+    vScpiReply(x, "%s", T3_SCPI_NAN);
+#endif
     return 0;
 }
 
@@ -489,7 +498,11 @@ static int fn_meas_volt_dminus_q(scpi_t *x, const scpi_val_t *v, int n)
     t3_meas_snapshot_t snap;
     int err = get_snap(&snap);
     if (err != 0) return err;
+#if T3_MODEL_HAS_USB_DATA
     vScpiReply(x, "%.4f", (double)snap.dm_uv / 1e6);
+#else
+    vScpiReply(x, "%s", T3_SCPI_NAN);
+#endif
     return 0;
 }
 
@@ -2222,14 +2235,20 @@ static int fn_fetch_q(scpi_t *x, const scpi_val_t *v, int n)
     if (!snap.temp_valid) return -241;
     vScpiReply(
         x,
+#if T3_MODEL_HAS_USB_DATA
         "%.6f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.1f",
+#else
+        "%.6f,%.6f,%.6f,%.6f,%.6f," T3_SCPI_NAN "," T3_SCPI_NAN ",%.1f",
+#endif
         (double)snap.vbus_uv / 1e6,
         (double)snap.ibus_ua / 1e6,
         (double)snap.power_uw / 1e6,
         (double)snap.charge_uas / 3.6e9,
         (double)snap.energy_uws / 3.6e9,
+#if T3_MODEL_HAS_USB_DATA
         (double)snap.dp_uv / 1e6,
         (double)snap.dm_uv / 1e6,
+#endif
         (double)snap.temp_deci_c / 10.0
     );
     return 0;
@@ -2584,7 +2603,7 @@ int t3_scpi_global_init(const t3_scpi_config_t *cfg)
     s_ops = cfg->meas_ops;
     s_ops_ctx = cfg->meas_ctx;
 
-    snprintf(s_idn_buf, sizeof(s_idn_buf), "ATORCH,T3,%s,%s",
+    snprintf(s_idn_buf, sizeof(s_idn_buf), "ATORCH," T3_MODEL_NAME ",%s,%s",
              cfg->serial,
              cfg->fw_version);
 

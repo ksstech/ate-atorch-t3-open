@@ -36,6 +36,7 @@ t3_flash_slot = _load_script("t3_flash_slot", "t3_flash_slot.py")
 t3_restore_stock = _load_script("t3_restore_stock", "t3_restore_stock.py")
 patch_slot_header = _load_script("patch_slot_header", "patch_slot_header.py")
 convert_v203 = _load_script("convert_template_v203", "convert_template_v203.py")
+t3_model = _load_script("t3_model", "t3_model.py")
 
 
 def _build_synthetic_2mb_backup(mac6_le: bytes = b"\x01\x00\x00\x00\x00\x02",
@@ -141,6 +142,74 @@ class TestUbootCommon(unittest.TestCase):
         self.assertEqual(cmd_dev[-4:], ["--chip", "br35", "--device", "/dev/sg2"])
 
 
+def _scrambled_slot(text: bytes, size: int) -> bytes:
+    plain = b"\xff" * 0x120 + text
+    return bytes(patch_slot_header.transform_slot_prefix(plain.ljust(size, b"\xff"), size))
+
+
+class TestModelCheck(unittest.TestCase):
+    T3_NEW, T3_STOCK = b"ATORCH,T3,%s,%s", b"\x00T3_BLE\x00"
+    XT_NEW, XT_STOCK = b"ATORCH,XT369P,%s,%s", b"\x00XT369P_BLE\x00"
+
+    def _flash(self, slot_text: bytes, installed: bytes, *extra: str, product: str = "") -> tuple[int, list[str]]:
+        slot_bytes, cmds = _scrambled_slot(slot_text, 4096), []
+
+        def fake_run(cmd, cwd=None, **kwargs):
+            for tok in cmd:
+                if tok.startswith("read 0x5000 0x133000 "):
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(_scrambled_slot(installed, 0x133000))
+                elif tok.startswith("read 0x5000 "):
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(slot_bytes)
+                if tok == "reset" or tok.startswith(("read ", "write ")):
+                    cmds.append(tok.split(" ")[0])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            slot = pathlib.Path(td) / "slot.bin"
+            slot.write_bytes(slot_bytes)
+            with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot), *extra]), \
+                 mock.patch.object(t3_flash_slot, "ensure_uboot"), \
+                 mock.patch.object(t3_flash_slot, "read_app_product", return_value=product), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run):
+                return t3_flash_slot.main(), cmds
+
+    def test_matching_models_are_flashed(self) -> None:
+        for slot, installed in ((self.T3_NEW, self.T3_STOCK), (self.T3_NEW, self.T3_NEW),
+                                (self.XT_NEW, self.XT_STOCK), (self.XT_NEW, self.XT_NEW)):
+            self.assertEqual(self._flash(slot, installed), (0, ["read", "write", "read", "reset"]))
+
+    def test_other_model_is_never_written(self) -> None:
+        for slot, installed in ((self.T3_NEW, self.XT_STOCK), (self.XT_NEW, self.T3_STOCK),
+                                (self.XT_NEW, b"nothing known"), (self.T3_NEW, self.T3_NEW + self.XT_STOCK)):
+            self.assertEqual(self._flash(slot, installed), (7, ["read", "reset"]))
+
+    def test_model_option_and_unknown_slot(self) -> None:
+        self.assertEqual(self._flash(self.XT_NEW, b"", "--model", "XT369P"), (0, ["write", "read", "reset"]))
+        self.assertEqual(self._flash(self.XT_NEW, b"", "--model", "T3"), (1, []))
+        self.assertEqual(self._flash(b"other", self.T3_STOCK), (1, []))
+
+    def test_d5p_is_refused(self) -> None:
+        for extra in ((), ("--model", "XT369P")):
+            self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, *extra, product="ATORCH D5P V2.0.3"), (7, []))
+
+    def test_pack_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, template = pathlib.Path(td) / "app.bin", pathlib.Path(td) / "template.bin"
+            template.write_bytes(b"\x00" * 0x5000 + _scrambled_slot(self.XT_STOCK, 0x133000))
+            for text, rc in ((self.XT_NEW, 0), (self.T3_NEW, 1), (b"other", 1)):
+                app.write_bytes(text)
+                self.assertEqual(t3_model.main(["--app", str(app), "--template", str(template)]), rc)
+                self.assertEqual(t3_model.main(["--app", str(app), "--model", "XT369P"]), rc)
+
+    def test_scripts_match_firmware_names(self) -> None:
+        hdr = (REPO_ROOT / "firmware/core/t3_model.h").read_text(encoding="utf-8")
+        overlay = _load_script("apply_f1_overlay", "apply_f1_overlay.py")
+        self.assertEqual(tuple(overlay.BLE_NAMES), t3_model.MODELS)
+        for model, ble_name in overlay.BLE_NAMES.items():
+            self.assertIn(f'T3_MODEL_NAME           "{model}"', hdr)
+            self.assertIn(f'T3_BLE_NAME             "{ble_name}"', hdr)
+
+
 class TestBackupAndFlashContracts(unittest.TestCase):
     def test_backup_dump_session_resets_in_finally_on_read_failure(self) -> None:
         """B1 invariant: failure after entering UBOOT still calls reset in finally."""
@@ -211,7 +280,8 @@ class TestBackupAndFlashContracts(unittest.TestCase):
 
     def test_flash_slot_exact_write_readback_commands_and_exit_codes(self) -> None:
         """Item 11 invariant: t3_flash_slot writes exact 0x5000 command and preserves exit codes."""
-        slot_bytes = b"\x42" * 4096
+        slot_bytes = _scrambled_slot(b"ATORCH,T3,%s,%s", 4096)
+        installed = _scrambled_slot(b"\x00T3_BLE\x00", 0x133000)
         cmds_seen: list[list[str]] = []
 
         def fake_run(cmd, cwd=None, **kwargs):
@@ -220,6 +290,8 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                 if isinstance(tok, str) and tok.startswith("read 0x5000 0x1000 "):
                     dst = pathlib.Path(tok.split(" ", 3)[3])
                     dst.write_bytes(slot_bytes)
+                elif isinstance(tok, str) and tok.startswith("read 0x5000 0x133000 "):
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(installed)
             return subprocess.CompletedProcess(cmd, 0)
 
         with tempfile.TemporaryDirectory() as td:
@@ -230,16 +302,18 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                  mock.patch.object(subprocess, "run", side_effect=fake_run):
                 rc = t3_flash_slot.main()
         self.assertEqual(rc, 0)
-        self.assertEqual(len(cmds_seen), 2)
-        self.assertEqual(cmds_seen[0][-2], f"write 0x5000 {slot.resolve()}")
-        self.assertTrue(cmds_seen[0][-1].startswith("read 0x5000 0x1000 "))
-        self.assertEqual(cmds_seen[1][-1], "reset")
+        self.assertEqual(len(cmds_seen), 3)
+        self.assertTrue(cmds_seen[0][-1].startswith("read 0x5000 0x133000 "))
+        self.assertEqual(cmds_seen[1][-2], f"write 0x5000 {slot.resolve()}")
+        self.assertTrue(cmds_seen[1][-1].startswith("read 0x5000 0x1000 "))
+        self.assertEqual(cmds_seen[2][-1], "reset")
 
         # Probe failure exit code = 2; UBOOT timeout exit code = 3
         with tempfile.TemporaryDirectory() as td:
             slot = pathlib.Path(td) / "slot.bin"
             slot.write_bytes(slot_bytes)
             with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot)]), \
+                 mock.patch.object(t3_flash_slot, "read_app_product", return_value=""), \
                  mock.patch.object(t3_flash_slot, "ensure_uboot", side_effect=uboot_common.UbootError("probe fail", 2)):
                 self.assertEqual(t3_flash_slot.main(), 2)
             with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot), "--skip-reboot"]), \
@@ -425,22 +499,27 @@ class TestConvertTemplateV203(unittest.TestCase):
         img[0x5000 : 0x5000 + end] = patch_slot_header.transform_slot_prefix(plain, end)
         return img
 
-    def _v203_template(self) -> bytearray:
+    def _v203_template(self, vm: int = 0x133000) -> bytearray:
         img = self._v204_template()
         app_end = 0x100 + len(self.APP)
         plain = patch_slot_header.transform_slot_prefix(img[0x5000:], app_end)
-        convert_v203._set_addr_len(plain, 2, 0x133000, 0xBF000)
-        convert_v203._set_addr_len(plain, 3, 0, 0x133000)
+        convert_v203._set_addr_len(plain, 2, vm, 0x1F2000 - vm)
+        convert_v203._set_addr_len(plain, 3, 0, vm)
         dcrc0 = patch_slot_header.crc16_xmodem(plain[0x20:app_end])
         plain[2:4] = dcrc0.to_bytes(2, "little")
         plain[0:2] = patch_slot_header.crc16_xmodem(plain[2:32]).to_bytes(2, "little")
         img[0x5000 : 0x5000 + app_end] = patch_slot_header.transform_slot_prefix(plain, app_end)
-        img[0x132FE0:0x133000] = self.MARKER
-        img[0x133000 : 0x133000 + len(self.OLD_VM)] = self.OLD_VM
+        img[vm - 32 : vm] = self.MARKER
+        img[vm : vm + len(self.OLD_VM)] = self.OLD_VM
         return img
 
     def test_good_template_converted(self) -> None:
-        raw = bytes(self._v203_template())
+        for vm in (0x133000, 0x136000):  # T3, XT369P
+            with self.subTest(vm=hex(vm)):
+                self._check_converted(vm)
+
+    def _check_converted(self, vm: int) -> None:
+        raw = bytes(self._v203_template(vm))
         out, res_len = convert_v203.convert_template(raw)
         self.assertEqual((len(out), res_len), (0x138000, len(self.RES)))
         self.assertEqual(out[:0x5000], raw[:0x5000])
@@ -454,7 +533,7 @@ class TestConvertTemplateV203(unittest.TestCase):
         self.assertEqual(plain[0x100 : res_end - 0x5000], self.APP + self.RES)
         # Everything after the resources is blank, so no old VM bytes or marker survive in any form
         self.assertEqual(plain[res_end - 0x5000 :].strip(b"\xff"), b"")
-        old_descrambled = bytes(patch_slot_header.transform_slot_prefix(raw[0x5000:], 0x133000))[0x12E000:0x12E020]
+        old_descrambled = bytes(patch_slot_header.transform_slot_prefix(raw[0x5000:], 0x133000))[vm - 0x5000 : vm - 0x5000 + 32]
         for needle in (self.OLD_VM, self.MARKER, old_descrambled):
             self.assertNotIn(needle, out)
             self.assertNotIn(needle, plain)

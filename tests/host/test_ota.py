@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import zlib
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -70,6 +71,21 @@ class TestOtaPush(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             self.assertIn("--verify-t3o1 PASS", res.stdout)
+
+    def test_image_for_other_meter_is_not_sent(self) -> None:
+        app = b"\xff" * 64 + b"ATORCH,XT369P,%s,%s\x00" + os.urandom(64)
+        img, _ = t3_ota_push.pack_t3o1_bytes(app)
+        self.assertEqual(t3_ota_push.detect_image_model(app), "XT369P")
+        self.assertEqual(t3_ota_push.detect_image_model(img), "XT369P")
+
+        sent: list[str] = []
+        fake = mock.Mock()
+        fake.query.side_effect = lambda cmd: sent.append(cmd) or "ATORCH,T3,AABBCCDDEEFF,0.6.1-scpi"
+        fake.send_line.side_effect = sent.append
+        with mock.patch.object(t3_ota_push, "ScpiClient", return_value=fake):
+            with self.assertRaisesRegex(RuntimeError, "for XT369P"):
+                t3_ota_push.push_ota("127.0.0.1", 1, img, image_model="XT369P")
+        self.assertEqual(sent, ["*IDN?"])
 
     def test_windowed_tcp_push_with_drop_recovery(self) -> None:
         app_raw = os.urandom(2048) + (b"\x00\xFF" * 1024)

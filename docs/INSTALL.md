@@ -147,6 +147,7 @@ scripts/build_f1.sh
   - **Single unified build (`0.6.0-scpi`):** `app.bin = 1,031,488 B`, packed slot **`1,089,536 B`** (`0x10a000`, **`86.3%`** of `0x133000`). Read-only `DIAG:*` queries and `PAGE_DIAG` are always available; disruptive `DIAG:*` commands boot locked (`-221`) and unlock at runtime via `SYSTem:DIAGnostic ON` (cleared on boot/`*RST`).
 - **Supported arguments & environment variables (`scripts/build_f1.sh --help`):**
   - Positional: `scripts/build_f1.sh [template] [out_slot]`
+  - `MODEL=T3|XT369P` — meter to build for (default `T3`); see §6b for the XT369P
   - `PACK=0|1` — set `0` to stop after `app.bin` without slot packing (default `1`)
   - `JOBS=<n>` — parallel make jobs (default `nproc`)
   - `CLEAN=0|1` — run `make clean` before compiling (default `0`)
@@ -195,13 +196,58 @@ If you downloaded a CI-built `app.bin` from GitHub Releases instead of compiling
    ```
 3. **Pack the downloaded `app.bin` with your own local template:**
    ```bash
-   scripts/pack_slot.sh ate-atorch-t3-open-<tag>-app.bin
+   scripts/pack_slot.sh ate-atorch-t3-open-<tag>-app.bin      # T3; for the XT369P see §6b
    ```
    *(Pass optional `[template] [out_slot]` arguments if stored elsewhere; default output is `build/t3-f1-scpi-slot.bin`.)*
 4. **Flash with full readback verification (§7):**
    ```bash
    .venv/bin/python scripts/t3_flash_slot.py --slot build/t3-f1-scpi-slot.bin
    ```
+
+---
+
+## 6b. ATORCH XT369P (Experimental)
+
+The XT369P (XT-connector meter) uses the same platform with other voltage and current scaling, so it needs its own build. **Never flash a T3 build or template on it, or the other way round.** The values come from its stock `V2.0.3` firmware. The build runs on one XT369P: voltage was correct and a 1 A load read 0.998 A. High currents are untested.
+
+**1. Create the template.** Back up the XT369P first (§3) and check that the backup can be restored. Then make a template from it:
+
+```bash
+dd if=<xt369p_backup.bin> of=.ref/xt369p_stock_v203_138000.bin bs=4096 count=312 status=none
+python3 scripts/convert_template_v203.py .ref/xt369p_stock_v203_138000.bin .ref/xt369p_oem_slot_template_138000.bin
+python3 scripts/t3_restore_stock.py --backup <xt369p_backup.bin> --dry-run    # check the way back
+```
+
+**2. Get a packed slot.** Both ways write `build/xt369p-f1-scpi-slot.bin`. Build it yourself, after the setup in §4 (Docker or Podman, and the SDK):
+
+```bash
+MODEL=XT369P scripts/build_f1.sh
+```
+
+Or pack a downloaded `ate-atorch-t3-open-<tag>-xt369p-app.bin`, without Docker or the SDK. Do steps 1 and 2 of §6a first (checksum and packer):
+
+```bash
+MODEL=XT369P scripts/pack_slot.sh ate-atorch-t3-open-<tag>-xt369p-app.bin
+```
+
+**3. Flash it:**
+
+```bash
+.venv/bin/python scripts/t3_flash_slot.py --slot build/xt369p-f1-scpi-slot.bin
+```
+
+Releases have no `.t3ota` file for the XT369P, because BLE OTA has not been tested on it.
+
+**Way back to stock:** while the new firmware runs, hold both buttons to enter `BR35UBOOT1.00` and restore your backup (§10.1). If it does not start, use the two-button bootloader (§10.3) with a file cut from your own backup, never with the T3's update file:
+
+```bash
+dd if=<xt369p_backup.bin> of=xt369p_recovery_bootloader.bin bs=4096 count=310 status=none
+.venv/bin/python .ref/Open-Atorch-T3/scripts/atorch_iap_flash.py xt369p_recovery_bootloader.bin
+```
+
+The bootloader (`ATORCH D5P_369P V1.0.1`) starts on an XT369P and its update code is the same as on the T3, but this recovery has only been checked offline. It does not check the model of the file, skips the first `0x5000` bytes, and writes from `0x5000` on. Afterwards run the full stock restore (§10.1) to bring back the settings too.
+
+After flashing, compare voltage, current and current direction with a trusted meter at low power before relying on the readings. Use `SETTINGS` → `REVERSE` if the direction is wrong. It advertises over Bluetooth as `XT_MTR`. The D5P, which shares the stock firmware, is not supported.
 
 ---
 
@@ -215,6 +261,7 @@ With the T3 side **`[HID]`** port connected to your Linux flash host:
 
 What `t3_flash_slot.py` enforces automatically:
 - **Hard upper bound:** refuses any slot that would write at or above `0x138000` (protects VM, BT MAC, and factory calibration).
+- **Meter model:** reads the installed firmware first and refuses a slot built for another model. If the installed firmware cannot be recognised (for example after an interrupted write), name the connected meter with `--model T3` or `--model XT369P`.
 - **Alignment:** verifies 32-byte alignment of the slot image.
 - **Verify-before-reset:** writes `0x5000..`, reads back the entire written range while still in `BR35UBOOT1.00`, compares exact SHA-256 against the source file, and **only then** issues `reset`. On mismatch, it retries (default `--retries 3`) and leaves the device in UBOOT if all retries fail.
 - **Useful flags:**

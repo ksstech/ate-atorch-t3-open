@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Tell ATORCH T3 and XT369P firmware images apart, so one is not flashed onto the other.
+
+SPDX-License-Identifier: AGPL-3.0-or-later
+Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
+
+The meters share the chip, flash key and slot format, but not the voltage and current scaling.
+Images are recognised by text in the unscrambled app.bin: the *IDN? prefix of this firmware or
+the Bluetooth name of the stock firmware.
+"""
+from __future__ import annotations
+
+import argparse
+import lzma
+import pathlib
+import sys
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from patch_slot_header import transform_slot_prefix  # noqa: E402
+from t3_uboot_common import APP_SLOT_OFFSET  # noqa: E402
+
+MODELS = ("T3", "XT369P")
+_MARKERS = {
+    "T3": (b"ATORCH,T3,", b"\x00T3_BLE\x00"),
+    "XT369P": (b"ATORCH,XT369P,", b"\x00XT369P_BLE\x00"),
+}
+T3O1_MAGIC = b"T3O1"
+T3O1_HEADER_SIZE = 64
+
+
+def detect_app_model(app: bytes | bytearray) -> str | None:
+    """Return the model of an unscrambled app image, or None if it is unknown or ambiguous."""
+    found = [m for m in MODELS if any(marker in app for marker in _MARKERS[m])]
+    return found[0] if len(found) == 1 else None
+
+
+def detect_slot_model(slot: bytes | bytearray) -> str | None:
+    """Return the model of a scrambled image that starts at flash address 0x5000."""
+    size = len(slot) - len(slot) % 32
+    return detect_app_model(transform_slot_prefix(slot, size))
+
+
+def detect_image_model(image: bytes) -> str | None:
+    """Return the model of an app.bin or a packed .t3ota file."""
+    if image[:4] == T3O1_MAGIC:
+        try:
+            image = lzma.decompress(image[T3O1_HEADER_SIZE:], format=lzma.FORMAT_ALONE)
+        except lzma.LZMAError as exc:
+            raise ValueError(f"cannot unpack the .t3ota file: {exc}") from exc
+    return detect_app_model(image)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Check that an app.bin is for the given meter and belongs to the OEM slot template.")
+    ap.add_argument("--app", type=pathlib.Path, required=True, help="app.bin to check")
+    ap.add_argument("--template", type=pathlib.Path, help="0x138000 OEM slot template")
+    ap.add_argument("--model", choices=MODELS, help="meter the app.bin must be for")
+    args = ap.parse_args(argv)
+    if args.template is None and args.model is None:
+        ap.error("give --template, --model, or both")
+    try:
+        app = detect_app_model(args.app.read_bytes())
+        template = detect_slot_model(args.template.read_bytes()[APP_SLOT_OFFSET:]) if args.template else app
+    except OSError as exc:
+        print(f"[t3_model] ERROR: {exc}", file=sys.stderr)
+        return 1
+    if app is None or (args.model and app != args.model):
+        print(f"[t3_model] ERROR: app.bin is for {app or 'an unknown model'}, expected {args.model or 'T3 or XT369P'}.",
+              file=sys.stderr)
+        return 1
+    if app != template:
+        print(f"[t3_model] ERROR: app.bin is for {app}, "
+              f"but the template is from {template or 'an unknown model'}. Not packing.", file=sys.stderr)
+        return 1
+    print(f"[t3_model] app.bin {'and template are both' if args.template else 'is'} for {app}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

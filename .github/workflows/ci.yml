@@ -89,33 +89,49 @@ jobs:
           path: .ref/Open-Atorch-T3/sdk/ac707n
           key: jieli-sdk-d0167685-${{ hashFiles('scripts/sdk_manifest.sha256', 'scripts/fetch_sdk.py') }}
 
-      - name: Build unified AC707N app.bin (PACK=0)
-        run: PACK=0 scripts/build_f1.sh
+      - name: Build unified AC707N app.bin for the T3 and XT369P (PACK=0)
+        run: |
+          set -euo pipefail
+          for MODEL in T3 XT369P; do
+            MODEL="${MODEL}" PACK=0 scripts/build_f1.sh
+            cp .ref/Open-Atorch-T3/sdk/ac707n/SDK/cpu/br35/tools/app.bin "${RUNNER_TEMP}/app-${MODEL}.bin"
+          done
 
-      - name: Verify slot budget and write summary (no artifacts uploaded)
+      - name: Verify slot budgets and write summary (no artifacts uploaded)
         shell: bash
         run: |
           set -euo pipefail
-          APP_BIN=".ref/Open-Atorch-T3/sdk/ac707n/SDK/cpu/br35/tools/app.bin"
           ELF_BIN=".ref/Open-Atorch-T3/sdk/ac707n/SDK/cpu/br35/tools/sdk.elf"
-          APP_SIZE="$(stat -c%s "${APP_BIN}")"
-          APP_SHA="$(sha256sum "${APP_BIN}" | awk '{print $1}')"
           SLOT_MAX=1257472   # 0x133000
           OEM_HDR=256        # 0x100
-          OEM_RES=54048      # 0xd320
-          EST_TOTAL=$((APP_SIZE + OEM_HDR + OEM_RES))
-          PCT="$(awk -v n="${EST_TOTAL}" -v d="${SLOT_MAX}" 'BEGIN { printf "%.1f", (n*100.0)/d }')"
+          OEM_RES=54048      # 0xd320 (T3; the XT369P has slightly less)
+          TOO_BIG=0
 
           {
-            echo "### AC707N Unified Firmware Build (PACK=0)"
+            echo "### AC707N Unified Firmware Builds (PACK=0)"
             echo ""
-            echo "| Metric | Value |"
-            echo "|---|---|"
-            echo "| \`app.bin\` size | \`${APP_SIZE} B\` |"
-            echo "| \`app.bin\` SHA-256 | \`${APP_SHA}\` |"
-            echo "| Est. slot usage (incl. 54,048 B OEM res) | \`${EST_TOTAL} B / ${SLOT_MAX} B (${PCT}%)\` |"
+            echo "| Meter | \`app.bin\` size | \`app.bin\` SHA-256 | Est. slot usage (incl. 54,048 B OEM res) |"
+            echo "|---|---|---|---|"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          for MODEL in T3 XT369P; do
+            APP_BIN="${RUNNER_TEMP}/app-${MODEL}.bin"
+            APP_SIZE="$(stat -c%s "${APP_BIN}")"
+            APP_SHA="$(sha256sum "${APP_BIN}" | awk '{print $1}')"
+            EST_TOTAL=$((APP_SIZE + OEM_HDR + OEM_RES))
+            PCT="$(awk -v n="${EST_TOTAL}" -v d="${SLOT_MAX}" 'BEGIN { printf "%.1f", (n*100.0)/d }')"
+            echo "| ${MODEL} | \`${APP_SIZE} B\` | \`${APP_SHA}\` | \`${EST_TOTAL} B / ${SLOT_MAX} B (${PCT}%)\` |" >> "${GITHUB_STEP_SUMMARY}"
+            if (( EST_TOTAL > SLOT_MAX )); then
+              echo "ERROR: estimated ${MODEL} packed slot (${EST_TOTAL} B) exceeds 0x133000 (${SLOT_MAX} B)" >&2
+              TOO_BIG=1
+            fi
+          done
+
+          # sdk.elf is from the last build (XT369P)
+          {
             echo ""
             if [[ -f "${ELF_BIN}" ]]; then
+              echo "Sections of the XT369P build:"
+              echo ""
               echo '```text'
               docker run --rm --platform linux/amd64 -v "${PWD}/.ref/Open-Atorch-T3:/workspace:ro" t3-ac707n-builder:latest \
                 /opt/jieli/pi32v2/bin/llvm-size /workspace/sdk/ac707n/SDK/cpu/br35/tools/sdk.elf 2>/dev/null || \
@@ -123,8 +139,4 @@ jobs:
               echo '```'
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
-
-          if (( EST_TOTAL > SLOT_MAX )); then
-            echo "ERROR: estimated packed slot (${EST_TOTAL} B) exceeds 0x133000 (${SLOT_MAX} B)" >&2
-            exit 1
-          fi
+          exit "${TOO_BIG}"

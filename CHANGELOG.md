@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Experimental ATORCH XT369P Build (`MODEL=XT369P scripts/build_f1.sh`, `firmware/core/t3_model.h`, `docs/INSTALL.md` §6b):** Separate build for the XT-connector meter with its own voltage and current scaling (about 85 V / 54.7 A full scale), current direction, accelerometer orientation, 2 mA default dead band, `XT_MTR` Bluetooth name and `ATORCH,XT369P,…` `*IDN?`. It has no `D+`/`D-` inputs: the pins are left alone, the screens show only the temperature, and SCPI returns `9.91E37` for them. Values come from disassembled stock `V2.0.3` firmware. Checked on one XT369P: screen rotation, voltage, current direction, and a 1 A load (read 0.998 A). High currents are untested. The T3 stays the default.
+- **Meter Model Check (`scripts/t3_model.py`):** `build_f1.sh` and `pack_slot.sh` refuse a template from another model, `t3_flash_slot.py` reads the installed firmware and refuses a slot for another model before writing (`--model` names the meter when its firmware cannot be recognised), and `t3_ota_push.py` compares the image with `*IDN?`.
+- **XT369P in CI and Releases (`.github/workflows/`):** The firmware job builds both meters, and releases include `-xt369p-app.bin`. There is no XT369P `.t3ota` yet, because BLE OTA is untested on that meter.
+- **XT369P Templates in `scripts/convert_template_v203.py`:** Also accepts the XT369P `V2.0.3` layout (`VM` at `0x136000`).
+
 ### Fixed
 - **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
 

@@ -16,6 +16,12 @@ import sys
 import time
 import zlib
 
+_SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from t3_model import detect_image_model  # noqa: E402
+
 T3O1_MAGIC = b"T3O1"
 T3O1_VERSION = 1
 T3O1_CODEC_LZMA1 = 2
@@ -136,6 +142,7 @@ def push_ota(
     commit_wait_s: float = 75.0,
     post_timeout_s: float = 180.0,
     expect_version: str | None = None,
+    image_model: str | None = None,
 ) -> dict[str, str]:
     file_crc = zlib.crc32(image) & 0xFFFFFFFF
     total_len = len(image)
@@ -144,6 +151,9 @@ def push_ota(
         idn = cli.query("*IDN?")
         if not _is_valid_idn(idn):
             raise RuntimeError(f"Unexpected pre-OTA *IDN? reply: {idn!r}")
+        meter = idn.split(",")[1].strip()
+        if image_model and meter != image_model:
+            raise RuntimeError(f"Image is for {image_model}, but the meter reports {meter!r}. Nothing was sent.")
         upt_before: float | None = None
         try:
             upt_before = float(cli.query("SYST:UPT?"))
@@ -316,6 +326,10 @@ def main() -> int:
     if not args.host:
         ap.error("--host is required unless --pack-only is set")
 
+    image_model = detect_image_model(raw)
+    if image_model is None:
+        ap.error("cannot tell which meter this image is for")
+
     res = push_ota(
         args.host,
         args.port,
@@ -325,6 +339,7 @@ def main() -> int:
         commit_wait_s=args.commit_wait,
         post_timeout_s=args.post_timeout,
         expect_version=args.expect_version,
+        image_model=image_model,
     )
     print(f"[t3_ota_push] Success: {res}")
     return 0

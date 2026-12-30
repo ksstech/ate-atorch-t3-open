@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Convert a stock V2.0.3 OEM slot template to the V2.0.4 flash layout.
+"""Convert a stock V2.0.3 OEM slot template (T3 or XT369P) to the V2.0.4 flash layout.
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
 
-Stock V2.0.3 (seen on one unit) declares VM at 0x133000; V2.0.4 and this firmware use
-0x138000. This writes a NEW template with the V2.0.4 VM/PRCT entries. app.bin and the OEM
+Stock V2.0.3 declares VM at 0x133000 (T3) or 0x136000 (XT369P), each seen on one unit; T3 V2.0.4
+and this firmware use 0x138000. This writes a NEW template with the V2.0.4 VM/PRCT entries. app.bin and the OEM
 resources stay byte-identical; everything after them (including old VM records) becomes blank.
 
 The output is only for packing slots. Restore stock firmware from your full backup instead.
@@ -34,8 +34,7 @@ from t3_uboot_common import APP_SLOT_MAX_SIZE, APP_SLOT_OFFSET, sha256_file  # n
 
 REF_DIR = SCRIPT_DIR.parent / ".ref"
 TEMPLATE_SIZE = APP_SLOT_OFFSET + APP_SLOT_MAX_SIZE  # 0x138000
-V203_VM_ADDR = 0x00133000
-V203_VM_SIZE = 0x000BF000
+V203_VM_LAYOUTS = ((0x00133000, 0x000BF000), (0x00136000, 0x000BC000))  # T3, XT369P (address, size)
 OTA_RES_MAX_SIZE = 0xE000  # T3_OTA_RES_MAX_SIZE in firmware/core/t3_ota.h
 BLANK = b"\xff" * 32
 
@@ -50,8 +49,8 @@ def _set_addr_len(plain: bytearray, idx: int, addr: int, length: int) -> None:
     plain[idx * 32 : (idx + 1) * 32] = struct.pack("<H", crc16_xmodem(body)) + body
 
 
-def _check_v203(plain: bytearray) -> int:
-    """Return the app.bin length, or raise ValueError unless this is an intact V2.0.3 slot."""
+def _check_v203(plain: bytearray) -> tuple[int, int]:
+    """Return the app.bin length and VM address, or raise ValueError unless this is an intact V2.0.3 slot."""
     for idx in range(APP_HEAD_SIZE // 32):
         ent = plain[idx * 32 : (idx + 1) * 32]
         if ent in (BLANK, b"\x00" * 32):
@@ -66,7 +65,7 @@ def _check_v203(plain: bytearray) -> int:
     vm, prct = _entry(plain, 2)[2:4], _entry(plain, 3)[2:4]
     if vm[0] == VM_EXPECTED_ADDR:
         raise ValueError("VM is already at 0x138000 (V2.0.4 layout); use this template as it is")
-    if vm != (V203_VM_ADDR, V203_VM_SIZE) or prct != (0, V203_VM_ADDR):
+    if vm not in V203_VM_LAYOUTS or prct != (0, vm[0]):
         raise ValueError(
             f"unknown layout: VM 0x{vm[0]:x}/0x{vm[1]:x}, PRCT 0x{prct[0]:x}/0x{prct[1]:x}"
         )
@@ -75,13 +74,13 @@ def _check_v203(plain: bytearray) -> int:
     dcrc1, addr1, len1 = _entry(plain, 1)[1:4]
     app_end = APP_HEAD_SIZE + len1
     if (addr1 != APP_HEAD_SIZE or len1 == 0 or len1 % 32 or len0 != app_end
-            or APP_SLOT_OFFSET + app_end >= V203_VM_ADDR):
+            or APP_SLOT_OFFSET + app_end >= vm[0]):
         raise ValueError(f"invalid app.bin entry (addr 0x{addr1:x}, len 0x{len1:x})")
     if crc16_xmodem(plain[APP_HEAD_SIZE:app_end]) != dcrc1:
         raise ValueError("app.bin checksum (dcrc1) mismatch")
     if crc16_xmodem(plain[0x20:app_end]) != dcrc0:
         raise ValueError("slot checksum (dcrc0) mismatch")
-    return len1
+    return len1, vm[0]
 
 
 def convert_template(raw: bytes) -> tuple[bytes, int]:
@@ -90,10 +89,11 @@ def convert_template(raw: bytes) -> tuple[bytes, int]:
         raise ValueError(f"size {len(raw)} B, expected {TEMPLATE_SIZE} B (0x138000)")
     slot = raw[APP_SLOT_OFFSET:]
     plain = transform_slot_prefix(slot, len(slot))
-    app_end = APP_HEAD_SIZE + _check_v203(plain)
+    app_len, vm_addr = _check_v203(plain)
+    app_end = APP_HEAD_SIZE + app_len
 
     # Same rule as firmware/core/t3_ota.c: resources end at the first unwritten 32-byte block.
-    vm_rel = V203_VM_ADDR - APP_SLOT_OFFSET
+    vm_rel = vm_addr - APP_SLOT_OFFSET
     res_end = app_end
     while res_end < vm_rel and slot[res_end : res_end + 32] != BLANK:
         res_end += 32
@@ -123,7 +123,7 @@ def convert_template(raw: bytes) -> tuple[bytes, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Convert a stock V2.0.3 T3 slot template to the V2.0.4 layout.")
+    ap = argparse.ArgumentParser(description="Convert a stock V2.0.3 slot template to the V2.0.4 layout.")
     ap.add_argument("template", nargs="?", type=pathlib.Path, default=REF_DIR / "t3_oem_slot_template_138000.bin",
                     help="V2.0.3 template, never modified (default: .ref/t3_oem_slot_template_138000.bin)")
     ap.add_argument("out", nargs="?", type=pathlib.Path, default=REF_DIR / "t3_oem_slot_template_v203_138000.bin",
@@ -144,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[convert_template] ERROR: {args.template.name}: {exc}", file=sys.stderr)
         return 1
 
-    print(f"[convert_template] {args.out}: VM 0x133000 -> 0x138000, resources {res_len} B, "
+    print(f"[convert_template] {args.out}: VM -> 0x138000, resources {res_len} B, "
           f"SHA-256={sha256_file(args.out)}")
     return 0
 

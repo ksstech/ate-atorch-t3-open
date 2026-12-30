@@ -67,10 +67,15 @@ jobs:
           path: .ref/Open-Atorch-T3/sdk/ac707n
           key: jieli-sdk-d0167685-${{ hashFiles('scripts/sdk_manifest.sha256', 'scripts/fetch_sdk.py') }}
 
-      - name: Build unified AC707N app.bin (PACK=0)
-        run: PACK=0 scripts/build_f1.sh
+      - name: Build unified AC707N app.bin for the T3 and XT369P (PACK=0)
+        run: |
+          set -euo pipefail
+          for MODEL in T3 XT369P; do
+            MODEL="${MODEL}" PACK=0 scripts/build_f1.sh
+            cp .ref/Open-Atorch-T3/sdk/ac707n/SDK/cpu/br35/tools/app.bin "${RUNNER_TEMP}/app-${MODEL}.bin"
+          done
 
-      - name: Stage Release app.bin, complete source tarball, and SHA256SUMS
+      - name: Stage Release app.bin files, complete source tarball, and SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
@@ -78,19 +83,24 @@ jobs:
           PREFIX="ate-atorch-t3-open-${TAG}"
           OUT_DIR="${RUNNER_TEMP}/release"
           STAGE="${RUNNER_TEMP}/${PREFIX}"
-          APP_SRC=".ref/Open-Atorch-T3/sdk/ac707n/SDK/cpu/br35/tools/app.bin"
+          APP_SRC="${RUNNER_TEMP}/app-T3.bin"
+          XT_SRC="${RUNNER_TEMP}/app-XT369P.bin"
           mkdir -p "${OUT_DIR}" "${STAGE}"
 
-          # Verify Release app.bin fits within 0x133000 slot alongside 0x100 header + 54,048 B OEM resources
-          APP_SIZE="$(stat -c%s "${APP_SRC}")"
+          # Verify each Release app.bin fits within 0x133000 slot alongside 0x100 header + 54,048 B OEM resources
           SLOT_MAX=1257472
-          EST_TOTAL=$((APP_SIZE + 256 + 54048))
-          if (( EST_TOTAL > SLOT_MAX )); then
-            echo "ERROR: estimated packed slot (${EST_TOTAL} B) exceeds 0x133000 (${SLOT_MAX} B)" >&2
-            exit 1
-          fi
+          for SRC in "${APP_SRC}" "${XT_SRC}"; do
+            APP_SIZE="$(stat -c%s "${SRC}")"
+            EST_TOTAL=$((APP_SIZE + 256 + 54048))
+            if (( EST_TOTAL > SLOT_MAX )); then
+              echo "ERROR: estimated packed slot for ${SRC##*/} (${EST_TOTAL} B) exceeds 0x133000 (${SLOT_MAX} B)" >&2
+              exit 1
+            fi
+          done
 
-          # Copy unpacked app.bin and pack wireless BLE OTA binary (zero OEM bytes)
+          # Copy unpacked app.bin files and pack the T3 wireless BLE OTA binary (zero OEM bytes).
+          # No XT369P .t3ota: BLE OTA has not been tested on that meter.
+          cp "${XT_SRC}" "${OUT_DIR}/${PREFIX}-xt369p-app.bin"
           cp "${APP_SRC}" "${OUT_DIR}/${PREFIX}-app.bin"
           python3 scripts/t3_ota_push.py --pack-only --app "${APP_SRC}" --out "${OUT_DIR}/${PREFIX}.t3ota"
 
@@ -104,16 +114,18 @@ jobs:
           tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
             -czf "${TARBALL}" -C "${RUNNER_TEMP}" "${PREFIX}"
 
-          (cd "${OUT_DIR}" && sha256sum "${PREFIX}-app.bin" "${PREFIX}.t3ota" "${PREFIX}-src.tar.gz" > SHA256SUMS)
-          APP_SHA="$(awk '/-app\.bin$/ {print $1}' "${OUT_DIR}/SHA256SUMS")"
+          (cd "${OUT_DIR}" && sha256sum "${PREFIX}-app.bin" "${PREFIX}-xt369p-app.bin" "${PREFIX}.t3ota" "${PREFIX}-src.tar.gz" > SHA256SUMS)
+          APP_SHA="$(awk -v f="${PREFIX}-app.bin" '$2 == f {print $1}' "${OUT_DIR}/SHA256SUMS")"
+          XT_SHA="$(awk -v f="${PREFIX}-xt369p-app.bin" '$2 == f {print $1}' "${OUT_DIR}/SHA256SUMS")"
           OTA_SHA="$(awk '/\.t3ota$/ {print $1}' "${OUT_DIR}/SHA256SUMS")"
-          export TAG OUT_DIR APP_SHA OTA_SHA PREFIX
+          export TAG OUT_DIR APP_SHA XT_SHA OTA_SHA PREFIX
           python3 - <<'PY'
           import os, pathlib, re
           tag = os.environ["TAG"]
           ver = tag.lstrip("v")
           prefix = os.environ["PREFIX"]
           app_sha = os.environ["APP_SHA"]
+          xt_sha = os.environ["XT_SHA"]
           ota_sha = os.environ["OTA_SHA"]
           changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
@@ -124,8 +136,9 @@ jobs:
               "---",
               "",
               "### Binary Provenance",
-              f"- **Unified `app.bin`** (`{prefix}-app.bin`, SHA-256 `{app_sha}`) was built automatically by GitHub Actions from tag **`{tag}`** (single unified build, pinned JieLi toolchain archives and SDK).",
-              f"- **Wireless BLE OTA image (`{prefix}.t3ota`, SHA-256 `{ota_sha}`):** `T3O1` + `LZMA1` image for `v0.6.0+` meters — push wirelessly without USB using `python3 scripts/t3_ota_push.py --host <gateway-ip> --port <port> --app {prefix}.t3ota --commit --expect-version {ver}-scpi`.",
+              f"- **Unified T3 `app.bin`** (`{prefix}-app.bin`, SHA-256 `{app_sha}`) was built automatically by GitHub Actions from tag **`{tag}`** (single unified build, pinned JieLi toolchain archives and SDK).",
+              f"- **Experimental XT369P `app.bin`** (`{prefix}-xt369p-app.bin`, SHA-256 `{xt_sha}`): same source and build, only for the ATORCH XT369P. Never flash it on a T3, or the T3 image on an XT369P (`docs/INSTALL.md` §6b).",
+              f"- **Wireless BLE OTA image for the T3 (`{prefix}.t3ota`, SHA-256 `{ota_sha}`):** `T3O1` + `LZMA1` image for `v0.6.0+` meters — push wirelessly without USB using `python3 scripts/t3_ota_push.py --host <gateway-ip> --port <port> --app {prefix}.t3ota --commit --expect-version {ver}-scpi`.",
               "- **Packed slots, OEM templates, and flash backups are never published.** Pack `app.bin` locally with `scripts/pack_slot.sh` and your own device backup template following `docs/INSTALL.md` (§6a Flash a Downloaded Release).",
               f"- Complete corresponding source (including `third_party/` submodules) is attached as `{prefix}-src.tar.gz` (checksums in `SHA256SUMS`).",
           ])
@@ -164,6 +177,7 @@ jobs:
           (cd "${OUT_DIR}" && sha256sum -c SHA256SUMS)
           gh release create "${TAG}" \
             "${OUT_DIR}/${PREFIX}-app.bin" \
+            "${OUT_DIR}/${PREFIX}-xt369p-app.bin" \
             "${OUT_DIR}/${PREFIX}.t3ota" \
             "${OUT_DIR}/${PREFIX}-src.tar.gz" \
             "${OUT_DIR}/SHA256SUMS" \
