@@ -72,6 +72,28 @@ int  t3_ui_cfg_decode(const uint8_t rec[T3_UI_CFG_REC_BYTES], t3_ui_cfg_t *cfg);
 int  t3_ui_cfg_save(t3_fs_engine_t *fs, const t3_ui_cfg_t *cfg);
 int  t3_ui_cfg_load(t3_fs_engine_t *fs, t3_ui_cfg_t *cfg);
 
+/* --- When to save: 1 s after the last change; a failed save is retried after 5 s, 30 s, 2 min and
+ * 10 min, then given up until the next change. --- */
+
+#define T3_UI_SAVE_DELAY_MS 1000U
+#define T3_UI_SAVE_TRIES    5U /* first try and four retries */
+
+typedef struct {
+    volatile uint8_t changed; /* set by any task; everything else belongs to the saving task */
+    uint8_t  pending;
+    uint8_t  fails;           /* failed tries since the last change */
+    uint32_t from_ms;         /* the wait runs from here */
+    uint32_t wait_ms;
+} t3_ui_save_t;
+
+/* Report a change, after storing the new value. */
+void t3_ui_save_changed(t3_ui_save_t *s);
+/* Returns 1 when it is time to save. Read the values after this call, then call t3_ui_save_done():
+ * a change made in between is picked up by the next call and saved again. */
+int  t3_ui_save_due(t3_ui_save_t *s, uint32_t now_ms);
+/* Report the result. Returns 1 if a failure should be logged: the first one and the last one. */
+int  t3_ui_save_done(t3_ui_save_t *s, int ok, uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

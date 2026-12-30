@@ -2041,6 +2041,25 @@ static int ota_sim_fs_erase(void *ctx, uint32_t rel) {
     memset(s->mem + T3_FS_BASE_ADDR + rel, 0xFF, 4096U);
     return 0;
 }
+/* Flash that breaks at write or erase number s_cut_at (1 = the next one): a torn write, then either
+ * errors for good (power loss) or one error only. */
+static uint32_t s_cut_at, s_cut_ops;
+static uint8_t  s_cut_once;
+static int cut_now(void) {
+    if (s_cut_at == 0U) return 0;
+    s_cut_ops++;
+    return s_cut_once ? (s_cut_ops == s_cut_at) : (s_cut_ops >= s_cut_at);
+}
+static int cut_fs_prog(void *ctx, uint32_t rel, const uint8_t *b, uint32_t len) {
+    ota_sim_t *s = (ota_sim_t *)ctx;
+    int cut = cut_now();
+    if (cut) len = (s_cut_ops == s_cut_at) ? len / 2U : 0U;
+    for (uint32_t i = 0U; i < len; i++) s->mem[T3_FS_BASE_ADDR + rel + i] &= b[i];
+    return cut ? -1 : 0;
+}
+static int cut_fs_erase(void *ctx, uint32_t rel) {
+    return cut_now() ? -1 : ota_sim_fs_erase(ctx, rel);
+}
 static int ota_sim_raw_read(void *ctx, uint32_t abs_a, uint8_t *b, uint32_t len) {
     (void)ctx;
     assert(abs_a + len <= 0x200000U);
@@ -6950,6 +6969,72 @@ int main(int argc, char **argv)
                 rec[7] = t3_log_crc8(rec, 7U);
                 assert(t3_ui_cfg_decode(rec, &c) == -1);
                 g_pass++;
+
+                /* When to save; the second start time makes the ms counter wrap on the way */
+                static const uint32_t start[3] = { 0U, 0xFFFFFFFFU - 500U, 0xFFFFFFFFU - 40000U };
+                static const uint32_t retry[4] = { 5000U, 30000U, 120000U, 600000U };
+                for (int k = 0; k < 3; k++) {
+                    t3_ui_save_t s = { 0 };
+                    uint32_t t = start[k];
+                    assert(!t3_ui_save_due(&s, t));
+
+                    /* 1 s after the last change, once */
+                    t3_ui_save_changed(&s);
+                    assert(!t3_ui_save_due(&s, t) && !t3_ui_save_due(&s, t += 999U));
+                    t3_ui_save_changed(&s);
+                    assert(!t3_ui_save_due(&s, t) && !t3_ui_save_due(&s, t + 999U));
+                    assert(t3_ui_save_due(&s, t += 1000U));
+                    assert(!t3_ui_save_done(&s, 1, t) && !t3_ui_save_due(&s, t + 1000000U));
+
+                    /* One failure, then success */
+                    t3_ui_save_changed(&s);
+                    assert(!t3_ui_save_due(&s, t) && t3_ui_save_due(&s, t += 1000U));
+                    assert(t3_ui_save_done(&s, 0, t) == 1);
+                    assert(!t3_ui_save_due(&s, t + 4999U) && t3_ui_save_due(&s, t += 5000U));
+                    assert(!t3_ui_save_done(&s, 1, t) && !t3_ui_save_due(&s, t + 1000000U));
+
+                    /* Every try fails: four retries, the first and last failure logged, then quiet */
+                    for (int round = 0; round < 2; round++) { /* a change after giving up starts over */
+                        t3_ui_save_changed(&s);
+                        assert(!t3_ui_save_due(&s, t) && t3_ui_save_due(&s, t += 1000U));
+                        assert(t3_ui_save_done(&s, 0, t) == 1 && s.fails == 1U);
+                        for (int i = 0; i < 4; i++) {
+                            assert(!t3_ui_save_due(&s, t + retry[i] - 1U));
+                            assert(t3_ui_save_due(&s, t += retry[i]));
+                            assert(t3_ui_save_done(&s, 0, t) == (i == 3));
+                        }
+                        assert(s.fails == T3_UI_SAVE_TRIES);
+                        assert(!t3_ui_save_due(&s, t + 600000U) && !t3_ui_save_due(&s, t + 0x7FFFFFFFU));
+                    }
+
+                    /* A change while a save runs is saved 1 s later, whether that save works or not */
+                    for (int ok = 0; ok < 2; ok++) {
+                        t3_ui_save_changed(&s);
+                        assert(!t3_ui_save_due(&s, t) && t3_ui_save_due(&s, t += 1000U));
+                        t3_ui_save_changed(&s);
+                        assert(t3_ui_save_done(&s, ok, t) == !ok);
+                        assert(!t3_ui_save_due(&s, t) && !t3_ui_save_due(&s, t + 999U));
+                        assert(t3_ui_save_due(&s, t += 1000U));
+                        assert(!t3_ui_save_done(&s, 1, t) && !t3_ui_save_due(&s, t + 1000000U));
+                    }
+
+                    /* The same while the last try fails, and a change during a long wait */
+                    t3_ui_save_changed(&s);
+                    assert(!t3_ui_save_due(&s, t) && t3_ui_save_due(&s, t += 1000U));
+                    (void)t3_ui_save_done(&s, 0, t);
+                    for (int i = 0; i < 4; i++) {
+                        assert(t3_ui_save_due(&s, t += retry[i]));
+                        if (i == 3) t3_ui_save_changed(&s);
+                        (void)t3_ui_save_done(&s, 0, t);
+                    }
+                    assert(!t3_ui_save_due(&s, t) && t3_ui_save_due(&s, t += 1000U));
+                    assert(t3_ui_save_done(&s, 0, t) == 1 && t3_ui_save_due(&s, t += 5000U));
+                    assert(t3_ui_save_done(&s, 0, t) == 0);
+                    t3_ui_save_changed(&s);
+                    assert(!t3_ui_save_due(&s, t) && t3_ui_save_due(&s, t += 1000U));
+                    assert(!t3_ui_save_done(&s, 1, t) && !t3_ui_save_due(&s, t + 1000000U));
+                }
+                g_pass++;
             }
 
             /* 51 (v0.6.0 Phase 2): Pure-C99 T3C1 (128 B) on-device NOR flash calibration engine,
@@ -7923,6 +8008,58 @@ int main(int argc, char **argv)
             assert(t3_ui_cfg_save(&s_osim.fs, &c2) == 0);
             assert(t3_ui_cfg_load(&s_osim.fs, &c) == 0);
             assert(memcmp(&c, &c2, sizeof(c)) == 0);
+            g_pass++;
+
+            /* A save that breaks at any write or erase leaves the old or the new record, never none,
+             * before and after a restart, and a retry works. 200 saves in a row so that some of them
+             * also compact the directory. */
+            static const t3_fs_ops_t k_cut_ops = {
+                .read = ota_sim_fs_read, .prog = cut_fs_prog, .erase_4k = cut_fs_erase,
+                .lock = ota_sim_fs_lock, .unlock = ota_sim_fs_unlock,
+            };
+            static uint8_t before[T3_FS_SIZE_BYTES];
+            uint32_t failed = 0U, max_ops = 0U;
+            for (uint32_t n = 0U; n < 200U; n++) {
+                const t3_ui_cfg_t *was = (n & 1U) ? &c1 : &c2, *now = (n & 1U) ? &c2 : &c1;
+                memcpy(before, s_osim.mem + T3_FS_BASE_ADDR, sizeof(before));
+                for (int mode = 0; mode < 4; mode++) { /* power loss or one error, restart with or without a retry */
+                    const int retry = mode >> 1;
+                    s_cut_once = (uint8_t)(mode & 1);
+                    for (uint32_t at = 1U;; at++) {
+                        memcpy(s_osim.mem + T3_FS_BASE_ADDR, before, sizeof(before));
+                        t3_fs_init(&s_osim.fs, &k_cut_ops, &s_osim);
+                        s_cut_at = 0U;
+                        assert(t3_fs_boot_mount(&s_osim.fs) == 0);
+                        s_cut_ops = 0U;
+                        s_cut_at  = at;
+                        int rc = t3_ui_cfg_save(&s_osim.fs, now);
+                        uint32_t ops = s_cut_ops;
+                        s_cut_at = 0U;
+                        if (ops > max_ops) max_ops = ops;
+                        if (ops < at) {
+                            assert(rc == 0); /* nothing broke: all cut points done */
+                            break;
+                        }
+                        if (rc != 0) failed++;
+                        assert(t3_ui_cfg_load(&s_osim.fs, &c) == 0);
+                        assert(memcmp(&c, now, sizeof(c)) == 0 || (rc != 0 && memcmp(&c, was, sizeof(c)) == 0));
+                        if (retry) {
+                            assert(t3_ui_cfg_save(&s_osim.fs, now) == 0);
+                            assert(t3_ui_cfg_load(&s_osim.fs, &c) == 0 && memcmp(&c, now, sizeof(c)) == 0);
+                        }
+                        t3_fs_init(&s_osim.fs, &k_cut_ops, &s_osim);
+                        assert(t3_fs_boot_mount(&s_osim.fs) == 0);
+                        assert(t3_ui_cfg_load(&s_osim.fs, &c) == 0);
+                        assert(memcmp(&c, now, sizeof(c)) == 0 ||
+                               (rc != 0 && !retry && memcmp(&c, was, sizeof(c)) == 0));
+                        assert(t3_ui_cfg_save(&s_osim.fs, now) == 0);
+                        assert(t3_ui_cfg_load(&s_osim.fs, &c) == 0 && memcmp(&c, now, sizeof(c)) == 0);
+                    }
+                }
+            }
+            assert(failed > 4U * 200U && max_ops >= 2U); /* >= 2: directory compacted */
+            t3_fs_init(&s_osim.fs, &k_acl_fs_ops, &s_osim);
+            assert(t3_fs_boot_mount(&s_osim.fs) == 0);
             g_pass++;
         }
         t3_ble_acl_init(&s_test_acl, &s_osim.fs, NULL, NULL);
