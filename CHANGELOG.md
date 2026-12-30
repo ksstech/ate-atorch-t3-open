@@ -7,6 +7,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Stock `V2.0.3` Template Converter (`scripts/convert_template_v203.py`, `docs/INSTALL.md` §6):** Rewrites a local `V2.0.3` OEM slot template (`VM` at `0x133000`) to the `V2.0.4` layout (`VM` at `0x138000`) so `patch_slot_header.py` accepts the packed slot. Keeps `app.bin` and OEM resources byte-identical, drops old `VM` bytes, and refuses any other layout. Tested on one `V2.0.3` unit over USB; BLE OTA is untested.
+
 ---
 
 ## [0.6.1] — 2026-12-28

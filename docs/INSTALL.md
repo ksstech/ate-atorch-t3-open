@@ -165,6 +165,16 @@ dd if="${BACKUP_FILE}" of=.ref/t3_oem_slot_template_138000.bin bs=4096 count=312
 chmod 444 .ref/t3_oem_slot_template_138000.bin
 ```
 
+**Stock `V2.0.3` only:** its settings area (`VM`) starts at `0x133000` instead of `0x138000`, so packing stops with `entry[2] VM addr 0x00133000 != expected 0x00138000`. Do not flash the slot file left behind by that error. Convert the template once, then pass the new file as the template:
+
+```bash
+python3 scripts/convert_template_v203.py
+scripts/build_f1.sh .ref/t3_oem_slot_template_v203_138000.bin                 # build from source
+scripts/pack_slot.sh <app.bin> .ref/t3_oem_slot_template_v203_138000.bin      # or a downloaded Release (§6a)
+```
+
+The original template is not modified. The new file is only for packing: restore stock firmware from your full backup (§10). Tested on one `V2.0.3` unit over USB; BLE OTA after the conversion is not tested yet.
+
 You only need to create this template once — reuse it for future firmware updates (§9). Keep `.ref/` private (it is git-ignored).
 
 ---
