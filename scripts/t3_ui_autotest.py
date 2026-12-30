@@ -70,7 +70,8 @@ def main() -> int:
     steps = [
         ("01_home",        "DIAG:UI:PAGE HOME",       "PAGE=HOME"),
         ("01b_home_minmax","DIAG:TOUCh:TAP 120,100",  "HOME=0"),
-        ("01c_home_hero",  "DIAG:TOUCh:TAP 120,100",  "HOME=1"),
+        ("01c_home_big",   "DIAG:TOUCh:TAP 120,100",  "HOME=2"),
+        ("01d_home_hero",  "DIAG:TOUCh:TAP 120,100",  "HOME=1"),
         ("02_menu",        "DIAG:TOUCh:TAP 40,228",   "PAGE=MENU"),
         ("03_graphs",     "DIAG:TOUCh:TAP 60,55",    "PAGE=GRAPHS"),
         ("04_graph_vi",   "DIAG:TOUCh:TAP 60,55",    "PAGE=GRAPH_VI"),

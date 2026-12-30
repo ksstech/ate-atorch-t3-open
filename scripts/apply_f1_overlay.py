@@ -126,6 +126,8 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "transport" / "t3_ble_scpi.h",
         REPO_ROOT / "firmware" / "ui" / "t3_ui.h",
         REPO_ROOT / "firmware" / "ui" / "t3_gfx_strip.h",
+        REPO_ROOT / "firmware" / "ui" / "t3_ui_style.h",
+        REPO_ROOT / "firmware" / "ui" / "t3_font_smooth.h",
     ]
     for h in header_copies:
         shutil.copy2(h, dst / "include" / h.name)
@@ -188,6 +190,8 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "transport" / "t3_rx_ring.c",
         REPO_ROOT / "firmware" / "transport" / "t3_ble_scpi.c",
         REPO_ROOT / "firmware" / "ui" / "t3_gfx_strip.c",
+        REPO_ROOT / "firmware" / "ui" / "t3_ui_style.c",
+        REPO_ROOT / "firmware" / "ui" / "t3_font_smooth.c",
         REPO_ROOT / "firmware" / "ui" / "t3_ui_minimal.c",
         REPO_ROOT / "firmware" / "app" / "t3_app_main.c",
     ]

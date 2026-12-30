@@ -48,7 +48,9 @@ SCPI_SRCS = \
 	../../firmware/core/t3_popup.c \
 	../../firmware/proto/t3_scpi.c \
 	../../firmware/transport/t3_rx_ring.c \
-	../../firmware/ui/t3_gfx_strip.c
+	../../firmware/ui/t3_gfx_strip.c \
+	../../firmware/ui/t3_ui_style.c \
+	../../firmware/ui/t3_font_smooth.c
 
 .PHONY: all test test-c test-asan test-py test-all clean
 

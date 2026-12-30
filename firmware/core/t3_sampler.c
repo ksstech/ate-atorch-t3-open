@@ -17,6 +17,7 @@
 #include "t3_help.h"
 #include "t3_ota.h"
 #include "t3_ble_acl.h"
+#include "t3_ui_style.h"
 #include "t3_dbg.h"
 #include "t3_time.h"
 #include "t3_audio.h"
@@ -1518,6 +1519,42 @@ void t3_sampler_fs_boot_init(void)
     if (s_acl_ready && s_fs.mounted) {
         (void)t3_ble_acl_load(&s_ble_acl);
     }
+    if (s_fs.mounted) {
+        t3_ui_cfg_t cfg;
+        os_mutex_pend(&s_fs_mutex, 0);
+        int rc = t3_ui_cfg_load(&s_fs, &cfg);
+        os_mutex_post(&s_fs_mutex);
+        if (rc == 0) {
+            (void)t3_ui_set_theme(cfg.theme, T3_UI_SRC_BOOT);
+            (void)t3_ui_set_font(cfg.font, T3_UI_SRC_BOOT);
+            (void)t3_ui_set_home_layout(cfg.home, T3_UI_SRC_BOOT);
+            (void)t3_ui_set_units(cfg.units, T3_UI_SRC_BOOT);
+        }
+    }
+}
+
+#define T3_UI_CFG_SAVE_DELAY_MS 1000U
+static volatile uint32_t s_ui_cfg_changed_ms;
+static volatile uint8_t  s_ui_cfg_dirty;
+
+void t3_sampler_ui_cfg_changed(void)
+{
+    s_ui_cfg_changed_ms = t3_now_ms();
+    s_ui_cfg_dirty      = 1U;
+}
+
+static void ui_cfg_save_tick(uint32_t now_ms)
+{
+    if (!s_ui_cfg_dirty || (uint32_t)(now_ms - s_ui_cfg_changed_ms) < T3_UI_CFG_SAVE_DELAY_MS) return;
+    s_ui_cfg_dirty = 0U; /* before reading the values: a change during the save triggers another one */
+    t3_ui_cfg_t cfg = { t3_ui_get_theme(), t3_ui_get_font(), T3_HOME_DEFAULT, t3_ui_get_units() };
+    (void)t3_ui_get_home_layout(&cfg.home);
+    os_mutex_pend(&s_fs_mutex, 0);
+    int rc = t3_ui_cfg_save(&s_fs, &cfg);
+    os_mutex_post(&s_fs_mutex);
+    if (rc != 0) {
+        t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "CFG_UI_ERR", rc, 0);
+    }
 }
 
 int t3_sampler_ble_acl_on_connect(uint8_t addr_type, const uint8_t peer_le6[6])
@@ -1548,6 +1585,7 @@ void t3_sampler_ble_acl_clear_local(void)
 void t3_sampler_fs_flush_tick(uint32_t now_ms)
 {
     if (!s_fs_ready || !s_fs.mounted) return;
+    ui_cfg_save_tick(now_ms);
     if (s_fs.meas_head == s_fs.meas_tail && s_fs.ev_head == s_fs.ev_tail) {
         return;
     }
@@ -2558,6 +2596,40 @@ static int ops_get_home_layout(void *ctx, uint8_t *layout)
 {
     (void)ctx;
     return t3_ui_get_home_layout(layout);
+}
+
+static int ops_set_theme(void *ctx, uint8_t theme)
+{
+    (void)ctx;
+    return t3_ui_set_theme(theme, 0U);
+}
+static int ops_get_theme(void *ctx, uint8_t *theme)
+{
+    (void)ctx;
+    *theme = t3_ui_get_theme();
+    return 0;
+}
+static int ops_set_font(void *ctx, uint8_t font)
+{
+    (void)ctx;
+    return t3_ui_set_font(font, 0U);
+}
+static int ops_get_font(void *ctx, uint8_t *font)
+{
+    (void)ctx;
+    *font = t3_ui_get_font();
+    return 0;
+}
+static int ops_set_units(void *ctx, uint8_t on)
+{
+    (void)ctx;
+    return t3_ui_set_units(on, 0U);
+}
+static int ops_get_units(void *ctx, uint8_t *on)
+{
+    (void)ctx;
+    *on = t3_ui_get_units();
+    return 0;
 }
 
 static int ops_time_set_date(void *ctx, int32_t y, int32_t mo, int32_t d)
@@ -4329,6 +4401,12 @@ static const t3_meas_ops_t s_sampler_ops = {
     .diag_lcd_probe       = ops_diag_lcd_probe,
     .set_home_layout      = ops_set_home_layout,
     .get_home_layout      = ops_get_home_layout,
+    .set_theme            = ops_set_theme,
+    .get_theme            = ops_get_theme,
+    .set_font             = ops_set_font,
+    .get_font             = ops_get_font,
+    .set_units            = ops_set_units,
+    .get_units            = ops_get_units,
     .fs_get_status        = ops_fs_get_status,
     .fs_catalog           = ops_fs_catalog,
     .fs_read_hex          = ops_fs_read_hex,

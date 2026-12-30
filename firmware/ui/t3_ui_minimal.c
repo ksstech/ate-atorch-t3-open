@@ -24,6 +24,8 @@
 #include "t3_audio.h"
 #include "t3_ble_scpi.h"
 #include "t3_gfx_strip.h"
+#include "t3_ui_style.h"
+#include "t3_font_smooth.h"
 #include "t3_popup.h"
 #include "t3_help.h"
 
@@ -49,10 +51,24 @@ static inline uint32_t ui_clamp7(uint32_t v)
 #define DISP_H  240
 #define STRIP_H 24
 
-/* Native little-endian RGB565 (verified via Tomlov TM4K on ST7789V) */
-static inline u16 rgb565(u8 r, u8 g, u8 b)
+static volatile uint8_t s_theme = T3_THEME_DEFAULT;
+static volatile uint8_t s_font  = T3_FONT_DEFAULT;
+
+/* Native little-endian RGB565 (verified via Tomlov TM4K on ST7789V), same in every theme */
+static inline u16 rgb565_fixed(u8 r, u8 g, u8 b)
 {
     return (u16)(((r & 0xF8U) << 8) | ((g & 0xFCU) << 3) | (b >> 3));
+}
+
+/* CLASSIC colour -> colour of the active theme. Call it once per draw, not per pixel. */
+static u16 theme_col(u16 c)
+{
+    return t3_theme_map(s_theme, c);
+}
+
+static inline u16 rgb565(u8 r, u8 g, u8 b)
+{
+    return theme_col(rgb565_fixed(r, g, b));
 }
 
 /* Compact 5x7 font for ASCII 0x20..0x5F (uppercase + digits + punctuation) */
@@ -221,6 +237,7 @@ typedef enum {
     PAGE_CFG_VIB,
     PAGE_CFG_MIC,
     PAGE_CFG_AUD,
+    PAGE_CFG_DISP,
     PAGE_BARO,
     PAGE_ABOUT,
     PAGE_HELP,
@@ -233,7 +250,7 @@ typedef enum {
 static const char * const s_page_names[PAGE_COUNT] = {
     "HOME", "MENU", "GRAPHS", "VIBMENU", "GRAPH_VI", "GRAPH_VP", "GRAPH_IP",
     "GRAPH_USB", "GRAPH_RIPP", "GRAPH_VIB", "ATT", "GRAPH_MIC", "SPEC",
-    "CFG_VIB", "CFG_MIC", "CFG_AUD", "BARO", "ABOUT", "HELP", "HELP_TOPIC",
+    "CFG_VIB", "CFG_MIC", "CFG_AUD", "CFG_DISP", "BARO", "ABOUT", "HELP", "HELP_TOPIC",
     "SETTINGS", "DIAG"
 };
 
@@ -325,7 +342,8 @@ static t3_ui_scratch_t s_ui_scratch;
 static uint8_t         s_wf_head          = 0U;
 static uint32_t        s_spec_last_seq    = 0U;
 static volatile uint8_t s_spec_mode       = 0U; /* 0 = Split+Waterfall, 1 = Full-Height */
-static volatile uint8_t s_home_layout     = 1U; /* 1 = HERO (default), 0 = MINMAX */
+static volatile uint8_t s_home_layout     = T3_HOME_DEFAULT; /* t3_home_layout_t */
+static volatile uint8_t s_units           = T3_UNITS_DEFAULT; /* V / A / W letters on HOME */
 static volatile uint32_t s_spec_frame_cnt = 0U;
 
 /* v0.5 P2/P3 Local-only volatile REC ARM state (C1, P2-01; spinlock-protected so
@@ -496,9 +514,19 @@ static void strip_fill_rect(int x, int y, int w, int rh, int strip_h, u16 c)
 static void strip_draw_str_w_xy(int x, int y, int strip_w, int strip_h,
                                 const char *s, u16 fg, int sx, int sy)
 {
+    int smooth = (s_font == T3_FONT_SMOOTH) ? t3_smooth_for_scale(sx, sy) : -1;
     while (*s && x < strip_w) {
         unsigned char uc = (unsigned char)*s++;
         const u8 *glyph;
+        if (smooth >= 0) {
+            const t3_glyph_t *g = t3_smooth_glyph(smooth, uc);
+            if (!g && uc >= 'a' && uc <= 'z') g = t3_smooth_glyph(smooth, (uint8_t)(uc - 32U));
+            if (g) {
+                t3_smooth_draw(s_strip, strip_w, strip_h, x, y, g, fg);
+                x += 6 * sx;
+                continue;
+            }
+        }
         if (uc == 0xB0U)     glyph = s_font5x7_deg;
         else if (uc == 'd')  glyph = s_font5x7_lc[0];
         else if (uc == 'h')  glyph = s_font5x7_lc[1];
@@ -552,6 +580,15 @@ static void strip_draw_str_med_w(int x, int y, int strip_w, int strip_h, const c
     while (*s && x < strip_w) {
         unsigned char uc = (unsigned char)*s++;
         const u8 *glyph;
+        if (s_font == T3_FONT_SMOOTH) {
+            unsigned char sc = (uc >= 'a' && uc <= 'z') ? (unsigned char)(uc - 32U) : uc;
+            const t3_glyph_t *g = t3_smooth_glyph(T3_SMOOTH_MED, sc);
+            if (g) {
+                t3_smooth_draw(s_strip, strip_w, strip_h, x, y, g, fg);
+                x += 8;
+                continue;
+            }
+        }
         if (uc == 0xB0U) {
             glyph = s_font7x10_deg;
         } else if (uc == '|') {
@@ -768,8 +805,8 @@ static void draw_top_bar_col(const char *title, const char *badge,
 
     /* Right: bright red REC badge while audio capture active (C1), else BLE state */
     if (t3_audio_cap_get_state() != (uint8_t)T3_AUD_STATE_IDLE) {
-        strip_fill_rect(192, 3, 42, 15, H, rgb565(200, 20, 20));
-        strip_draw_str_med(201, 6, H, "REC", rgb565(255, 255, 255));
+        strip_fill_rect(192, 3, 42, 15, H, rgb565_fixed(200, 20, 20));
+        strip_draw_str_med(201, 6, H, "REC", rgb565_fixed(255, 255, 255));
     } else {
         const char *btxt = ble->connected ? (ble->notify_en ? "BLE:RDY" : "BLE:CON") : "BLE:ADV";
         u16 bcol = ble->connected
@@ -835,7 +872,39 @@ static void draw_footer(const char *l, const char *m, const char *r)
     flush_strip(218, H);
 }
 
-/* --- Page: HOME (Live Meter — selectable HERO 4x4 6-char & MINMAX 2x3 5-char layouts) --- */
+/* --- Page: HOME (Live Meter — selectable HERO 4x4 6-char, MINMAX 2x3 5-char & BIG layouts) --- */
+
+static const char *const s_home_units[3] = { "V", "A", "W" };
+
+/* Layout 2 (BIG): only V / I / P, 3 x 63 px cards (V:24..86, I:89..151, P:154..216).
+ * 6-char values, 5x8 plus a 4x4 unit letter on the same baseline, or 6x8 without units. */
+static void draw_home_big(const t3_meas_snapshot_t *snap, const u16 col[3])
+{
+    const u16 bg_main = rgb565(0, 0, 0);
+    const u16 bg_card = rgb565(10, 18, 30);
+    const uint8_t units = s_units;
+    const int sx = units ? 5 : 6;
+    const int x  = units ? 18 : 15;
+    char val[3][7];
+    t3_fmt_val6((int64_t)snap->vbus_uv, val[0], sizeof(val[0]));
+    t3_fmt_val6((int64_t)snap->ibus_ua, val[1], sizeof(val[1]));
+    t3_fmt_val6(snap->power_uw,         val[2], sizeof(val[2]));
+
+    for (int sy = 22; sy < 218; sy += STRIP_H) {
+        int sh = (sy + STRIP_H <= 218) ? STRIP_H : (218 - sy);
+        strip_clear(bg_main, sh);
+        for (int r = 0; r < 3; r++) {
+            int cy = 24 + r * 65;
+            int y0 = (cy > sy) ? cy : sy;
+            int y1 = (cy + 63 < sy + sh) ? (cy + 63) : (sy + sh);
+            if (y0 >= y1) continue;
+            strip_fill_rect(0, y0 - sy, DISP_W, y1 - y0, sh, bg_card);
+            strip_draw_str_xy(x, cy + 4 - sy, sh, val[r], col[r], sx, 8);
+            if (units) strip_draw_str_xy(202, cy + 32 - sy, sh, s_home_units[r], col[r], 4, 4);
+        }
+        flush_strip(sy, sh);
+    }
+}
 
 static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int full_chrome)
 {
@@ -860,11 +929,19 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
         rgb565(0x2A, 0x91, 0x50), /* P dimmed ~60% */
     };
 
+    const uint8_t layout = s_home_layout;
+    const uint8_t units  = s_units;
+    if (layout == T3_HOME_BIG) {
+        draw_home_big(snap, col_now);
+        if (full_chrome) draw_footer("MENU", "GRAPH", "ZERO");
+        return;
+    }
+
     int lh = 24, ly_txt = 5, y_ah = 122, y_tm = 150, y_bt = 178;
 
-    if (s_home_layout != 0U) {
-        /* Layout 1 (HERO): 3 x 36 px cards (V:24..59, I:63..98, P:102..137), no V/A/W units,
-         * 4x4 6-char NOW on left (x=6..145) + 2x2 stacked MAX/MIN on right (x=164..233) */
+    if (layout == T3_HOME_HERO) {
+        /* Layout 1 (HERO): 3 x 36 px cards (V:24..59, I:63..98, P:102..137),
+         * 4x4 6-char NOW on left (x=6..145) + optional 2x2 unit letter (x=147..156) + 2x2 stacked MAX/MIN on right (x=164..233) */
         char mn6[3][7], nw6[3][7], mx6[3][7];
         t3_fmt_val6((int64_t)vmin_uv,        mn6[0], sizeof(mn6[0]));
         t3_fmt_val6((int64_t)snap->vbus_uv,  nw6[0], sizeof(nw6[0]));
@@ -877,6 +954,7 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
         t3_fmt_val6(pmax_uw,                 mx6[2], sizeof(mx6[2]));
 
         static const uint8_t hero_cy[3] = { 24, 63, 102 };
+        const int now_x = units ? 4 : 6, mm_x = units ? 166 : 164; /* make room for the letter */
         for (int sy = 22; sy < 138; sy += STRIP_H) {
             int sh = (sy + STRIP_H <= 138) ? STRIP_H : (138 - sy);
             strip_clear(bg_main, sh);
@@ -886,9 +964,10 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
                 int y1 = (cy + 36 < sy + sh) ? (cy + 36) : (sy + sh);
                 if (y0 >= y1) continue;
                 strip_fill_rect(0, y0 - sy, DISP_W, y1 - y0, sh, bg_card);
-                strip_draw_str_xy(6,   cy + 4  - sy, sh, nw6[r], col_now[r], 4, 4);
-                strip_draw_str_xy(164, cy + 2  - sy, sh, mx6[r], col_dim[r], 2, 2);
-                strip_draw_str_xy(164, cy + 20 - sy, sh, mn6[r], col_dim[r], 2, 2);
+                strip_draw_str_xy(now_x, cy + 4 - sy, sh, nw6[r], col_now[r], 4, 4);
+                if (units) strip_draw_str_xy(147, cy + 18 - sy, sh, s_home_units[r], col_now[r], 2, 2);
+                strip_draw_str_xy(mm_x, cy + 2  - sy, sh, mx6[r], col_dim[r], 2, 2);
+                strip_draw_str_xy(mm_x, cy + 20 - sy, sh, mn6[r], col_dim[r], 2, 2);
             }
             flush_strip(sy, sh);
         }
@@ -907,7 +986,7 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
         t3_fmt_val5(pmax_uw,                 mx_s[2], sizeof(mx_s[2]));
 
         static const uint8_t card_y[3] = { 24, 56, 88 };
-        static const char   *card_u[3] = { "V", "A", "W" };
+        const int dx = units ? 0 : 6; /* keep the columns centred without the unit letters */
         for (int sy = 22; sy < 118; sy += STRIP_H) {
             int sh = STRIP_H;
             strip_clear(bg_main, sh);
@@ -918,10 +997,10 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
                 if (y0 >= y1) continue;
                 strip_fill_rect(0, y0 - sy, DISP_W, y1 - y0, sh, bg_card);
                 int gy = cy + 3 - sy;
-                strip_draw_str_xy(13,  gy, sh, mn_s[r],   col_dim[r], 2, 3);
-                strip_draw_str_xy(85,  gy, sh, nw_s[r],   col_now[r], 2, 3);
-                strip_draw_str_xy(157, gy, sh, mx_s[r],   col_dim[r], 2, 3);
-                strip_draw_str_xy(217, gy, sh, card_u[r], col_now[r], 2, 3);
+                strip_draw_str_xy(13 + dx,  gy, sh, mn_s[r],   col_dim[r], 2, 3);
+                strip_draw_str_xy(85 + dx,  gy, sh, nw_s[r],   col_now[r], 2, 3);
+                strip_draw_str_xy(157 + dx, gy, sh, mx_s[r],   col_dim[r], 2, 3);
+                if (units) strip_draw_str_xy(217, gy, sh, s_home_units[r], col_now[r], 2, 3);
             }
             flush_strip(sy, sh);
         }
@@ -1536,7 +1615,7 @@ static uint8_t att_badge_info(const t3_att_state_t *att, uint8_t mode_3d,
                               const char **txt, u16 *fg, u16 *bg)
 {
     if (!(att->flags & T3_ATT_F_VALID)) {
-        *txt = "NO IMU"; *fg = rgb565(255, 255, 255); *bg = rgb565(175, 28, 28); return 0U;
+        *txt = "NO IMU"; *fg = rgb565_fixed(255, 255, 255); *bg = rgb565_fixed(175, 28, 28); return 0U;
     }
     if (att->flags & T3_ATT_F_MOTION) {
         *txt = "MOTION"; *fg = rgb565(255, 195, 48); *bg = rgb565(74, 46, 8);   return 1U;
@@ -2360,7 +2439,7 @@ static void render_spec(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
         for (int sy = 126; sy < 216; sy += STRIP_H) {
             int sh = 216 - sy;
             if (sh > STRIP_H) sh = STRIP_H;
-            strip_clear(rgb565(0, 0, 8), sh);
+            strip_clear(rgb565_fixed(0, 0, 8), sh); /* thermal palette: same in every theme */
             int prev_wf = -1;
             for (int dy = 0; dy < sh; dy++) {
                 int wf_row = (sy + dy - 126) >> 1;
@@ -2610,6 +2689,45 @@ static void render_cfg_aud(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
     draw_footer("SPEC", "MIC", "MENU");
 }
 
+/* --- Page: CFG_DISP (Colour Theme, Font, HOME Layout, Units + Colour Sample) --- */
+
+static void render_cfg_disp(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+{
+    uint64_t bsig = ((uint64_t)(s_rot_active & 0x1FFU)) |
+                    ((uint64_t)s_theme << 9) |
+                    ((uint64_t)s_font << 17) |
+                    ((uint64_t)(s_home_layout & 3U) << 18) |
+                    ((uint64_t)(s_units & 1U) << 20);
+    t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_CFG_DISP,
+                                       ui_top_sig(snap, ble), bsig, 0ULL, force_full);
+
+    if (d.draw_top) {
+        draw_top_bar_ext("DSP", "CFG", snap, ble);
+    }
+    if (!d.draw_body && !d.draw_dyn) return;
+
+    draw_cfg_row(26, 36, "COLOR THEME", t3_theme_name(s_theme), rgb565(46, 232, 255), 1);
+    draw_cfg_row(64, 36, "FONT (TAP)", (s_font == T3_FONT_SMOOTH) ? "SMOOTH" : "PIXEL",
+                 rgb565(255, 190, 48), 0);
+    draw_cfg_row(102, 36, "HOME LAYOUT (TAP)", (s_home_layout == T3_HOME_BIG) ? "BIG" :
+                 (s_home_layout == T3_HOME_HERO) ? "HERO" : "MIN / MAX", rgb565(56, 240, 120), 0);
+    draw_cfg_row(140, 36, "HOME UNITS (TAP)", s_units ? "ON" : "OFF", rgb565(255, 96, 230), 0);
+
+    /* Sample of the V / A / W colours */
+    static const char *const smp[3] = { "5.02V", "1.23A", "6.17W" };
+    const u16 col[3] = { rgb565(255, 190, 48), rgb565(46, 232, 255), rgb565(56, 240, 120) };
+    for (int sy = 180; sy < 212; sy += STRIP_H) {
+        int sh = (sy + STRIP_H <= 212) ? STRIP_H : (212 - sy);
+        strip_clear(rgb565(10, 18, 30), sh);
+        for (int i = 0; i < 3; i++) {
+            strip_draw_str_xy(10 + i * 80, 186 - sy, sh, smp[i], col[i], 2, 3);
+        }
+        flush_strip(sy, sh);
+    }
+
+    draw_footer("SET", "MENU", "HOME");
+}
+
 /* --- Page: BARO / ALTIMETER --- */
 
 static void render_baro(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
@@ -2807,7 +2925,7 @@ static void draw_help_tile(int idx, int inverted)
     int x0 = 0, y0 = 0;
     help_tile_rect_3x3(idx, &x0, &y0);
     const int TW = 76, TH = 62; /* 4,712 px <= 5,760 px s_strip: single DMA call */
-    u16 acc = s_help_accents[idx % 9];
+    u16 acc = theme_col(s_help_accents[idx % 9]);
     u16 fill = inverted ? acc : rgb565(14, 24, 40);
     u16 bdr  = inverted ? acc : rgb565(32, 48, 70);
     u16 tcol = inverted ? rgb565(8, 14, 24) : rgb565(238, 244, 255);
@@ -3106,10 +3224,11 @@ static void draw_single_tile(int x0, int y0, int th, const menu_tile_t *t,
                              int tall_title, int inverted)
 {
     const int TW = 118;
+    const u16 accent = theme_col(t->accent);
     u16 fill, bdr, tcol, hcol;
     int has_bar;
     if (inverted) {
-        fill    = t->is_back ? rgb565(100, 120, 145) : t->accent;
+        fill    = t->is_back ? rgb565(100, 120, 145) : accent;
         bdr     = fill;
         tcol    = rgb565(8, 14, 24);
         hcol    = rgb565(16, 28, 44);
@@ -3141,7 +3260,7 @@ static void draw_single_tile(int x0, int y0, int th, const menu_tile_t *t,
         /* 4 px top accent bar */
         if (has_bar && ly < 4) {
             int bh = (4 - ly < sh) ? (4 - ly) : sh;
-            strip_fill_rect_w(0, 0, TW, bh, TW, sh, t->accent);
+            strip_fill_rect_w(0, 0, TW, bh, TW, sh, accent);
         }
         /* Title */
         if (ty + t_h > ly && ty < ly + sh) {
@@ -3161,7 +3280,7 @@ static const menu_tile_t s_menu_tiles[6] = {
     { "MIC",      "DB GAIN ZONES",  0x2F5F, 0 }, /* rgb(46,232,255) cyan */
     { "SPECTRUM", "FFT WATERFALL",  0xFB6B, 0 }, /* rgb(255,110,90) coral */
     { "BARO",     "HPA ALT QNH",    0x7E9F, 0 }, /* rgb(120,210,255) light blue */
-    { "SETTINGS", "ROT AVG ZERO",   0xFBDA, 0 }, /* rgb(255,120,210) pink */
+    { "SETTINGS", "THEME ROT AVG",  0xFBDA, 0 }, /* rgb(255,120,210) pink */
 };
 
 static const menu_tile_t s_graphs_tiles[6] = {
@@ -3270,11 +3389,12 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
 
     char sub[36];
     if (s_rot_cfg < 0) {
-        snprintf(sub, sizeof(sub), "MODE: AUTO (%u DEG)", (unsigned)s_rot_active);
+        snprintf(sub, sizeof(sub), "AUTO %u DEG", (unsigned)s_rot_active);
     } else {
-        snprintf(sub, sizeof(sub), "MODE: FIXED %u DEG", (unsigned)s_rot_cfg);
+        snprintf(sub, sizeof(sub), "FIXED %u DEG", (unsigned)s_rot_cfg);
     }
-    draw_compact_card(22,  "ROTATION",     sub,                          rgb565(46, 232, 255));
+    draw_compact_card_pair(22, "ROTATION", sub, rgb565(46, 232, 255),
+                               "DISPLAY",  "THEME, FONT", rgb565(255, 96, 230));
     snprintf(sub, sizeof(sub), "CURRENT AVG: %u SAMPLES", (unsigned)snap->ina_avg_count);
     draw_compact_card(54,  "INA226 AVG",   sub,                          rgb565(255, 190, 48));
     draw_compact_card_pair(86, "ZERO I",  "SET 0A OFFSET", rgb565(56, 240, 120),
@@ -3388,6 +3508,13 @@ static void cycle_avg_setting(void)
     }
 }
 
+/* Order of a tap on HOME: HERO -> MINMAX -> BIG -> HERO */
+static uint8_t next_home_layout(void)
+{
+    return (s_home_layout == T3_HOME_HERO) ? T3_HOME_MINMAX
+         : (s_home_layout == T3_HOME_MINMAX) ? T3_HOME_BIG : T3_HOME_HERO;
+}
+
 static void handle_tap(int16_t x, int16_t y)
 {
     /* Phase 2d: while operator popup is up, any tap ACKs and closes it without reaching page */
@@ -3484,6 +3611,10 @@ static void handle_tap(int16_t x, int16_t y)
             if (zone == 0) set_page(PAGE_SPEC);
             else if (zone == 1) set_page(PAGE_CFG_MIC);
             else set_page(PAGE_MENU);
+        } else if (s_page == PAGE_CFG_DISP) {
+            if (zone == 0) set_page(PAGE_SETTINGS);
+            else if (zone == 1) set_page(PAGE_MENU);
+            else set_page(PAGE_HOME);
         } else {
             /* Power / USB / Ripple graph pages */
             if (zone == 0) set_page(PAGE_MENU);
@@ -3525,9 +3656,9 @@ static void handle_tap(int16_t x, int16_t y)
         return;
     }
 
-    /* D14: HOME body tap (y = 22..213) toggles HERO (1) <-> MINMAX (0) */
+    /* D14: HOME body tap (y = 22..213) steps HERO -> MINMAX -> BIG */
     if (s_page == PAGE_HOME && y >= 22 && y < 214) {
-        (void)t3_ui_set_home_layout(s_home_layout ? 0U : 1U, 1U);
+        (void)t3_ui_set_home_layout(next_home_layout(), 1U);
         return;
     }
 
@@ -3650,6 +3781,20 @@ static void handle_tap(int16_t x, int16_t y)
                 }
             }
         }
+    } else if (s_page == PAGE_CFG_DISP) {
+        if (y >= 26 && y < 62) {
+            /* [-] x<54, anywhere else = next theme */
+            uint8_t t = s_theme;
+            t = (x < 54) ? (uint8_t)((t + T3_THEME_COUNT - 1U) % T3_THEME_COUNT)
+                         : (uint8_t)((t + 1U) % T3_THEME_COUNT);
+            (void)t3_ui_set_theme(t, 1U);
+        } else if (y >= 64 && y < 100) {
+            (void)t3_ui_set_font((s_font == T3_FONT_SMOOTH) ? T3_FONT_PIXEL : T3_FONT_SMOOTH, 1U);
+        } else if (y >= 102 && y < 138) {
+            (void)t3_ui_set_home_layout(next_home_layout(), 1U);
+        } else if (y >= 140 && y < 176) {
+            (void)t3_ui_set_units(s_units ? 0U : 1U, 1U);
+        }
     } else if (s_page == PAGE_CFG_AUD) {
         t3_mic_state_t mic;
         t3_sampler_mic_get_info(&mic);
@@ -3740,7 +3885,10 @@ static void handle_tap(int16_t x, int16_t y)
             set_page(PAGE_HELP_TOPIC);
         }
     } else if (s_page == PAGE_SETTINGS) {
-        if (y >= 22 && y < 54)        cycle_rotation_setting();
+        if (y >= 22 && y < 54) {
+            if (x < DISP_W / 2) cycle_rotation_setting();
+            else                set_page(PAGE_CFG_DISP);
+        }
         else if (y >= 54 && y < 86)   cycle_avg_setting();
         else if (y >= 86 && y < 118) {
             if (x < DISP_W / 2) {
@@ -3989,16 +4137,16 @@ static void ui_task(void *priv)
 
         if (s_ota_committing_ui) {
             if (!s_ota_painted_once) {
-                u16 bg = rgb565(120, 12, 12);
+                u16 bg = rgb565_fixed(120, 12, 12);
                 for (int y = 0; y < 88; y += 22) {
                     strip_clear(bg, 22);
                     flush_strip(y, 22);
                 }
                 strip_clear(bg, 22);
-                strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565(255, 255, 255), 2);
+                strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565_fixed(255, 255, 255), 2);
                 flush_strip(88, 22);
                 strip_clear(bg, 22);
-                strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
+                strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565_fixed(255, 230, 120), 2);
                 flush_strip(110, 22);
                 for (int y = 132; y < DISP_H; y += 22) {
                     int h = (DISP_H - y < 22) ? (DISP_H - y) : 22;
@@ -4126,7 +4274,8 @@ static void ui_task(void *priv)
                                 s_page == PAGE_VIBMENU || s_page == PAGE_SETTINGS ||
                                 s_page == PAGE_ABOUT || s_page == PAGE_HELP ||
                                 s_page == PAGE_HELP_TOPIC || s_page == PAGE_CFG_VIB ||
-                                s_page == PAGE_CFG_MIC || s_page == PAGE_CFG_AUD) ? 1 : 0;
+                                s_page == PAGE_CFG_MIC || s_page == PAGE_CFG_AUD ||
+                                s_page == PAGE_CFG_DISP) ? 1 : 0;
             int safety_refresh = (tick != 0U && (tick % T3_UI_CACHE_SAFETY_TICKS) == 0U &&
                                   is_cached_pg && !pop.active && !adv_vis) ? 1 : 0;
             if (safety_refresh) {
@@ -4165,6 +4314,7 @@ static void ui_task(void *priv)
                 case PAGE_CFG_VIB:    render_cfg_vib(&snap, &ble, static_chrome);     break;
                 case PAGE_CFG_MIC:    render_cfg_mic(&snap, &ble, static_chrome);     break;
                 case PAGE_CFG_AUD:    render_cfg_aud(&snap, &ble, static_chrome);     break;
+                case PAGE_CFG_DISP:   render_cfg_disp(&snap, &ble, static_chrome);    break;
                 case PAGE_BARO:       render_baro(&snap, &ble);                       break;
                 case PAGE_ABOUT:      render_about(&snap, &ble, static_chrome);       break;
                 case PAGE_HELP:       render_help(&snap, &ble, static_chrome);        break;
@@ -4248,25 +4398,64 @@ int t3_ui_get_rotation(int16_t *cfg_deg, uint16_t *active_deg)
     return 0;
 }
 
-int t3_ui_set_home_layout(uint8_t layout, uint8_t src)
+/* Shared by theme, font, HOME layout and units: repaint everything, log, and save unless it came from the saved file. */
+static int style_apply(volatile uint8_t *cur, uint8_t want, const char *tag, uint8_t src)
 {
-    uint8_t want = layout ? 1U : 0U;
-    uint8_t prev = s_home_layout;
-    if (want != prev) {
-        s_home_layout = want;
-        s_need_full_clear = 1;
-        t3_ui_cache_invalidate(&s_ui_cache);
-        t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_HOME",
-                             (int32_t)want, (int32_t)src);
+    if (*cur == want) return 0;
+    *cur = want;
+    s_att_ui.reticle_drawn = 0U;
+    s_need_full_clear = 1;
+    t3_ui_cache_invalidate(&s_ui_cache);
+    if (src != T3_UI_SRC_BOOT) {
+        t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, tag, (int32_t)want, (int32_t)src);
+        t3_sampler_ui_cfg_changed();
     }
     return 0;
+}
+
+int t3_ui_set_theme(uint8_t theme, uint8_t src)
+{
+    if (theme >= T3_THEME_COUNT) return -1;
+    return style_apply(&s_theme, theme, "CFG_THEME", src);
+}
+
+uint8_t t3_ui_get_theme(void)
+{
+    return s_theme;
+}
+
+int t3_ui_set_font(uint8_t font, uint8_t src)
+{
+    if (font > T3_FONT_SMOOTH) return -1;
+    return style_apply(&s_font, font, "CFG_FONT", src);
+}
+
+uint8_t t3_ui_get_font(void)
+{
+    return s_font;
+}
+
+int t3_ui_set_home_layout(uint8_t layout, uint8_t src)
+{
+    if (layout >= T3_HOME_COUNT) return -1;
+    return style_apply(&s_home_layout, layout, "CFG_HOME", src);
 }
 
 int t3_ui_get_home_layout(uint8_t *out_layout)
 {
     if (!out_layout) return -1;
-    *out_layout = s_home_layout ? 1U : 0U;
+    *out_layout = s_home_layout;
     return 0;
+}
+
+int t3_ui_set_units(uint8_t on, uint8_t src)
+{
+    return style_apply(&s_units, on ? 1U : 0U, "CFG_UNITS", src);
+}
+
+uint8_t t3_ui_get_units(void)
+{
+    return s_units;
 }
 
 uint8_t t3_ui_is_rec_armed(uint32_t *rem_sec)
@@ -4435,7 +4624,7 @@ int t3_ui_diag_get_state(char *buf, size_t cap)
              (unsigned)(t3_sampler_get_lock_mask() != T3_LOCK_NONE ? 1U : 0U),
              (unsigned long)fmin,
              (unsigned long)tmin,
-             (unsigned)(s_home_layout ? 1U : 0U));
+             (unsigned)s_home_layout);
     return 0;
 }
 
