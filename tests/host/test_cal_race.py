@@ -22,7 +22,10 @@ CORE = REPO_ROOT / "firmware" / "core"
 FUNCTIONS = (
     "static uint8_t i_reverse_locked(void)",
     "static void flip_current_locked(void)",
-    "static void sampler_set_board(uint8_t board)",
+    "static uint8_t i_dir_locked(void)",
+    "static void direction_sync_locked(uint8_t old_rev)",
+    "static void sampler_set_board(uint8_t board, uint8_t is_retry)",
+    "static void sampler_board_guard(uint32_t now_ms)",
     "static int sampler_nvcal_load_apply(void)",
     "static int ops_curr_rev_set(void *ctx, uint8_t mode)",
     "uint8_t t3_sampler_get_curr_rev_mode(void)",
@@ -47,6 +50,13 @@ static uint8_t  s_i_rev_auto, s_board, s_cal_ram_mask;
 static struct { int32_t i_ma[T3_HIST_FAST_LEN]; } s_hfast;
 static struct { int32_t i_ma[T3_HIST_SLOW_LEN]; } s_hslow;
 static int64_t s_acc_i;
+static t3_board_guard_t s_board_guard;
+static t3_adv_state_t   s_adv;
+static t3_popup_state_t s_popup;
+static uint32_t         s_adv_seq;
+static uint8_t t3_bsp_detect_board(void);
+static int mock_adv_show(const t3_popup_state_t *pop, uint32_t now_ms) { (void)pop; (void)now_ms; return 0; }
+#define t3_adv_show(adv, pop, text, dur, accent, now) mock_adv_show(pop, now)
 static uint32_t s_cal_imu_ts, s_cal_ripp_ts, s_cal_trim_ts;
 
 static int  g_calls, g_start_at, g_started, g_bad_lock;
@@ -140,7 +150,7 @@ static int late_board(void)
     s_snap.ibus_ua = -1000000; s_acc_i = -3000;
     for (int i = 0; i < (int)T3_HIST_FAST_LEN; i++) s_hfast.i_ma[i] = -1000 - i;
     for (int i = 0; i < (int)T3_HIST_SLOW_LEN; i++) s_hslow.i_ma[i] = -2000 - i;
-    sampler_set_board(T3_BOARD_BMP280);
+    sampler_set_board(T3_BOARD_BMP280, 0U);
     int bad = (s_snap.ibus_ua != 1000000 || s_acc_i != 3000);
     for (int i = 0; i < (int)T3_HIST_FAST_LEN; i++) bad |= (s_hfast.i_ma[i] != 1000 + i);
     for (int i = 0; i < (int)T3_HIST_SLOW_LEN; i++) bad |= (s_hslow.i_ma[i] != 2000 + i);
@@ -148,11 +158,59 @@ static int late_board(void)
     return bad;
 }
 
+/* The flag in the snapshot, which MEAS:CURR? uses, must follow every change without a new sample. */
+static int g_probe_bad, g_probes;
+static uint8_t g_probe_result;
+static uint8_t t3_bsp_detect_board(void)
+{
+    g_probes++;
+    if (s_snap.i_dir != T3_I_DIR_PENDING || i_dir_locked() != T3_I_DIR_PENDING) g_probe_bad = 1;
+    return g_probe_result;
+}
+
+static int trust_flag(void)
+{
+    int bad = 0;
+    g_started = 1;
+    memset(&s_board_guard, 0, sizeof(s_board_guard));
+    s_trim_cal.i_rev_mode = T3_I_REV_AUTO;
+    sampler_set_board(T3_BOARD_UNKNOWN, 0U);
+    bad |= (s_snap.i_dir != T3_I_DIR_PENDING) << 0;
+    (void)ops_curr_rev_set(NULL, T3_I_REV_ON);
+    bad |= (s_snap.i_dir != T3_I_DIR_OK) << 1;
+    (void)ops_curr_rev_set(NULL, T3_I_REV_AUTO);
+    bad |= (s_snap.i_dir != T3_I_DIR_PENDING) << 2;
+
+    /* CAL:LOAD from fixed to AUTO */
+    if (t3_nvcal_save_i_rev_mode(&s_nvcal, T3_I_REV_AUTO, 2U) != 0) return 1;
+    (void)ops_curr_rev_set(NULL, T3_I_REV_OFF);
+    if (sampler_nvcal_load_apply() != 0) return 1;
+    bad |= (s_snap.i_dir != T3_I_DIR_PENDING) << 3;
+
+    /* PENDING during every probe, FALLBACK right after the last one */
+    g_probe_result = T3_BOARD_UNKNOWN;
+    for (unsigned i = 0; i < T3_BOARD_RETRY_MAX; i++) sampler_board_guard(0U);
+    bad |= (g_probe_bad || g_probes != (int)T3_BOARD_RETRY_MAX) << 4;
+    bad |= (s_snap.i_dir != T3_I_DIR_FALLBACK) << 5;
+    sampler_board_guard(0U);
+    bad |= (g_probes != (int)T3_BOARD_RETRY_MAX || !s_board_guard.warned) << 6;
+
+    /* The last probe succeeds */
+    s_board_guard.tries = (uint8_t)(T3_BOARD_RETRY_MAX - 1U);
+    sampler_set_board(T3_BOARD_UNKNOWN, 0U);
+    g_probe_result = T3_BOARD_BMP280;
+    sampler_board_guard(0U);
+    bad |= (g_probe_bad || s_snap.i_dir != T3_I_DIR_OK || s_i_rev_auto != 1U) << 7;
+    if (bad) printf("trust flag out of step: 0x%02x\n", (unsigned)bad);
+    return bad ? 1 : 0;
+}
+
 int main(void)
 {
     int fails = run("REVERSE during CAL:LOAD", task_load, task_cycle);
     fails += run("CAL:LOAD during REVERSE", task_cycle, task_load);
     fails += late_board();
+    fails += trust_flag();
     return fails ? 1 : 0;
 }
 """
