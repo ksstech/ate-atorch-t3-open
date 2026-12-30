@@ -169,6 +169,8 @@ int  t3_ota_pos(const t3_ota_t *ota, char *buf, size_t cap);
 int  t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, size_t dcap);
 int  t3_ota_commit(t3_ota_t *ota);
 int  t3_ota_abort(t3_ota_t *ota);
+/* At start-up: delete the package that an installed or interrupted update left behind. */
+void t3_ota_remove_leftover(t3_fs_engine_t *fs);
 int  t3_ota_status(const t3_ota_t *ota, uint8_t armed, char *buf, size_t cap);
 
 /* Pure-C99 AT(.data_code) RAM commit core (zero XIP references on target). */

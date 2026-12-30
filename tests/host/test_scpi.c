@@ -7715,6 +7715,19 @@ int main(int argc, char **argv)
         ota_test_build_slot(ref_slot, &ref_slot_len, new_app, new_app_len, oem_res, res_len, T3_OTA_VM_SIZE);
         assert(memcmp(s_osim.mem + T3_OTA_SLOT_BASE, ref_slot, T3_OTA_SLOT_MAX_SIZE) == 0);
 
+        /* 6. The restart after the update frees the space of the installed package, once */
+        assert(t3_fs_boot_mount(&s_osim.fs) == 0);
+        lfs_ssize_t used_before = lfs_fs_size(&s_osim.fs.lfs);
+        struct lfs_info stage_info;
+        assert(lfs_stat(&s_osim.fs.lfs, T3_OTA_STAGE_PATH, &stage_info) == 0);
+        t3_ota_remove_leftover(&s_osim.fs);
+        assert(lfs_stat(&s_osim.fs.lfs, T3_OTA_STAGE_PATH, &stage_info) == LFS_ERR_NOENT);
+        lfs_ssize_t used_after = lfs_fs_size(&s_osim.fs.lfs);
+        assert(used_before - used_after >= (lfs_ssize_t)(total_len / 4096U));
+        t3_ota_remove_leftover(&s_osim.fs);
+        assert(lfs_fs_size(&s_osim.fs.lfs) == used_after);
+        g_pass++;
+
         free(ref_slot);
         free(t3o1);
         free(new_app);
