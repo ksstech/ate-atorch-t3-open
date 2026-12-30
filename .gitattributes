@@ -13,3 +13,4 @@ Makefile text eol=lf
 *.wav binary
 *.pdf binary
 *.jpg binary
+*.ttf binary
