@@ -296,13 +296,28 @@ static uint8_t i_reverse_locked(void)
     return t3_meas_i_reverse_eff(s_trim_cal.i_rev_mode, s_i_rev_auto);
 }
 
+static uint8_t i_dir_locked(void)
+{
+    return t3_meas_i_dir_state(s_board, s_trim_cal.i_rev_mode, s_board_guard.tries);
+}
+
+/* Re-express everything in RAM that holds signed current, so the graphs never mix two directions.
+ * Call with s_snap_mutex held whenever the effective direction changes. */
+static void flip_current_locked(void)
+{
+    t3_meas_flip_current(&s_snap);
+    for (uint32_t i = 0U; i < T3_HIST_FAST_LEN; i++) s_hfast.i_ma[i] = -s_hfast.i_ma[i];
+    for (uint32_t i = 0U; i < T3_HIST_SLOW_LEN; i++) s_hslow.i_ma[i] = -s_hslow.i_ma[i];
+    s_acc_i = -s_acc_i;
+}
+
 static void sampler_set_board(uint8_t board)
 {
     os_mutex_pend(&s_snap_mutex, 0);
     uint8_t old_rev = i_reverse_locked();
     s_board      = board;
     s_i_rev_auto = t3_meas_i_reverse_auto(board);
-    if (i_reverse_locked() != old_rev) t3_meas_flip_current(&s_snap);
+    if (i_reverse_locked() != old_rev) flip_current_locked();
     os_mutex_post(&s_snap_mutex);
 }
 
@@ -350,7 +365,7 @@ static int sampler_nvcal_load_apply(void)
     s_ripp_cal     = lripp;
     uint8_t old_rev = i_reverse_locked();
     s_trim_cal     = ltrim;
-    if (i_reverse_locked() != old_rev) t3_meas_flip_current(&s_snap);
+    if (i_reverse_locked() != old_rev) flip_current_locked();
     s_cal_ram_mask = pst.valid ? pst.valid_mask : 0U;
     s_cal_imu_ts   = pst.valid ? pst.imu_epoch_s : 0U;
     s_cal_ripp_ts  = pst.valid ? pst.ripp_epoch_s : 0U;
@@ -1067,6 +1082,7 @@ static void sampler_task(void *priv)
                 s_snap.timestamp_ms    = now_ms;
                 s_snap.session_time_ms = sess_ms;
                 s_snap.ina_valid       = 1;
+                s_snap.i_dir           = i_dir_locked();
                 s_snap.vbus_uv      = v_uv;
                 s_snap.ibus_ua      = i_ua;
                 s_snap.power_uw     = p_uw;
@@ -1260,10 +1276,14 @@ static void sampler_task(void *priv)
             int64_t l_p_uw   = s_snap.power_uw;
             uint8_t l_tmp_ok = s_snap.temp_valid;
             int16_t l_tmp_dc = s_snap.temp_deci_c;
+            uint8_t l_i_dir  = i_dir_locked();
             os_mutex_post(&s_snap_mutex);
-            t3_fs_sampler_tick(&s_fs, now_ms, l_ts, l_syn,
-                               l_ina_ok, l_v_uv, l_i_ua, l_p_uw,
-                               l_tmp_ok, l_tmp_dc);
+            /* Records on flash cannot be corrected later: wait until the direction is settled. */
+            if (l_i_dir != T3_I_DIR_PENDING) {
+                t3_fs_sampler_tick(&s_fs, now_ms, l_ts, l_syn,
+                                   l_ina_ok, l_v_uv, l_i_ua, l_p_uw,
+                                   l_tmp_ok, l_tmp_dc, (l_i_dir == T3_I_DIR_FALLBACK) ? 1U : 0U);
+            }
         }
 
         /* 3. 5 Hz (200 ms drift-free cadence) history ring buffer + SC7A20 (R1-15, R2-03) */
@@ -2234,7 +2254,7 @@ static int ops_curr_rev_set(void *ctx, uint8_t mode)
     uint8_t old_rev = i_reverse_locked();
     s_trim_cal.i_rev_mode = mode;
     uint8_t rev = i_reverse_locked();
-    if (rev != old_rev) t3_meas_flip_current(&s_snap);
+    if (rev != old_rev) flip_current_locked();
     s_cal_ram_mask      |= (uint8_t)T3_NVCAL_MASK_TRIM;
     s_cal_trim_ts        = now_ep;
     os_mutex_post(&s_snap_mutex);
@@ -2266,6 +2286,17 @@ uint8_t t3_sampler_get_board(void)
     uint8_t board = s_board;
     os_mutex_post(&s_snap_mutex);
     return board;
+}
+
+static int ops_curr_rev_board_get(void *ctx, uint8_t *board, uint8_t *i_dir)
+{
+    (void)ctx;
+    if (!board || !i_dir) return -200;
+    os_mutex_pend(&s_snap_mutex, 0);
+    *board = s_board;
+    *i_dir = i_dir_locked();
+    os_mutex_post(&s_snap_mutex);
+    return 0;
 }
 
 static int ops_curr_rev_auto_get(void *ctx, uint8_t *is_auto)
@@ -4251,6 +4282,7 @@ static const t3_meas_ops_t s_sampler_ops = {
     .curr_rev_set       = ops_curr_rev_set,
     .curr_rev_get       = ops_curr_rev_get,
     .curr_rev_auto_get  = ops_curr_rev_auto_get,
+    .curr_rev_board_get = ops_curr_rev_board_get,
     .cal_store          = ops_cal_store,
     .cal_load           = ops_cal_load,
     .cal_get_status     = ops_cal_get_status,

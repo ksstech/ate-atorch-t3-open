@@ -737,7 +737,7 @@ static void draw_top_bar_col(const char *title, const char *badge,
      * Rotates CCW with CW screen rotation so arrow always points along physical flow.
      */
     int8_t fwd = 0;
-    int dir_deg = t3_meas_curr_arrow_deg(snap->ina_valid, snap->ibus_ua, s_rot_active, &fwd);
+    int dir_deg = t3_meas_curr_arrow_deg((snap->ina_valid && snap->i_dir != T3_I_DIR_PENDING) ? 1U : 0U, snap->ibus_ua, s_rot_active, &fwd);
     u16 arr_col = (fwd > 0) ? rgb565(56, 240, 120) /* bright green forward */
                 : ((fwd < 0) ? rgb565(255, 180, 40) /* amber reverse */
                              : rgb565(90, 108, 128));
@@ -801,7 +801,7 @@ static void draw_top_bar(const char *title, const t3_meas_snapshot_t *snap,
 static uint32_t ui_top_sig(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
     uint32_t dir = 0U;
-    if (snap->ina_valid) {
+    if (snap->ina_valid && snap->i_dir != T3_I_DIR_PENDING) {
         if (snap->ibus_ua > 0)       dir = 1U;
         else if (snap->ibus_ua < 0)  dir = 2U;
     }

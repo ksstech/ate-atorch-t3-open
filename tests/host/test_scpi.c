@@ -604,6 +604,14 @@ static int mock_curr_rev_get(void *ctx, uint8_t *reverse)
     return 0;
 }
 
+static int mock_curr_rev_board_get(void *ctx, uint8_t *board, uint8_t *i_dir)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    *board = m->i_rev_auto ? T3_BOARD_BMP280 : T3_BOARD_UNKNOWN;
+    *i_dir = m->snap.i_dir;
+    return 0;
+}
+
 static int mock_curr_rev_auto_get(void *ctx, uint8_t *is_auto)
 {
     *is_auto = (((mock_state_t *)ctx)->trim_cal.i_rev_mode == T3_I_REV_AUTO) ? 1U : 0U;
@@ -1592,6 +1600,7 @@ static const t3_meas_ops_t s_mock_ops = {
     .curr_rev_set       = mock_curr_rev_set,
     .curr_rev_get       = mock_curr_rev_get,
     .curr_rev_auto_get  = mock_curr_rev_auto_get,
+    .curr_rev_board_get = mock_curr_rev_board_get,
     .cal_store          = mock_cal_store,
     .cal_load           = mock_cal_load,
     .cal_get_status     = mock_cal_get_status,
@@ -4119,6 +4128,10 @@ int main(int argc, char **argv)
         assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_AUTO) == T3_BOARD_ACT_NONE);
         assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_OFF) == T3_BOARD_ACT_NONE);
         assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_AUTO) == T3_BOARD_ACT_WARN);
+        assert(t3_meas_i_dir_state(T3_BOARD_BMP280, T3_I_REV_AUTO, 0U) == T3_I_DIR_OK);
+        assert(t3_meas_i_dir_state(T3_BOARD_UNKNOWN, T3_I_REV_ON, 0U) == T3_I_DIR_OK);
+        assert(t3_meas_i_dir_state(T3_BOARD_UNKNOWN, T3_I_REV_AUTO, 0U) == T3_I_DIR_PENDING);
+        assert(t3_meas_i_dir_state(T3_BOARD_UNKNOWN, T3_I_REV_AUTO, T3_BOARD_RETRY_MAX) == T3_I_DIR_FALLBACK);
         t3_adv_state_t adv;
         t3_adv_init(&adv);
         assert(t3_adv_show(&adv, NULL, T3_BOARD_UNK_TEXT, T3_BOARD_UNK_MS, 1U, 0U) == 0 && adv.line_cnt == 3U);
@@ -6907,7 +6920,20 @@ int main(int argc, char **argv)
                 send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
                 send_and_expect(&ch, &cap, "*RST\n", "");
                 send_and_expect(&ch, &cap, "SENS:CURR:REV?\n", "1\n");
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:BOARD?\n", "BMP280,OK\n");
                 mock.i_rev_auto = 0U;
+
+                /* Signed current is not reported while the direction may still flip */
+                mock.snap.i_dir = T3_I_DIR_PENDING;
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:BOARD?\n", "UNKNOWN,PENDING\n");
+                send_and_expect(&ch, &cap, "MEAS:CURR?\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
+                send_and_expect(&ch, &cap, "FETCh?\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-200,\"Execution error\"\n");
+                mock.snap.i_dir = T3_I_DIR_FALLBACK;
+                send_and_expect(&ch, &cap, "SENS:CURR:REV:BOARD?\n", "UNKNOWN,FALLBACK\n");
+                send_and_expect(&ch, &cap, "MEAS:CURR?\n", "1.091000\n");
+                mock.snap.i_dir = T3_I_DIR_OK;
                 nor_sim_init(&mock.nor_sim);
                 t3_nvcal_init(&mock.nvcal, &k_nor_sim_ops, &mock.nor_sim);
                 t3_trim_cal_init(&mock.trim_cal);
@@ -7127,7 +7153,7 @@ int main(int argc, char **argv)
                                        1200000 + (int32_t)(i * 5000U),  /* 1.200..1.245 A */
                                        6000000LL + (int64_t)(i * 50000ULL),
                                        (i == 2U) ? 0U : 1U,             /* sample 2 tests NTC fault */
-                                       (int16_t)(250 + (int16_t)i));    /* 25.0..25.9 C */
+                                       (int16_t)(250 + (int16_t)i), 0U);    /* 25.0..25.9 C */
                 }
                 assert(mock.nor_sim.lfs_prog_calls == progs_before); /* 0 flash I/O in sampler! */
                 assert(mock.fs_wake_calls >= 1U);                    /* woke scpi_task at >= 8 */
@@ -7200,7 +7226,7 @@ int main(int argc, char **argv)
                     uint32_t t_raw = 300000U + i * 100U;
                     mock.now_raw_ms = t_raw;
                     t3_fs_sampler_tick(&mock.fs, t_raw, (uint64_t)t_raw, 0U,
-                                       1U, 5000000, 500000, 2500000LL, 1U, 250);
+                                       1U, 5000000, 500000, 2500000LL, 1U, 250, 0U);
                     if ((i & 7U) == 7U) {
                         assert(t3_fs_flush(&mock.fs, t_raw, 0U) == 0);
                     }
@@ -7223,7 +7249,7 @@ int main(int argc, char **argv)
                     uint32_t t_raw = 400000U + i * 100U;
                     mock.now_raw_ms = t_raw;
                     t3_fs_sampler_tick(&mock.fs, t_raw, (uint64_t)t_raw, 0U,
-                                       1U, 9000000, 1000000, 9000000LL, 1U, 300);
+                                       1U, 9000000, 1000000, 9000000LL, 1U, 300, 0U);
                     if ((i & 7U) == 7U) {
                         assert(t3_fs_flush(&mock.fs, t_raw, 0U) == 0);
                     }
@@ -7281,9 +7307,9 @@ int main(int argc, char **argv)
                 mock.now_raw_ms = 500000U;
                 send_and_expect(&ch, &cap, "DATA:LOG:STAR\n", "");
                 t3_fs_sampler_tick(&mock.fs, 500000U, 500000ULL, 0U,
-                                   1U, 5100000, 250000, 1275000LL, 1U, 260);
+                                   1U, 5100000, 250000, 1275000LL, 1U, 260, 0U);
                 t3_fs_sampler_tick(&mock.fs, 500200U, 500200ULL, 0U,
-                                   1U, 5110000, 260000, 1328600LL, 1U, 261);
+                                   1U, 5110000, 260000, 1328600LL, 1U, 261, 0U);
                 mock.now_raw_ms = 500250U;
                 send_and_expect(&ch, &cap, "*RST\n", "");
                 send_and_expect(&ch, &cap, "DATA:LOG:EVEN?\n", "0\n");

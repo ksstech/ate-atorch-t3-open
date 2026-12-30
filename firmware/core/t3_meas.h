@@ -122,6 +122,7 @@ typedef struct {
     uint8_t  ibus_max_synced;
     uint8_t  last_zero_synced;
     uint8_t  minmax_valid;   /* 1 once >= 1 INA sample recorded since boot/acc reset */
+    uint8_t  i_dir;          /* T3_I_DIR_*: how far the sign of ibus_ua can be trusted */
 } t3_meas_snapshot_t;
 
 /* Pure-C session min/max tracker for HOME V/I/P rows (shared by sampler & host tests).
@@ -218,6 +219,17 @@ static inline uint8_t t3_meas_i_reverse_eff(uint8_t mode, uint8_t auto_rev)
     if (mode == T3_I_REV_ON)  return 1U;
     if (mode == T3_I_REV_OFF) return 0U;
     return auto_rev ? 1U : 0U;
+}
+
+/* Trust in the current sign. PENDING lasts only while retries can still change the direction. */
+#define T3_I_DIR_OK       0U
+#define T3_I_DIR_PENDING  1U /* AUTO, board not detected yet: the sign may still flip */
+#define T3_I_DIR_FALLBACK 2U /* AUTO, board unknown, retries used up: normal direction assumed */
+
+static inline uint8_t t3_meas_i_dir_state(uint8_t board, uint8_t mode, uint8_t tries)
+{
+    if (mode != T3_I_REV_AUTO || board != T3_BOARD_UNKNOWN) return T3_I_DIR_OK;
+    return (tries < T3_BOARD_RETRY_MAX) ? T3_I_DIR_PENDING : T3_I_DIR_FALLBACK;
 }
 
 /* Zero-corrected shunt current. The zero offset is kept in the raw sensor domain so it
@@ -1197,6 +1209,7 @@ typedef struct {
     int  (*curr_rev_set)(void *user_ctx, uint8_t mode); /* T3_I_REV_*; survives *RST; persist via CAL:STOR */
     int  (*curr_rev_get)(void *user_ctx, uint8_t *reverse); /* effective direction, 1 = negated */
     int  (*curr_rev_auto_get)(void *user_ctx, uint8_t *is_auto);
+    int  (*curr_rev_board_get)(void *user_ctx, uint8_t *board, uint8_t *i_dir); /* T3_BOARD_*, T3_I_DIR_* */
     int  (*cal_store)(void *user_ctx);
     int  (*cal_load)(void *user_ctx);
     int  (*cal_get_status)(void *user_ctx, char *buf, size_t cap);

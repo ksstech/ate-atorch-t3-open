@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interleaving test: CAL:LOAD against the local REVERSE card.
+"""Current direction changes: CAL:LOAD racing with the REVERSE card, and late board detection.
 
 Compiles the real functions from firmware/core/t3_sampler.c with mock mutexes. While one task
 runs, the other is started at every mutex call in turn, as soon as the mutexes are free.
@@ -21,6 +21,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = REPO_ROOT / "firmware" / "core"
 FUNCTIONS = (
     "static uint8_t i_reverse_locked(void)",
+    "static void flip_current_locked(void)",
+    "static void sampler_set_board(uint8_t board)",
     "static int sampler_nvcal_load_apply(void)",
     "static int ops_curr_rev_set(void *ctx, uint8_t mode)",
     "uint8_t t3_sampler_get_curr_rev_mode(void)",
@@ -41,7 +43,10 @@ static t3_att_cal_t       s_acc_cal;
 static t3_ripple_cal_t    s_ripp_cal;
 static t3_trim_cal_t      s_trim_cal;
 static t3_meas_snapshot_t s_snap;
-static uint8_t  s_i_rev_auto, s_cal_ram_mask;
+static uint8_t  s_i_rev_auto, s_board, s_cal_ram_mask;
+static struct { int32_t i_ma[T3_HIST_FAST_LEN]; } s_hfast;
+static struct { int32_t i_ma[T3_HIST_SLOW_LEN]; } s_hslow;
+static int64_t s_acc_i;
 static uint32_t s_cal_imu_ts, s_cal_ripp_ts, s_cal_trim_ts;
 
 static int  g_calls, g_start_at, g_started, g_bad_lock;
@@ -126,10 +131,28 @@ static int run(const char *name, void (*first)(void), void (*other)(void))
     return fails;
 }
 
+/* A board detected late must not leave history recorded in the old direction. */
+static int late_board(void)
+{
+    g_started = 1; /* no switching here */
+    s_trim_cal.i_rev_mode = T3_I_REV_AUTO;
+    s_board = T3_BOARD_UNKNOWN; s_i_rev_auto = 0U;
+    s_snap.ibus_ua = -1000000; s_acc_i = -3000;
+    for (int i = 0; i < (int)T3_HIST_FAST_LEN; i++) s_hfast.i_ma[i] = -1000 - i;
+    for (int i = 0; i < (int)T3_HIST_SLOW_LEN; i++) s_hslow.i_ma[i] = -2000 - i;
+    sampler_set_board(T3_BOARD_BMP280);
+    int bad = (s_snap.ibus_ua != 1000000 || s_acc_i != 3000);
+    for (int i = 0; i < (int)T3_HIST_FAST_LEN; i++) bad |= (s_hfast.i_ma[i] != 1000 + i);
+    for (int i = 0; i < (int)T3_HIST_SLOW_LEN; i++) bad |= (s_hslow.i_ma[i] != 2000 + i);
+    if (bad) printf("late board detection left mixed directions\n");
+    return bad;
+}
+
 int main(void)
 {
     int fails = run("REVERSE during CAL:LOAD", task_load, task_cycle);
     fails += run("CAL:LOAD during REVERSE", task_cycle, task_load);
+    fails += late_board();
     return fails ? 1 : 0;
 }
 """
