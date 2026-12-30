@@ -8,6 +8,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Colour Themes, Smooth Font, `BIG` `HOME` Layout, Unit Letters & PC UI Renderer (`firmware/ui/t3_ui_style.{h,c}`, `firmware/ui/t3_font_smooth.{h,c}`, `firmware/ui/t3_ui_minimal.c`, `tests/host/ui_render.c`; PR #7, thanks to Radek Sipka `@rsipka`):**
+  - **Colour Themes (`SETTINGS` → `DISPLAY`, `DISPlay:THEMe`):** `CLASSIC` (default, unchanged colours), `DARK`, `LIGHT`, `AMBER`, `GREEN`, and `VIOLET`, applied to every page.
+  - **Smooth Font (`SETTINGS` → `DISPLAY`, `DISPlay:FONT SMOoth|PIXel`):** Optional anti-aliased text rendered from Azeret Mono SemiBold (`OFL-1.1`, `vendor/fonts/azeret-mono/`) in the character cells of the pixel fonts, so page layouts are unchanged. `PIXEL` keeps the original look and stays the default.
+  - **`BIG` Layout for `HOME` (`DISPlay:HOME BIG`):** Shows only voltage, current and power in `56 px` high digits. Tapping `HOME`, or `SETTINGS` → `DISPLAY` → `HOME LAYOUT`, now steps through `HERO`, `MINMAX`, and `BIG`.
+  - **Unit Letters on `HOME` (`SETTINGS` → `DISPLAY` → `HOME UNITS`, `DISPlay:UNITs ON|OFF`):** Shows or hides `V` / `A` / `W` in every layout. On by default, so `HERO` now has them too.
+  - **Saved Display Settings (`/cfg/ui.bin`):** Theme, font, `HOME` layout and unit letters survive `*RST` and power cycles (with exponential retry backoff on failed writes). The `HOME` layout used to return to `HERO` after a restart.
+  - **UI Rendering on a PC (`make -C tests/host test-ui`):** Runs the real UI task against a fake LCD and writes a picture of every page in every theme and font.
 - **500 Hz `10 s` Raw Tier-1 Cascading History, `N = 240` Touch Graphs, `TRACe:*` SCPI & `t3_ui` Stack Trim (`vendor/graphing/`, `firmware/core/t3_sampler.{h,c}`, `firmware/ui/t3_ui_minimal.c`, `firmware/proto/t3_scpi.c`, `firmware/core/t3_ota.c`, `tests/host/`):**
   - Vendored `z-comp/graphing` Layer-1 `graph_cascade.{h,c}` and Layer-2 `graph_view.{h,c}` (`-DGRAPH_VIEW_NO_RING -DGRAPH_CASCADE_CFG_I32=0 -DGRAPH_CASCADE_CFG_AVG=0`, zero heap, zero 64-bit division, zero soft-FP64) into `vendor/graphing/` with automated SHA-256 parity verification (`tests/host/test_web_console.py`).
   - Replaced legacy `s_hfast`/`s_hslow` arrays (`9,052 B`) with four static `graph_cascade_t` instances (`35,600 B` gross buffers, protected by dedicated `s_graph_mutex` with strict lock order `s_cfg_mutex → s_snap_mutex → s_graph_mutex` and 16-column lock slicing `vGraphCascadeQuerySlice`):
@@ -30,6 +37,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Saved pre-commit `HEAP_FLOOR` and `PORT_MIN` into retained `RAM0` (`0x136600`) before `t3_bsp_ota_commit_enter()` and exposed them in `DIAGnostic:OTA:LAST?` so OTA commit peak heap survives the commit reboot.
   - Added BR35 MMU-safe unified per-task stack HWM diagnostics (`32 B` static RAM on 32-bit target, zero heap, zero extra stack allocation) across all four tasks (`t3_sampler`, `t3_audio`, `t3_scpi`, `t3_ui`) combining kernel context-switch HWM (`task_info` max depth + TCB saved SP, avoiding cross-task reads of unmapped virtual stack pages under `OSCtxSw2`) with zero-allocation intra-task leaf `SP` watermarks, migrated `t3_audio` to the shared tracker while keeping `DIAG:MIC:BENCh?` `STK` compatible, and exposed read-only Release query `SYSTem:DIAGnostic:STACk?` (`SAMPLER=u/f/s/sat,AUDIO=...,SCPI=...,UI=...`).
   - Improved `DIAGnostic:CRASh?` exception snippet extraction (`t3_bsp_diag_crash_status`, `224 B` SCPI buffer) to skip the leading `"Exception Info"` banner and surface `RETI` + `emu err`/`EMU_MSG` directly over BLE.
+
+### Changed
+- `SETTINGS` → `ROTATION` now takes the left half of its row; the right half opens the new `CFG_DISP` page (`PR #7`, `@rsipka`).
 
 ### Fixed
 - **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
