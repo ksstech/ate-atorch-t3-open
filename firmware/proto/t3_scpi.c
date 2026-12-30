@@ -12,6 +12,7 @@
 #include "t3_evlog.h"
 #include "t3_mem_diag.h"
 #include "t3_fs.h"
+#include "t3_ui_style.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -602,16 +603,21 @@ static int fn_disp_rot_q(scpi_t *x, const scpi_val_t *v, int n)
 }
 
 static int str_eq_ci_any(const char *a, const char *b);
+static int parse_on_off(const char *s, uint8_t *out_en);
 
 static int parse_home_layout(const char *s, uint8_t *out_layout)
 {
     if (!s || !out_layout) return -1;
     if (strcmp(s, "1") == 0 || str_eq_ci_any(s, "HERO")) {
-        *out_layout = 1U;
+        *out_layout = T3_HOME_HERO;
         return 0;
     }
     if (strcmp(s, "0") == 0 || str_eq_ci_any(s, "MINM") || str_eq_ci_any(s, "MINMAX")) {
-        *out_layout = 0U;
+        *out_layout = T3_HOME_MINMAX;
+        return 0;
+    }
+    if (strcmp(s, "2") == 0 || str_eq_ci_any(s, "BIG")) {
+        *out_layout = T3_HOME_BIG;
         return 0;
     }
     return -1;
@@ -639,7 +645,89 @@ static int fn_disp_home_q(scpi_t *x, const scpi_val_t *v, int n)
         s_ops->get_home_layout(s_ops_ctx, &layout) != 0) {
         return -200;
     }
-    vScpiReply(x, "%s", layout ? "HERO" : "MINMAX");
+    vScpiReply(x, "%s", (layout == T3_HOME_BIG) ? "BIG" : (layout == T3_HOME_HERO) ? "HERO" : "MINMAX");
+    return 0;
+}
+
+static int fn_disp_theme(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    uint8_t theme = 0U;
+    if (t3_theme_parse(v[0].s, &theme) != 0) {
+        return -224;
+    }
+    return (SCPI_OP(set_theme) && s_ops->set_theme(s_ops_ctx, theme) == 0) ? 0 : -200;
+}
+
+static int fn_disp_theme_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    uint8_t theme = 0U;
+    if (!SCPI_OP(get_theme) || s_ops->get_theme(s_ops_ctx, &theme) != 0) {
+        return -200;
+    }
+    vScpiReply(x, "%s", t3_theme_name(theme));
+    return 0;
+}
+
+static int fn_disp_theme_cat_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    char buf[96];
+    size_t len = 0U;
+    for (uint8_t t = 0U; t < T3_THEME_COUNT; t++) {
+        int w = snprintf(buf + len, sizeof(buf) - len, "%s%s", t ? "," : "", t3_theme_name(t));
+        if (w < 0 || (size_t)w >= sizeof(buf) - len) {
+            return -200;
+        }
+        len += (size_t)w;
+    }
+    vScpiReply(x, "%s", buf);
+    return 0;
+}
+
+static int fn_disp_font(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    uint8_t font;
+    if (str_eq_ci_any(v[0].s, "SMO") || str_eq_ci_any(v[0].s, "SMOOTH")) {
+        font = T3_FONT_SMOOTH;
+    } else if (str_eq_ci_any(v[0].s, "PIX") || str_eq_ci_any(v[0].s, "PIXEL")) {
+        font = T3_FONT_PIXEL;
+    } else {
+        return -224;
+    }
+    return (SCPI_OP(set_font) && s_ops->set_font(s_ops_ctx, font) == 0) ? 0 : -200;
+}
+
+static int fn_disp_font_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    uint8_t font = 0U;
+    if (!SCPI_OP(get_font) || s_ops->get_font(s_ops_ctx, &font) != 0) {
+        return -200;
+    }
+    vScpiReply(x, "%s", (font == T3_FONT_SMOOTH) ? "SMOOTH" : "PIXEL");
+    return 0;
+}
+
+static int fn_disp_units(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    uint8_t on = 0U;
+    int err = parse_on_off(v[0].s, &on);
+    if (err != 0) return err;
+    return (SCPI_OP(set_units) && s_ops->set_units(s_ops_ctx, on) == 0) ? 0 : -200;
+}
+
+static int fn_disp_units_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    uint8_t on = 0U;
+    if (!SCPI_OP(get_units) || s_ops->get_units(s_ops_ctx, &on) != 0) {
+        return -200;
+    }
+    vScpiReply(x, "%u", (unsigned)on);
     return 0;
 }
 
@@ -675,7 +763,6 @@ static int fn_disp_text_clr(scpi_t *x, const scpi_val_t *v, int n)
 }
 
 /* P2b / D10: Runtime diagnostics unlock & serial debug log level */
-static int parse_on_off(const char *s, uint8_t *out_en);
 
 static int str_eq_ci_any(const char *a, const char *b)
 {
@@ -2543,7 +2630,11 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "MEASure:ALTitude",              0, NULL, 0, NULL,            NULL, 0, fn_meas_alt_q,        "barometric altitude in m" },
     { "SENSe:PRESsure:ZERO",           0, NULL, 0, fn_sens_pres_zero, NULL, 0, NULL,             "set sea-level ref to current pressure (0 m)" },
     { "DISPlay:ROTation",              0, pRotMode,  1, fn_disp_rot,      NULL, 0, fn_disp_rot_q,        "screen rotation AUTO|0|90|180|270" },
-    { "DISPlay:HOME[:LAYout]",         0, pRotMode,  1, fn_disp_home,     NULL, 0, fn_disp_home_q,       "HOME layout HERO|MINMax|1|0; ? -> HERO|MINMAX" },
+    { "DISPlay:HOME[:LAYout]",         0, pRotMode,  1, fn_disp_home,     NULL, 0, fn_disp_home_q,       "HOME layout HERO|MINMax|BIG or 1|0|2 (saved to flash); ? -> name" },
+    { "DISPlay:THEMe",                 0, pRotMode,  1, fn_disp_theme,    NULL, 0, fn_disp_theme_q,      "colour theme by name or number (saved to flash); ? -> name" },
+    { "DISPlay:THEMe:CATalog",         0, NULL,      0, NULL,             NULL, 0, fn_disp_theme_cat_q,  "list of colour themes" },
+    { "DISPlay:FONT",                  0, pRotMode,  1, fn_disp_font,     NULL, 0, fn_disp_font_q,       "UI font SMOoth|PIXel (saved to flash)" },
+    { "DISPlay:UNITs",                 0, pOnOff,    1, fn_disp_units,    NULL, 0, fn_disp_units_q,      "V / A / W letters on HOME ON|OFF|1|0 (saved to flash)" },
     { "DISPlay:TEXT[:DATA]",           0, pDispText, 3, fn_disp_text,     NULL, 0, fn_disp_text_q,       "operator popup: text[,sec[,vib_ms]]; ? -> ACTIVE,REM_S,ACK" },
     { "DISPlay:TEXT:CLEar",            0, NULL,      0, fn_disp_text_clr, NULL, 0, NULL,                 "close active operator popup without setting ACK" },
     { "SENSe:CHARge",                  0, NULL, 0, NULL,            NULL, 0, fn_sens_charge_q,     "active bank charge in Ah" },

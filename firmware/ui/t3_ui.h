@@ -23,9 +23,18 @@ int t3_ui_start(void *lcd_cfg);
 int t3_ui_set_rotation(int16_t deg);
 int t3_ui_get_rotation(int16_t *cfg_deg, uint16_t *active_deg);
 
-/* Selectable HOME layout (D14): 1 = HERO (default), 0 = MINMAX (preserved across *RST). */
-int t3_ui_set_home_layout(uint8_t layout, uint8_t src);
-int t3_ui_get_home_layout(uint8_t *out_layout);
+/* Colour theme (t3_theme_t), font (t3_font_t), HOME layout (t3_home_layout_t) and V / A / W letters
+ * on HOME (0 / 1), see t3_ui_style.h. Saved to flash,
+ * preserved across *RST. src: 0 = SCPI, 1 = touch, T3_UI_SRC_BOOT = restored at boot (not logged or saved). */
+#define T3_UI_SRC_BOOT 2U
+int     t3_ui_set_theme(uint8_t theme, uint8_t src);
+uint8_t t3_ui_get_theme(void);
+int     t3_ui_set_font(uint8_t font, uint8_t src);
+uint8_t t3_ui_get_font(void);
+int     t3_ui_set_home_layout(uint8_t layout, uint8_t src);
+int     t3_ui_get_home_layout(uint8_t *out_layout);
+int     t3_ui_set_units(uint8_t on, uint8_t src);
+uint8_t t3_ui_get_units(void);
 
 /* Local-only volatile REC ARM state (C1, P2-01: armed only via on-device CFG_AUD tap;
  * disarmed immediately on BLE disconnect callback, *RST, or 30-minute timeout,

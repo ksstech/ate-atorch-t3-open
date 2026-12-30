@@ -1272,9 +1272,18 @@ typedef struct {
     int  (*diag_lcd_info)(void *user_ctx, char *buf, size_t cap);  /* pure read-only */
     int  (*diag_lcd_probe)(void *user_ctx, char *buf, size_t cap); /* locked 5-strip bench */
 
-    /* v0.5.3 D14 selectable HOME layout (1 = HERO default, 0 = MINMAX; preserved across *RST) */
+    /* v0.5.3 D14 selectable HOME layout (t3_home_layout_t); saved to flash, preserved across *RST */
     int  (*set_home_layout)(void *user_ctx, uint8_t layout, uint8_t src);
     int  (*get_home_layout)(void *user_ctx, uint8_t *layout);
+
+    /* UI colour theme (t3_theme_t) & font (t3_font_t); saved to flash, preserved across *RST */
+    int  (*set_theme)(void *user_ctx, uint8_t theme);
+    int  (*get_theme)(void *user_ctx, uint8_t *theme);
+    int  (*set_font)(void *user_ctx, uint8_t font);
+    int  (*get_font)(void *user_ctx, uint8_t *font);
+    /* V / A / W letters on HOME (0 / 1); saved to flash, preserved across *RST */
+    int  (*set_units)(void *user_ctx, uint8_t on);
+    int  (*get_units)(void *user_ctx, uint8_t *on);
 
     /* v0.6.0 Phase 3: 704 KiB LittleFS (MMEMory:*) & standalone logger (DATA:LOG:*) */
     int  (*fs_get_status)(void *user_ctx, char *buf, size_t cap);

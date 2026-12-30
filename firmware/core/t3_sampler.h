@@ -135,6 +135,8 @@ void t3_sampler_evlog_consume(const t3_evlog_peek_tok_t *tok, uint8_t delivered)
 
 /* v0.6.0 Phase 3: LittleFS boot mount & Priority-4 background flush pump (t3_scpi task) */
 void t3_sampler_fs_boot_init(void);
+/* A saved display setting changed: write it from the flush task once the user stops switching. */
+void t3_sampler_ui_cfg_changed(void);
 void t3_sampler_fs_flush_tick(uint32_t now_ms);
 
 /* v0.6.0 Phase 6: BLE central peer-MAC allowlist hooks */
