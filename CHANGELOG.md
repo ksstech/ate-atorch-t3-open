@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Colour Themes (`SETTINGS` → `DISPLAY`, `DISPlay:THEMe`):** `CLASSIC` (default, unchanged colours), `DARK`, `LIGHT`, `AMBER`, `GREEN`, and `VIOLET`, applied to every page.
+- **Smooth Font (`SETTINGS` → `DISPLAY`, `DISPlay:FONT SMOoth|PIXel`):** Optional anti-aliased text rendered from Azeret Mono SemiBold (`OFL-1.1`, `vendor/fonts/azeret-mono/`) in the character cells of the pixel fonts, so page layouts are unchanged. `PIXEL` keeps the original look and stays the default.
+- **`BIG` Layout for `HOME` (`DISPlay:HOME BIG`):** Shows only voltage, current and power in `56 px` high digits. Tapping `HOME`, or `SETTINGS` → `DISPLAY` → `HOME LAYOUT`, now steps through `HERO`, `MINMAX`, and `BIG`.
+- **Unit Letters on `HOME` (`SETTINGS` → `DISPLAY` → `HOME UNITS`, `DISPlay:UNITs ON|OFF`):** Shows or hides `V` / `A` / `W` in every layout. On by default, so `HERO` now has them too.
+- **Saved Display Settings (`/cfg/ui.bin`):** Theme, font, `HOME` layout and unit letters survive `*RST` and power cycles. The `HOME` layout used to return to `HERO` after a restart.
+- **UI Rendering on a PC (`make -C tests/host test-ui`):** Runs the real UI task against a fake LCD and writes a picture of every page in every theme and font.
+
+### Changed
+- `SETTINGS` → `ROTATION` now takes the left half of its row; the right half opens the new `CFG_DISP` page.
+
 ### Fixed
 - **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
 

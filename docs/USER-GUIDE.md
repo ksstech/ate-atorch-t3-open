@@ -21,20 +21,27 @@ This guide describes every on-device screen, touch gesture, footer bar, and phys
 
 ---
 
-## 2. `HOME` — Live Meter (Selectable `HERO` & `MINMAX` Layouts)
+## 2. `HOME` — Live Meter (Selectable `HERO`, `MINMAX` & `BIG` Layouts)
 
 ![HOME screen](images/ui/home.jpg)
 
-Tap anywhere in the `HOME` card area (`y = 22..213`) or send `DISPlay:HOME[:LAYout] <HERO|MINMax|1|0>` to toggle between the two live meter layouts (preserved across `*RST`):
+Tap anywhere in the `HOME` card area (`y = 22..213`) or send `DISPlay:HOME[:LAYout] <HERO|MINMax|BIG>` to choose the live meter layout. A tap steps `HERO` → `MINMAX` → `BIG`; `SETTINGS` → `DISPLAY` → `HOME LAYOUT` does the same. The choice survives `*RST` and power cycles:
 
-- **`HERO` layout (boot default, `HOME=1`):**
-  - Three `36 px` color-coded rows (**Yellow** voltage `V`, **Cyan** signed current `A` where `+` = Bottom IN → Top OUT, **Green** power `W`, unit letters omitted for maximum digit size):
+- **`HERO` layout (default, `HOME=1`):**
+  - Three `36 px` color-coded rows (**Yellow** voltage `V`, **Cyan** signed current `A` where `+` = Bottom IN → Top OUT, **Green** power `W`; small unit letters unless `HOME UNITS` is off):
     - **Left:** Giant `4×4` (`20×28 px`) **6-character extra-decimal `NOW` readout** (`0.1 mV / 0.1 mA / 0.1 mW` resolution below `10`, e.g. `5.0032`, `0.5124`, `-0.512`).
     - **Right:** Stacked `2×2` (`10×14 px`) dimmed **6-character session `MAX`** (top) and **`MIN`** (bottom).
 - **`MINMAX` layout (`HOME=0`):**
-  - Three `28 px` 3-column `MIN | NOW | MAX` cards in tall condensed `2×3` (`10×21 px`) 5-character digits with `V` / `A` / `W` unit letters on the right.
+  - Three `28 px` 3-column `MIN | NOW | MAX` cards in tall condensed `2×3` (`10×21 px`) 5-character digits with `V` / `A` / `W` unit letters on the right (unless `HOME UNITS` is off).
+- **`BIG` layout (`HOME=2`):**
+  - Only voltage, current and power, in 6-character digits `56 px` high across the whole screen. The digits are wider when `HOME UNITS` is off. Session min/max, `Ah`/`Wh`, time and the other rows are not shown.
+
+![HOME layouts HERO, MINMAX and BIG with unit letters on and off](images/ui/home_layouts.png)
+
+*(Pictures drawn on a PC by the firmware's UI code, `make -C tests/host test-ui`.)*
+
 - **Settle gate:** Session `MIN`/`MAX` wait `>= 3` INA226 samples and `>= max(300, 3 * conv_ms)` ms after boot or `AVG`/`CTIMe` change so rail transients do not latch.
-- **Lower telemetry rows (`2×` `10×14 px` digits in both layouts):**
+- **Lower telemetry rows (`2×` `10×14 px` digits, `HERO` and `MINMAX` only):**
   - Accumulated charge & energy (`Ah` left, `Wh` right)
   - Continuous session timer (`HhMMmSS`, e.g. `0h05m09`, `26h03m04`, no leading zero on hours, runs regardless of load) + right-aligned barometric pressure (`HPA`, or `--HPA` if absent)
   - USB data lines & NTC temperature (`D+x.xx D-x.xx xx.xC`, `--C` on open/short thermistor)
@@ -55,7 +62,7 @@ Tapping any tile briefly flashes **that tile inverted** (accent background, dark
 | **`MIC`** (`DB GAIN ZONES`) | Cyan | `MIC` level & zone graph |
 | **`SPECTRUM`** (`FFT WATERFALL`) | Coral | `SPEC` 64-band FFT + thermal waterfall |
 | **`BARO`** (`HPA ALT QNH`) | Light blue | `BARO` pressure & altimeter |
-| **`SETTINGS`** (`ROT AVG ZERO`) | Pink | `SETTINGS` screen |
+| **`SETTINGS`** (`THEME ROT AVG`) | Pink | `SETTINGS` screen |
 
 - **Footer:** `HOME` | `ABOUT` | `NEXT`
 
@@ -152,11 +159,28 @@ Tapping any tile briefly flashes **that tile inverted** (accent background, dark
 ```
 All changes write through the same validated path as SCPI and emit `CFG_*` audit events (`v2=1`).
 
+### `CFG_DISP` — Colour Theme, Font & `HOME` Style (`SETTINGS` → `DISPLAY`)
+
+![SETTINGS page and the DISPLAY page behind it](images/ui/display_settings.png)
+
+- **`COLOR THEME`:** `[-]` / `[+]` steps through `CLASSIC` (default), `DARK`, `LIGHT`, `AMBER`, `GREEN`, and `VIOLET`. The bottom row shows the `V` / `A` / `W` colours of the theme. Alerts stay red in every theme; the `SPEC` waterfall keeps its own colours.
+- **`FONT`:** tap to switch between `PIXEL` (default, the original font) and `SMOOTH` (anti-aliased). Both use the same character positions.
+- **`HOME LAYOUT`:** tap to step through `HERO` (default), `MINMAX`, and `BIG`.
+- **`HOME UNITS`:** tap to show (default) or hide the `V` / `A` / `W` letters on `HOME`.
+- All four choices are saved to `/cfg/ui.bin` about one second after the last change and survive `*RST` and power cycles. SCPI: `DISPlay:THEMe`, `DISPlay:FONT`, `DISPlay:HOME`, `DISPlay:UNITs`.
+- **Footer:** `SET` | `MENU` | `HOME`.
+
+![HOME in all six colour themes](images/ui/themes.png)
+
+![PIXEL and SMOOTH font compared](images/ui/fonts.png)
+
+*(Pictures drawn on a PC by the firmware's UI code.)*
+
 ### `SETTINGS` & `ABOUT`
 ```text
 ┌──────────────────────────┐    ┌──────────────────────────┐
 │ SETTINGS        BLE:RDY  │    │ ABOUT           BLE:RDY  │
-│ [ ROTATION: AUTO / deg ] │    │ FW: 0.5.3-scpi           │
+│ [ ROTATION ][ DISPLAY  ] │    │ FW: 0.5.3-scpi           │
 │ [ INA226 AVG: 4        ] │    │ ATORCH T3 OPEN FIRMWARE  │
 │ [ ZERO I  ][ REVERSE   ] │    │ LICENSE: AGPL-3.0-OR-LAT │
 │ [ RESET STATS (AH/WH)  ] │    │ BAROMETER / ROT / UPTIME │
@@ -166,7 +190,8 @@ All changes write through the same validated path as SCPI and emit `CFG_*` audit
 ```
 - `ABOUT` displays firmware version (`0.5.3-scpi`), license (`AGPL-3.0-OR-LATER`), detected barometer, active rotation mode, uptime, and the canonical source repository URL (`GITHUB.COM/KSSTECH/ATE-ATORCH-T3-OPEN`, also queryable via `SYSTem:INFo:URL?`) alongside `OPEN-ATORCH-T3 INSPIRED`.
 - `SETTINGS` uses a 5-card vertical layout (`y = 22..216`):
-  - `ROTATION` (`y = 22..60`): cycles `AUTO → 0 → 90 → 180 → 270`.
+  - `ROTATION` (left half of the first row): cycles `AUTO → 0 → 90 → 180 → 270`.
+  - `DISPLAY` (right half of the first row): opens `CFG_DISP` (colour theme, font, `HOME` layout and units).
   - `INA226 AVG` (`y = 60..98`): cycles `1 → 4 → 16 → 64 → 128`.
   - `ZERO I` (left half of the third card): captures shunt zero offset (`SENSe:CURRent:ZERO`).
   - `REVERSE` (right half of the third card): cycles the current direction through `AUTO`, `FIXED: ON`, and `FIXED: OFF`, and saves it on the device (`SENSe:CURRent:REVerse`). `AUTO` (default) detects the board type and shows the direction it chose. `AUTO: UNKNOWN` and the popup `BOARD NOT DETECTED` mean that the barometer didn't answer and the normal direction is used, which may be wrong. If saving fails, the direction does not change and `REVERSE NOT SAVED` appears. Use a `FIXED` setting only if Bottom → Top flow still shows a minus sign and an amber arrow. On boards that need `ON`, self-draw appears on Bottom-port supply instead of Top.
