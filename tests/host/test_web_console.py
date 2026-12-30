@@ -294,6 +294,25 @@ class TestWsBridge(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_vendor_graphing_parity(self):
+        vendor_dir = REPO_ROOT / "vendor" / "graphing"
+        files = ["graph_cascade.h", "graph_cascade.c", "graph_view.h", "graph_view.c"]
+        for name in files:
+            vp = vendor_dir / name
+            self.assertTrue(vp.is_file(), f"missing vendored {name}")
+            self.assertGreater(vp.stat().st_size, 0)
+        self.assertTrue((vendor_dir / "NOTICE.md").is_file())
+
+        upstream_root = REPO_ROOT.parent.parent / "z-comp" / "graphing"
+        if upstream_root.is_dir():
+            for name in files:
+                sub = "include" if name.endswith(".h") else "src"
+                up = upstream_root / sub / name
+                self.assertTrue(up.is_file(), f"missing upstream {up}")
+                v_sha = hashlib.sha256((vendor_dir / name).read_bytes()).hexdigest()
+                u_sha = hashlib.sha256(up.read_bytes()).hexdigest()
+                self.assertEqual(v_sha, u_sha, f"SHA-256 mismatch for {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

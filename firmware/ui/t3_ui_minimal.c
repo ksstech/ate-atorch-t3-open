@@ -27,6 +27,8 @@
 #include "t3_popup.h"
 #include "t3_help.h"
 #include "t3_mem_diag.h"
+#include "graph_cascade.h"
+#include "graph_view.h"
 
 #include "dbi.h"
 extern unsigned long jiffies_msec(void);
@@ -288,18 +290,31 @@ static uint8_t            s_need_full_clear = 1;
 static uint8_t            s_need_redraw     = 0;
 static t3_ui_cache_t      s_ui_cache;
 
-/* Graph time window: 5s, 15s (default), 60s, 300s */
-static const uint16_t     s_twin_opts[4] = { 5U, 15U, 60U, 300U };
-static volatile uint8_t   s_twin_idx     = 1U; /* 15s */
+/* Phase G4 graph time window: 1s, 6s, 12s, 30s (default), 60s, 240s (4m) */
+#define T3_TWIN_COUNT 6U
+static const uint16_t     s_twin_opts[T3_TWIN_COUNT] = { 1U, 6U, 12U, 30U, 60U, 240U };
+static volatile uint8_t   s_twin_idx                 = 3U; /* 30 s default */
+
+/* Zero-copy HOLD & touch cursor state (graph pages VI/VP/IP/USB/VIB/MIC) */
+static volatile uint8_t   s_graph_hold           = 0U; /* 1 = frozen cache */
+static volatile uint16_t  s_graph_cursor_col     = T3_GRAPH_COLS / 2U;
+static volatile uint8_t   s_graph_cache_valid    = 0U;
+static volatile uint8_t   s_graph_hold_reset_req = 0U;
 
 /* Working scratch buffers (owned exclusively by t3_ui task; page-local & mutually exclusive):
- *   - hist:   graph pages (VI/VP/IP/USB/VIB/MIC), populated freshly each render
+ *   - graph:  history graph pages (VI/VP/IP/USB/VIB/MIC), zero-copy HOLD column cache
  *   - ripple: PAGE_GRAPH_RIPP only, populated freshly each render
- *   - spec:   PAGE_SPEC only, explicitly zeroed on every entry in set_page(PAGE_SPEC) */
+ *   - spec:   PAGE_SPEC only, explicitly zeroed on every entry in set_page(PAGE_SPEC)
+ *   - help:   PAGE_HELP_TOPIC only (3,748 B — sets union size; graph fits inside with 0 B extra) */
 #define SPEC_WF_ROWS 45U
 #define SPEC_WF_BINS T3_FFT_BINS_DISPLAY /* 64 */
 typedef union {
-    t3_hist_snapshot_t hist;
+    struct {
+        graph_val_cache_t cache;
+        uint16_t          vmin[3U * T3_GRAPH_COLS]; /* 1,440 B */
+        uint16_t          vmax[3U * T3_GRAPH_COLS]; /* 1,440 B */
+        uint8_t           valid[T3_GRAPH_COLS];     /*   240 B */
+    } graph;
     uint16_t           ripple[256];
     struct {
         uint8_t         wf_ring[SPEC_WF_ROWS][SPEC_WF_BINS]; /* 2,880 B */
@@ -313,11 +328,14 @@ typedef union {
     } help;
 } t3_ui_scratch_t;
 
+_Static_assert(sizeof(((t3_ui_scratch_t *)0)->graph) <= sizeof(((t3_ui_scratch_t *)0)->help),
+               "graph cache must fit inside s_ui_scratch.help");
+
 static uint8_t s_help_topic_idx = 0U;
 static uint8_t s_help_scroll    = 0U;
 
 static t3_ui_scratch_t s_ui_scratch;
-#define s_ui_hist   (s_ui_scratch.hist)
+#define s_ui_graph  (s_ui_scratch.graph)
 #define s_ui_ripple (s_ui_scratch.ripple)
 #define s_wf_ring   (s_ui_scratch.spec.wf_ring)
 #define s_spec_peak (s_ui_scratch.spec.peak)
@@ -845,7 +863,7 @@ static void draw_footer(const char *l, const char *m, const char *r)
 
 /* --- Page: HOME (Live Meter — selectable HERO 4x4 6-char & MINMAX 2x3 5-char layouts) --- */
 
-static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int full_chrome)
+static __attribute__((noinline)) void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int full_chrome)
 {
     t3_stack_mark_sp(T3_TASK_UI);
     u16 bg_main = rgb565(0, 0, 0);
@@ -976,23 +994,71 @@ static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
     }
 }
 
-/* --- Maximized 240x160 Live Graph Renderer (Option A: Embedded Y-Axis Pills) --- */
+/* --- Maximized 240x160 Cascade Envelope Graph Renderer (N=240, 0 B ycol stack) --- */
 
-/* 64-bit overflow-free graph Y mapper (delegates to pure-C99 t3_graph_map_val_to_y). */
-static inline int map_val_to_y(int32_t val, int32_t mn, int32_t mx, int plot_top, int plot_h)
+static inline int is_graph_hist_page(ui_page_t p)
 {
-    return t3_graph_map_val_to_y(val, mn, mx, plot_top, plot_h);
+    return (p == PAGE_GRAPH_VI || p == PAGE_GRAPH_VP || p == PAGE_GRAPH_IP ||
+            p == PAGE_GRAPH_USB || p == PAGE_GRAPH_VIB || p == PAGE_GRAPH_MIC) ? 1 : 0;
+}
+
+static void fmt_twin_short(uint16_t win_s, char *buf, size_t cap)
+{
+    if (win_s == 240U) snprintf(buf, cap, "4M");
+    else               snprintf(buf, cap, "%uS", (unsigned)win_s);
+}
+
+static void fmt_cursor_age(uint32_t age_ms, char *buf, size_t cap)
+{
+    if (age_ms == 0U) {
+        snprintf(buf, cap, "NOW");
+    } else if (age_ms < 1000U) {
+        snprintf(buf, cap, "-%luMS", (unsigned long)age_ms);
+    } else if (age_ms < 60000U) {
+        uint32_t d10 = (age_ms + 50U) / 100U;
+        snprintf(buf, cap, "-%lu.%luS", (unsigned long)(d10 / 10U), (unsigned long)(d10 % 10U));
+    } else {
+        uint32_t s = (age_ms + 500U) / 1000U;
+        snprintf(buf, cap, "-%luM%02luS", (unsigned long)(s / 60U), (unsigned long)(s % 60U));
+    }
+}
+
+static uint32_t graph_cursor_age_ms(const graph_val_cache_t *cache, uint16_t cx)
+{
+    if (!cache || cache->u16Cols < 2U) return 0U;
+    if (cx >= cache->u16Cols) cx = (uint16_t)(cache->u16Cols - 1U);
+    uint32_t from_right = (uint32_t)((cache->u16Cols - 1U) - cx);
+    return (from_right * cache->u32Win_ms) / (uint32_t)(cache->u16Cols - 1U);
+}
+
+static void graph_cache_prepare_and_query(t3_graph_grp_t grp, uint32_t win_ms,
+                                          const uint8_t *ch_list, uint8_t num_ch)
+{
+    graph_val_cache_t *c = &s_ui_graph.cache;
+    if (s_graph_hold && s_graph_cache_valid) {
+        c->u8Held       = 1U;
+        c->u16CursorCol = (s_graph_cursor_col < T3_GRAPH_COLS) ? s_graph_cursor_col : (T3_GRAPH_COLS - 1U);
+        return;
+    }
+    c->u16Cols      = T3_GRAPH_COLS;
+    c->u8Held       = 0U;
+    c->u16CursorCol = s_graph_cursor_col;
+    c->pu16Min      = s_ui_graph.vmin;
+    c->pu16Max      = s_ui_graph.vmax;
+    c->pu8ValidMask = s_ui_graph.valid;
+    t3_sampler_query_graph(grp, win_ms, ch_list, num_ch, c);
+    s_graph_cache_valid = 1U;
+    if (s_graph_hold) {
+        vGraphValCacheSetHold(c, true);
+    }
 }
 
 typedef struct {
-    const int32_t *data32;
-    const int16_t *data16;
-    const uint16_t *data_u16;
-    uint16_t count;
-    int32_t  min_v;
-    int32_t  max_v;
-    u16      color;
-} graph_trace_t;
+    uint8_t slot;
+    int32_t lo;
+    int32_t hi;
+    u16     color;
+} cascade_trace_t;
 
 typedef struct {
     const char *left_hi;
@@ -1002,14 +1068,6 @@ typedef struct {
     const char *right_lo;
     u16         right_col;
 } graph_axes_t;
-
-static int32_t trace_at(const graph_trace_t *t, uint16_t idx)
-{
-    if (t->data32)   return t->data32[idx];
-    if (t->data16)   return (int32_t)t->data16[idx];
-    if (t->data_u16) return (int32_t)t->data_u16[idx];
-    return 0;
-}
 
 static void draw_pill_in_strip(int x, int gy, int sy, int sh, const char *txt, u16 fg)
 {
@@ -1023,44 +1081,131 @@ static void draw_pill_in_strip(int x, int gy, int sy, int sh, const char *txt, u
 
 typedef struct {
     int32_t val;
-    int32_t min_v;
-    int32_t max_v;
+    int32_t lo;
+    int32_t hi;
     u16     color;
 } graph_hline_t;
 
-static void draw_graph_canvas_ex(const graph_trace_t *traces, int n_traces,
-                                 const graph_axes_t *axes,
-                                 const graph_hline_t *hlines, int n_hlines)
+/* Precomputed fixed-point Y-mapper (0 divisions, 0 64-bit ops inside 7-strip loop). */
+typedef struct {
+    int32_t  lo;
+    uint32_t den;
+    uint32_t mul_q16;
+    uint8_t  rshift;
+} fast_ymap_t;
+
+static void fast_ymap_init(fast_ymap_t *m, int32_t lo, int32_t hi, int plot_h)
+{
+    m->lo = lo;
+    int64_t den64 = (int64_t)hi - (int64_t)lo;
+    if (den64 <= 0LL) {
+        m->den     = 0U;
+        m->mul_q16 = 0U;
+        m->rshift  = 0U;
+        return;
+    }
+    uint8_t sh = 0U;
+    uint64_t d = (uint64_t)den64;
+    while (d > 0x0000FFFFULL) {
+        d >>= 1U;
+        sh++;
+    }
+    m->den     = (uint32_t)d;
+    m->rshift  = sh;
+    uint32_t range = (plot_h > 4) ? (uint32_t)(plot_h - 4) : 1U;
+    m->mul_q16 = (m->den > 0U) ? ((range << 16U) / m->den) : 0U;
+}
+
+static inline int fast_ymap_eval(const fast_ymap_t *m, int32_t val, int plot_top, int plot_h)
+{
+    if (m->den == 0U) return plot_top + plot_h / 2;
+    if (val <= m->lo) return plot_top + plot_h - 2;
+    uint32_t d = ((uint32_t)val - (uint32_t)m->lo) >> m->rshift;
+    if (d >= m->den) return plot_top + 1;
+    uint32_t off = (d * m->mul_q16) >> 16U;
+    int y = (plot_top + plot_h - 2) - (int)off;
+    if (y < plot_top + 1)          y = plot_top + 1;
+    if (y > plot_top + plot_h - 2) y = plot_top + plot_h - 2;
+    return y;
+}
+
+/* Full-width N=240 envelope renderer with 0 B per-column stack arrays & 0 inner divisions. */
+static __attribute__((noinline)) void draw_graph_cascade_ex(
+    const graph_val_cache_t *cache,
+    const cascade_trace_t *traces, int n_traces,
+    const graph_axes_t *axes,
+    const graph_hline_t *hlines, int n_hlines,
+    uint16_t win_s, int cursor_col)
 {
     t3_stack_mark_sp(T3_TASK_UI);
-    /* Full-width 240 x 160 plot area: y = 22..181 (66.7% of display height!) */
     const int PLOT_TOP = 22;
     const int PLOT_H   = 160;
     const int PLOT_BOT = PLOT_TOP + PLOT_H - 1;
     const u16 BG       = rgb565(4, 8, 14);
     const u16 GRID     = rgb565(22, 34, 50);
     const u16 BORDER   = rgb565(46, 68, 96);
+    const u16 CUR_COL  = rgb565(255, 220, 120);
+    const u16 DOT_WHT  = rgb565(255, 255, 255);
 
-    /* Hoist hline and per-column trace y-positions out of the 7-strip loop (32-bit math) */
+    /* Round grid divisions: 4 divs (60 px) for 1s/240s; 6 divs (40 px) for 6/12/30/60s */
+    const int grid_dx = (win_s == 1U || win_s == 240U) ? 60 : 40;
+
     int hl_y[4];
     int nhl = (n_hlines > 4) ? 4 : n_hlines;
     for (int hi = 0; hi < nhl; hi++) {
-        hl_y[hi] = map_val_to_y(hlines[hi].val, hlines[hi].min_v, hlines[hi].max_v, PLOT_TOP, PLOT_H);
+        hl_y[hi] = (int)i16GraphMapY(hlines[hi].val, hlines[hi].lo, hlines[hi].hi,
+                                     (int16_t)PLOT_TOP, (int16_t)PLOT_H);
     }
-    uint8_t ycol[3][DISP_W - 4];
-    memset(ycol, T3_GRAPH_YCOL_INVALID, sizeof(ycol));
+
     int ntr = (n_traces > 3) ? 3 : n_traces;
+    fast_ymap_t ymap[3];
     for (int ti = 0; ti < ntr; ti++) {
-        const graph_trace_t *tr = &traces[ti];
-        if (tr->count < 2) continue;
-        int n = (int)tr->count;
-        for (int x = 2; x < DISP_W - 2; x++) {
-            int idx = ((x - 2) * (n - 1)) / (DISP_W - 5);
-            if (tr->data16 && tr->data16[idx] == T3_HIST_TEMP_INVALID) {
-                ycol[ti][x - 2] = T3_GRAPH_YCOL_INVALID;
-            } else {
-                ycol[ti][x - 2] = (uint8_t)map_val_to_y(trace_at(tr, (uint16_t)idx),
-                                                        tr->min_v, tr->max_v, PLOT_TOP, PLOT_H);
+        fast_ymap_init(&ymap[ti], traces[ti].lo, traces[ti].hi, PLOT_H);
+    }
+
+    /* Hoist column [y0..y1] precompute ONCE out of the 7-strip loop (1,440 B stack; UI stays >30% free). */
+    uint8_t y0_col[3][DISP_W];
+    uint8_t y1_col[3][DISP_W];
+    memset(y0_col, graphYCOL_INVALID, sizeof(y0_col));
+    if (cache) {
+        for (int ti = 0; ti < ntr; ti++) {
+            const cascade_trace_t *tr = &traces[ti];
+            const fast_ymap_t     *ym = &ymap[ti];
+            uint8_t *p0 = y0_col[ti];
+            uint8_t *p1 = y1_col[ti];
+            int prev_valid = 0;
+            int prev_y0 = 0, prev_y1 = 0;
+            for (int x = 0; x < DISP_W; x++) {
+                int32_t mn = 0, mx = 0;
+                if (!bGraphValCacheGetCol(cache, (uint16_t)x, tr->slot, &mn, &mx)) {
+                    prev_valid = 0;
+                    continue;
+                }
+                int orig_y0 = fast_ymap_eval(ym, mx, PLOT_TOP, PLOT_H);
+                int orig_y1 = (mn == mx) ? orig_y0 : fast_ymap_eval(ym, mn, PLOT_TOP, PLOT_H);
+                if (orig_y0 > orig_y1) {
+                    int tmp = orig_y0; orig_y0 = orig_y1; orig_y1 = tmp;
+                }
+                int y0 = orig_y0;
+                int y1 = orig_y1;
+                if (prev_valid) {
+                    if (prev_y1 < y0) y0 = prev_y1;
+                    if (prev_y0 > y1) y1 = prev_y0;
+                }
+                prev_y0    = orig_y0;
+                prev_y1    = orig_y1;
+                prev_valid = 1;
+                p0[x] = (uint8_t)y0;
+                p1[x] = (uint8_t)y1;
+            }
+        }
+    }
+
+    int cur_y[3] = { -1, -1, -1 };
+    if (cursor_col >= 0 && cursor_col < DISP_W && cache) {
+        for (int ti = 0; ti < ntr; ti++) {
+            if (y0_col[ti][cursor_col] != graphYCOL_INVALID) {
+                cur_y[ti] = ((int)y0_col[ti][cursor_col] + (int)y1_col[ti][cursor_col]) / 2;
             }
         }
     }
@@ -1070,35 +1215,32 @@ static void draw_graph_canvas_ex(const graph_trace_t *traces, int n_traces,
         if (sy + sh > PLOT_TOP + PLOT_H) sh = (PLOT_TOP + PLOT_H) - sy;
         strip_clear(BG, sh);
 
-        /* Dotted 4x5 oscilloscope grid */
+        /* Top/bottom border + dotted round-division oscilloscope grid */
         for (int ly = 0; ly < sh; ly++) {
             int gy = sy + ly;
             if (gy == PLOT_TOP || gy == PLOT_BOT) {
                 for (int x = 0; x < DISP_W; x++) strip_px(x, ly, sh, BORDER);
                 continue;
             }
-            strip_px(0, ly, sh, BORDER);
-            strip_px(DISP_W - 1, ly, sh, BORDER);
-
             int rel_y = gy - PLOT_TOP;
             if (rel_y == 40 || rel_y == 80 || rel_y == 120) {
-                for (int x = 2; x < DISP_W - 2; x += 4) {
+                for (int x = 0; x < DISP_W; x += 4) {
                     strip_px(x, ly, sh, GRID);
                 }
             }
             if ((rel_y & 3) == 0) {
-                for (int x = 48; x < DISP_W - 1; x += 48) {
+                for (int x = grid_dx; x < DISP_W; x += grid_dx) {
                     strip_px(x, ly, sh, GRID);
                 }
             }
         }
 
-        /* Optional dashed horizontal threshold lines (e.g. VIB THR, MIC LOW / HIGH) */
+        /* Optional dashed horizontal threshold lines */
         for (int hi = 0; hi < nhl; hi++) {
             int hy = hl_y[hi];
             if (hy >= sy && hy < sy + sh) {
                 int ly = hy - sy;
-                for (int x = 2; x < DISP_W - 2; x++) {
+                for (int x = 0; x < DISP_W; x++) {
                     if ((x & 7) < 5) {
                         strip_px(x, ly, sh, hlines[hi].color);
                     }
@@ -1106,60 +1248,84 @@ static void draw_graph_canvas_ex(const graph_trace_t *traces, int n_traces,
             }
         }
 
-        /* Plot each trace with connected 2 px vertical segments (precomputed ycol) */
-        for (int ti = 0; ti < ntr; ti++) {
-            const graph_trace_t *tr = &traces[ti];
-            if (tr->count < 2) continue;
-
-            int prev_y = -1;
-            const uint8_t *yc = ycol[ti];
-            for (int x = 2; x < DISP_W - 2; x++) {
-                uint8_t raw_y = yc[x - 2];
-                if (raw_y == T3_GRAPH_YCOL_INVALID) {
-                    prev_y = -1;
-                    continue;
-                }
-                int y = (int)raw_y;
-                int y0 = (prev_y < 0) ? y : ((prev_y < y) ? prev_y : y);
-                int y1 = (prev_y < 0) ? y : ((prev_y > y) ? prev_y : y);
-                prev_y = y;
-
-                if (ntr >= 2 && y0 == y1) {
-                    uint8_t col_ys[3] = {
-                        ycol[0][x - 2],
-                        (ntr > 1) ? ycol[1][x - 2] : T3_GRAPH_YCOL_INVALID,
-                        (ntr > 2) ? ycol[2][x - 2] : T3_GRAPH_YCOL_INVALID,
-                    };
-                    if (!t3_graph_dash_visible(col_ys, ntr, ti, x)) {
-                        continue;
-                    }
-                }
-
-                if (y1 == y0 && y1 + 1 < PLOT_BOT) y1++;
-                if (y1 < sy || y0 >= sy + sh) continue;
-                int c0 = (y0 < sy) ? sy : y0;
-                int c1 = (y1 >= sy + sh) ? (sy + sh - 1) : y1;
-                for (int py = c0; py <= c1; py++) {
-                    strip_px(x, py - sy, sh, tr->color);
+        /* HOLD vertical cursor guide line behind traces */
+        if (cursor_col >= 0 && cursor_col < DISP_W) {
+            for (int ly = 0; ly < sh; ly++) {
+                int gy = sy + ly;
+                if (gy > PLOT_TOP && gy < PLOT_BOT && ((gy & 3) < 2)) {
+                    strip_px(cursor_col, ly, sh, CUR_COL);
                 }
             }
         }
 
-        /* Option A: Embedded colour-coded Left / Right Y-axis range pills */
+        /* Plot each trace from precomputed y0_col/y1_col (0 divisions, 0 cross-TU calls) */
+        if (cache) {
+            for (int ti = 0; ti < ntr; ti++) {
+                const uint8_t *p0 = y0_col[ti];
+                const uint8_t *p1 = y1_col[ti];
+                u16 col = traces[ti].color;
+                for (int x = 0; x < DISP_W; x++) {
+                    uint8_t r0 = p0[x];
+                    if (r0 == graphYCOL_INVALID) continue;
+                    int y0 = (int)r0;
+                    int y1 = (int)p1[x];
+                    int flat = (y0 == y1) ? 1 : 0;
+                    if (flat && y1 + 1 < PLOT_BOT) y1++;
+                    if (y1 < sy || y0 >= sy + sh) continue;
+
+                    if (ntr >= 2 && flat) {
+                        uint8_t col_ys[3] = {
+                            y0_col[0][x],
+                            (ntr > 1) ? y0_col[1][x] : graphYCOL_INVALID,
+                            (ntr > 2) ? y0_col[2][x] : graphYCOL_INVALID,
+                        };
+                        if (!bGraphDashVisible(col_ys, (uint8_t)ntr, (uint8_t)ti, (int16_t)x)) {
+                            continue;
+                        }
+                    }
+
+                    int c0 = (y0 < sy) ? sy : y0;
+                    int c1 = (y1 >= sy + sh) ? (sy + sh - 1) : y1;
+                    for (int py = c0; py <= c1; py++) {
+                        strip_px(x, py - sy, sh, col);
+                    }
+                }
+            }
+        }
+
+        /* HOLD 3x3 cursor intersection markers */
+        if (cursor_col >= 0 && cursor_col < DISP_W) {
+            for (int ti = 0; ti < ntr; ti++) {
+                int cy = cur_y[ti];
+                if (cy < 0) continue;
+                for (int dy = -2; dy <= 2; dy++) {
+                    int py = cy + dy;
+                    if (py < sy || py >= sy + sh || py <= PLOT_TOP || py >= PLOT_BOT) continue;
+                    for (int dx = -2; dx <= 2; dx++) {
+                        int px = cursor_col + dx;
+                        if (px < 0 || px >= DISP_W) continue;
+                        u16 mc = (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) ? DOT_WHT : traces[ti].color;
+                        strip_px(px, py - sy, sh, mc);
+                    }
+                }
+            }
+        }
+
+        /* Embedded colour-coded Left / Right Y-axis range pills */
         if (axes) {
             if (axes->left_hi) {
-                draw_pill_in_strip(3, PLOT_TOP + 2, sy, sh, axes->left_hi, axes->left_col);
+                draw_pill_in_strip(2, PLOT_TOP + 2, sy, sh, axes->left_hi, axes->left_col);
             }
             if (axes->left_lo) {
-                draw_pill_in_strip(3, PLOT_BOT - 13, sy, sh, axes->left_lo, axes->left_col);
+                draw_pill_in_strip(2, PLOT_BOT - 13, sy, sh, axes->left_lo, axes->left_col);
             }
             if (axes->right_hi) {
                 int w = (int)strlen(axes->right_hi) * 8 + 4;
-                draw_pill_in_strip(DISP_W - 3 - w, PLOT_TOP + 2, sy, sh, axes->right_hi, axes->right_col);
+                draw_pill_in_strip(DISP_W - 2 - w, PLOT_TOP + 2, sy, sh, axes->right_hi, axes->right_col);
             }
             if (axes->right_lo) {
                 int w = (int)strlen(axes->right_lo) * 8 + 4;
-                draw_pill_in_strip(DISP_W - 3 - w, PLOT_BOT - 13, sy, sh, axes->right_lo, axes->right_col);
+                draw_pill_in_strip(DISP_W - 2 - w, PLOT_BOT - 13, sy, sh, axes->right_lo, axes->right_col);
             }
         }
 
@@ -1167,200 +1333,345 @@ static void draw_graph_canvas_ex(const graph_trace_t *traces, int n_traces,
     }
 }
 
-static void draw_graph_canvas(const graph_trace_t *traces, int n_traces,
-                              const graph_axes_t *axes)
+/* Lightweight single-trace ripple canvas (0 B ycol stack). */
+static __attribute__((noinline)) void draw_ripple_canvas(
+    const uint16_t *wave, uint16_t count, int32_t lo, int32_t hi,
+    u16 color, const graph_axes_t *axes)
 {
-    draw_graph_canvas_ex(traces, n_traces, axes, NULL, 0);
+    t3_stack_mark_sp(T3_TASK_UI);
+    const int PLOT_TOP = 22;
+    const int PLOT_H   = 160;
+    const int PLOT_BOT = PLOT_TOP + PLOT_H - 1;
+    const u16 BG       = rgb565(4, 8, 14);
+    const u16 GRID     = rgb565(22, 34, 50);
+    const u16 BORDER   = rgb565(46, 68, 96);
+
+    for (int sy = PLOT_TOP; sy < PLOT_TOP + PLOT_H; sy += STRIP_H) {
+        int sh = STRIP_H;
+        if (sy + sh > PLOT_TOP + PLOT_H) sh = (PLOT_TOP + PLOT_H) - sy;
+        strip_clear(BG, sh);
+
+        for (int ly = 0; ly < sh; ly++) {
+            int gy = sy + ly;
+            if (gy == PLOT_TOP || gy == PLOT_BOT) {
+                for (int x = 0; x < DISP_W; x++) strip_px(x, ly, sh, BORDER);
+                continue;
+            }
+            int rel_y = gy - PLOT_TOP;
+            if (rel_y == 40 || rel_y == 80 || rel_y == 120) {
+                for (int x = 0; x < DISP_W; x += 4) strip_px(x, ly, sh, GRID);
+            }
+            if ((rel_y & 3) == 0) {
+                for (int x = 40; x < DISP_W; x += 40) strip_px(x, ly, sh, GRID);
+            }
+        }
+
+        if (wave && count >= 2U) {
+            int prev_y = -1;
+            for (int x = 0; x < DISP_W; x++) {
+                uint16_t idx = (uint16_t)(((uint32_t)x * (uint32_t)(count - 1U)) / (uint32_t)(DISP_W - 1));
+                int y = (int)i16GraphMapY((int32_t)wave[idx], lo, hi,
+                                          (int16_t)PLOT_TOP, (int16_t)PLOT_H);
+                int y0 = (prev_y < 0) ? y : ((prev_y < y) ? prev_y : y);
+                int y1 = (prev_y < 0) ? y : ((prev_y > y) ? prev_y : y);
+                prev_y = y;
+                if (y1 == y0 && y1 + 1 < PLOT_BOT) y1++;
+                if (y1 < sy || y0 >= sy + sh) continue;
+                int c0 = (y0 < sy) ? sy : y0;
+                int c1 = (y1 >= sy + sh) ? (sy + sh - 1) : y1;
+                for (int py = c0; py <= c1; py++) {
+                    strip_px(x, py - sy, sh, color);
+                }
+            }
+        }
+
+        if (axes) {
+            if (axes->left_hi) draw_pill_in_strip(2, PLOT_TOP + 2, sy, sh, axes->left_hi, axes->left_col);
+            if (axes->left_lo) draw_pill_in_strip(2, PLOT_BOT - 13, sy, sh, axes->left_lo, axes->left_col);
+        }
+
+        flush_strip(sy, sh);
+    }
 }
 
 static inline void fmt_milli2(char *dst, size_t cap, int32_t m) { t3_fmt_milli2(dst, cap, m); }
 static inline void fmt_deci1(char *dst, size_t cap, int32_t d)  { t3_fmt_deci1(dst, cap, d); }
 
-/* 36 px (2 x 18 px) centered statistics panel with Left '<' and Right '>' time-window buttons */
+/* 36 px (2 x 18 px) centered statistics panel with widened 22 px Left '<' and Right '>' buttons.
+ * In LIVE mode: '<'/'>' step time window, center tap enters HOLD.
+ * In HOLD mode: amber '<'/'>' step cursor +/-4 cols, center tap resumes LIVE. */
+static void draw_stat_twin_strip(int y, int h, int is_top_row, const char *txt, u16 fg,
+                                 int has_swatch, u16 swatch_col)
+{
+    uint8_t held = s_graph_hold ? 1U : 0U;
+    u16 bg_stat = held ? rgb565(22, 18, 10) : rgb565(10, 16, 26);
+    u16 bg_btn  = held ? rgb565(36, 28, 12) : rgb565(18, 30, 48);
+    u16 div_col = held ? rgb565(120, 90, 28) : rgb565(42, 64, 92);
+    u16 chev_c  = held ? rgb565(255, 190, 48) : rgb565(160, 215, 255);
+
+    strip_clear(bg_stat, h);
+    strip_fill_rect(0, 0, 22, h, h, bg_btn);
+    strip_fill_rect(22, 0, 1, h, h, div_col);
+    strip_fill_rect(217, 0, 1, h, h, div_col);
+    strip_fill_rect(218, 0, 22, h, h, bg_btn);
+    if (is_top_row) {
+        strip_draw_str(6, 11, h, "<", chev_c, 2);
+        strip_draw_str(224, 11, h, ">", chev_c, 2);
+    } else {
+        strip_draw_str(6, -7, h, "<", chev_c, 2);
+        strip_draw_str(224, -7, h, ">", chev_c, 2);
+    }
+
+    int extra = has_swatch ? 5 : 0;
+    int total_w = extra + (int)strlen(txt) * 8;
+    int x0 = 23 + (194 - total_w) / 2;
+    if (x0 < 24) x0 = 24;
+    if (has_swatch) {
+        strip_fill_rect(x0, (h - 9) / 2, 3, 9, h, swatch_col);
+        x0 += 5;
+    }
+    strip_draw_str_med(x0, (h - 10) / 2, h, txt, fg);
+    flush_strip(y, h);
+}
+
 static void draw_stat_row2(int y, int h, int is_top_row, const char *lbl, u16 col,
                            const char *cur, const char *mn, const char *av, const char *mx)
 {
     char line[40];
-    u16 bg_stat = rgb565(10, 16, 26);
-    u16 bg_btn  = rgb565(18, 30, 48);
-    u16 div_col = rgb565(42, 64, 92);
-    u16 chev_c  = rgb565(160, 215, 255);
-
-    strip_clear(bg_stat, h);
-    strip_fill_rect(0, 0, 16, h, h, bg_btn);
-    strip_fill_rect(16, 0, 1, h, h, div_col);
-    strip_fill_rect(223, 0, 1, h, h, div_col);
-    strip_fill_rect(224, 0, 16, h, h, bg_btn);
-    /* Draw '<' / '>' centered vertically across the 2 rows (y=182..217) */
-    if (is_top_row) {
-        strip_draw_str(3, 11, h, "<", chev_c, 2);
-        strip_draw_str(227, 11, h, ">", chev_c, 2);
-    } else {
-        strip_draw_str(3, -7, h, "<", chev_c, 2);
-        strip_draw_str(227, -7, h, ">", chev_c, 2);
-    }
-
     snprintf(line, sizeof(line), "%s:%s %s/%s/%s", lbl, cur, mn, av, mx);
-    int total_w = 5 + (int)strlen(line) * 8;
-    int x0 = 17 + (206 - total_w) / 2;
-    if (x0 < 18) x0 = 18;
-    strip_fill_rect(x0, (h - 9) / 2, 3, 9, h, col);
-    strip_draw_str_med(x0 + 5, (h - 10) / 2, h, line, col);
-    flush_strip(y, h);
+    draw_stat_twin_strip(y, h, is_top_row, line, col, 1, col);
+}
+
+static void draw_graph_top_bar(const char *title, const char *live_badge,
+                               uint16_t win_s, const t3_meas_snapshot_t *snap,
+                               const t3_ble_link_info_t *ble)
+{
+    if (s_graph_hold) {
+        char wbuf[8], hbadge[10];
+        fmt_twin_short(win_s, wbuf, sizeof(wbuf));
+        snprintf(hbadge, sizeof(hbadge), "H:%s", wbuf);
+        draw_top_bar_col(title, hbadge, rgb565(12, 18, 28), rgb565(255, 190, 48), snap, ble);
+    } else {
+        draw_top_bar_ext(title, live_badge, snap, ble);
+    }
 }
 
 /* Shared 2-trace Power Graph renderer: mode 0=V+I, 1=V+P, 2=I+P */
-static void render_graph_pair(int mode, const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
+static __attribute__((noinline)) void render_graph_pair(
+    int mode, const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
-    uint16_t win_s = s_twin_opts[s_twin_idx & 3U];
-    char badge[8];
-    snprintf(badge, sizeof(badge), "%3uS", (unsigned)win_s);
+    uint16_t win_s = s_twin_opts[s_twin_idx % T3_TWIN_COUNT];
+    uint8_t ch_list[2];
+    if (mode == 0)      { ch_list[0] = 0U; ch_list[1] = 1U; }
+    else if (mode == 1) { ch_list[0] = 0U; ch_list[1] = 2U; }
+    else                { ch_list[0] = 1U; ch_list[1] = 2U; }
 
-    uint16_t hmask = (mode == 0) ? (T3_HIST_CH_V | T3_HIST_CH_I)
-                   : ((mode == 1) ? (T3_HIST_CH_V | T3_HIST_CH_P)
-                                  : (T3_HIST_CH_I | T3_HIST_CH_P));
-    t3_sampler_get_history_masked(&s_ui_hist, win_s, hmask);
+    graph_cache_prepare_and_query(T3_GRAPH_GRP_PWR, (uint32_t)win_s * 1000U, ch_list, 2U);
+    const graph_val_cache_t *c = &s_ui_graph.cache;
+    uint16_t eff_win_s = (c->u32Win_ms >= 1000U) ? (uint16_t)(c->u32Win_ms / 1000U) : win_s;
 
     u16 c_v = rgb565(255, 190, 48);  /* Amber */
     u16 c_i = rgb565(46, 232, 255);  /* Cyan */
     u16 c_p = rgb565(56, 240, 120);  /* Emerald */
 
     const char *title = (mode == 0) ? "V+I" : ((mode == 1) ? "V+P" : "I+P");
-    draw_top_bar_ext(title, badge, snap, ble);
+    char badge[8];
+    fmt_twin_short(eff_win_s, badge, sizeof(badge));
+    draw_graph_top_bar(title, badge, eff_win_s, snap, ble);
 
-    const int32_t *d1, *d2;
-    const t3_stat_i32_t *s1, *s2;
     int32_t cur1, cur2;
     u16 col1, col2;
     const char *lbl1, *lbl2, *u1, *u2;
+    if (mode == 0) {
+        cur1 = snap->vbus_uv / 1000; col1 = c_v; lbl1 = "V"; u1 = "V";
+        cur2 = snap->ibus_ua / 1000; col2 = c_i; lbl2 = "I"; u2 = "A";
+    } else if (mode == 1) {
+        cur1 = snap->vbus_uv / 1000; col1 = c_v; lbl1 = "V"; u1 = "V";
+        cur2 = (int32_t)(snap->power_uw / 1000LL); col2 = c_p; lbl2 = "P"; u2 = "W";
+    } else {
+        cur1 = snap->ibus_ua / 1000; col1 = c_i; lbl1 = "I"; u1 = "A";
+        cur2 = (int32_t)(snap->power_uw / 1000LL); col2 = c_p; lbl2 = "P"; u2 = "W";
+    }
 
-    if (mode == 0) { /* V + I */
-        d1 = s_ui_hist.v_mv; s1 = &s_ui_hist.v_stat; cur1 = snap->vbus_uv / 1000; col1 = c_v; lbl1 = "V"; u1 = "V";
-        d2 = s_ui_hist.i_ma; s2 = &s_ui_hist.i_stat; cur2 = snap->ibus_ua / 1000; col2 = c_i; lbl2 = "I"; u2 = "A";
-    } else if (mode == 1) { /* V + P */
-        d1 = s_ui_hist.v_mv; s1 = &s_ui_hist.v_stat; cur1 = snap->vbus_uv / 1000; col1 = c_v; lbl1 = "V"; u1 = "V";
-        d2 = s_ui_hist.p_mw; s2 = &s_ui_hist.p_stat; cur2 = (int32_t)(snap->power_uw / 1000LL); col2 = c_p; lbl2 = "P"; u2 = "W";
-    } else { /* I + P */
-        d1 = s_ui_hist.i_ma; s1 = &s_ui_hist.i_stat; cur1 = snap->ibus_ua / 1000; col1 = c_i; lbl1 = "I"; u1 = "A";
-        d2 = s_ui_hist.p_mw; s2 = &s_ui_hist.p_stat; cur2 = (int32_t)(snap->power_uw / 1000LL); col2 = c_p; lbl2 = "P"; u2 = "W";
+    int32_t lo1 = 0, hi1 = 100, lo2 = 0, hi2 = 100;
+    if (c->u8WinValidMask & 0x01U) {
+        vGraphComputeRange(graphSCALE_PAD_AUTO, c->ai32WinMin[0], c->ai32WinMax[0], 10, &lo1, &hi1);
+    }
+    if (c->u8WinValidMask & 0x02U) {
+        vGraphComputeRange(graphSCALE_PAD_AUTO, c->ai32WinMin[1], c->ai32WinMax[1], 10, &lo2, &hi2);
     }
 
     char cur[10], mn[10], av[10], mx[10];
     char lhi[12], llo[12], rhi[12], rlo[12];
-    fmt_milli2(mx, sizeof(mx), s1->max); snprintf(lhi, sizeof(lhi), "%s%s", mx, u1);
-    fmt_milli2(mn, sizeof(mn), s1->min); snprintf(llo, sizeof(llo), "%s%s", mn, u1);
-    fmt_milli2(mx, sizeof(mx), s2->max); snprintf(rhi, sizeof(rhi), "%s%s", mx, u2);
-    fmt_milli2(mn, sizeof(mn), s2->min); snprintf(rlo, sizeof(rlo), "%s%s", mn, u2);
+    fmt_milli2(mx, sizeof(mx), (c->u8WinValidMask & 0x01U) ? c->ai32WinMax[0] : 0);
+    snprintf(lhi, sizeof(lhi), "%s%s", mx, u1);
+    fmt_milli2(mn, sizeof(mn), (c->u8WinValidMask & 0x01U) ? c->ai32WinMin[0] : 0);
+    snprintf(llo, sizeof(llo), "%s%s", mn, u1);
+    fmt_milli2(mx, sizeof(mx), (c->u8WinValidMask & 0x02U) ? c->ai32WinMax[1] : 0);
+    snprintf(rhi, sizeof(rhi), "%s%s", mx, u2);
+    fmt_milli2(mn, sizeof(mn), (c->u8WinValidMask & 0x02U) ? c->ai32WinMin[1] : 0);
+    snprintf(rlo, sizeof(rlo), "%s%s", mn, u2);
 
-    graph_trace_t tr[2] = {
-        { d1, NULL, NULL, s_ui_hist.count, s1->min, s1->max, col1 },
-        { d2, NULL, NULL, s_ui_hist.count, s2->min, s2->max, col2 },
+    cascade_trace_t tr[2] = {
+        { 0U, lo1, hi1, col1 },
+        { 1U, lo2, hi2, col2 },
     };
     graph_axes_t axes = { lhi, llo, col1, rhi, rlo, col2 };
-    draw_graph_canvas(tr, 2, &axes);
+    int cur_col = s_graph_hold ? (int)c->u16CursorCol : -1;
+    draw_graph_cascade_ex(c, tr, 2, &axes, NULL, 0, eff_win_s, cur_col);
 
-    fmt_milli2(cur, sizeof(cur), cur1);
-    fmt_milli2(mn,  sizeof(mn),  s1->min);
-    fmt_milli2(av,  sizeof(av),  s1->avg);
-    fmt_milli2(mx,  sizeof(mx),  s1->max);
-    draw_stat_row2(182, 18, 1, lbl1, col1, cur, mn, av, mx);
+    if (s_graph_hold) {
+        char age_s[12], line[36];
+        fmt_cursor_age(graph_cursor_age_ms(c, c->u16CursorCol), age_s, sizeof(age_s));
+        int32_t cmin = 0, cmax = 0;
+        if (bGraphValCacheGetCol(c, c->u16CursorCol, 0U, &cmin, &cmax)) {
+            fmt_milli2(mn, sizeof(mn), cmin);
+            fmt_milli2(mx, sizeof(mx), cmax);
+            if (cmin == cmax) snprintf(line, sizeof(line), "%s:%s%s %s", lbl1, mn, u1, age_s);
+            else              snprintf(line, sizeof(line), "%s:%s..%s %s", lbl1, mn, mx, age_s);
+        } else {
+            snprintf(line, sizeof(line), "%s:-- %s", lbl1, age_s);
+        }
+        draw_stat_twin_strip(182, 18, 1, line, col1, 1, col1);
 
-    fmt_milli2(cur, sizeof(cur), cur2);
-    fmt_milli2(mn,  sizeof(mn),  s2->min);
-    fmt_milli2(av,  sizeof(av),  s2->avg);
-    fmt_milli2(mx,  sizeof(mx),  s2->max);
-    draw_stat_row2(200, 18, 0, lbl2, col2, cur, mn, av, mx);
+        if (bGraphValCacheGetCol(c, c->u16CursorCol, 1U, &cmin, &cmax)) {
+            fmt_milli2(mn, sizeof(mn), cmin);
+            fmt_milli2(mx, sizeof(mx), cmax);
+            if (cmin == cmax) snprintf(line, sizeof(line), "%s:%s%s TAP:LIVE", lbl2, mn, u2);
+            else              snprintf(line, sizeof(line), "%s:%s..%s%s", lbl2, mn, mx, u2);
+        } else {
+            snprintf(line, sizeof(line), "%s:-- TAP:LIVE", lbl2);
+        }
+        draw_stat_twin_strip(200, 18, 0, line, col2, 1, col2);
+    } else {
+        fmt_milli2(cur, sizeof(cur), cur1);
+        fmt_milli2(mn,  sizeof(mn),  (c->u8WinValidMask & 0x01U) ? c->ai32WinMin[0] : 0);
+        fmt_milli2(av,  sizeof(av),  (c->u8WinValidMask & 0x01U) ? c->ai32WinAvg[0] : 0);
+        fmt_milli2(mx,  sizeof(mx),  (c->u8WinValidMask & 0x01U) ? c->ai32WinMax[0] : 0);
+        draw_stat_row2(182, 18, 1, lbl1, col1, cur, mn, av, mx);
+
+        fmt_milli2(cur, sizeof(cur), cur2);
+        fmt_milli2(mn,  sizeof(mn),  (c->u8WinValidMask & 0x02U) ? c->ai32WinMin[1] : 0);
+        fmt_milli2(av,  sizeof(av),  (c->u8WinValidMask & 0x02U) ? c->ai32WinAvg[1] : 0);
+        fmt_milli2(mx,  sizeof(mx),  (c->u8WinValidMask & 0x02U) ? c->ai32WinMax[1] : 0);
+        draw_stat_row2(200, 18, 0, lbl2, col2, cur, mn, av, mx);
+    }
 
     draw_footer("MENU", "PREV", "NEXT");
 }
 
 /* --- Page: GRAPH_USB (D+ / D- shared Left V axis + NTC Right C axis) --- */
 
-static void render_graph_usb(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
+static __attribute__((noinline)) void render_graph_usb(
+    const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
-    uint16_t win_s = s_twin_opts[s_twin_idx & 3U];
-    char badge[8];
-    snprintf(badge, sizeof(badge), "%3uS", (unsigned)win_s);
+    uint16_t win_s = s_twin_opts[s_twin_idx % T3_TWIN_COUNT];
+    static const uint8_t ch_list[3] = { 0U, 1U, 2U };
+    graph_cache_prepare_and_query(T3_GRAPH_GRP_USB, (uint32_t)win_s * 1000U, ch_list, 3U);
+    const graph_val_cache_t *c = &s_ui_graph.cache;
+    uint16_t eff_win_s = (c->u32Win_ms >= 1000U) ? (uint16_t)(c->u32Win_ms / 1000U) : win_s;
 
-    t3_sampler_get_history_masked(&s_ui_hist, win_s,
-                                  T3_HIST_CH_DP | T3_HIST_CH_DM | T3_HIST_CH_TEMP);
-    draw_top_bar_ext("USB", badge, snap, ble);
+    char badge[8];
+    fmt_twin_short(eff_win_s, badge, sizeof(badge));
+    draw_graph_top_bar("USB", badge, eff_win_s, snap, ble);
 
     u16 c_dp = rgb565(255, 224, 64);  /* Yellow */
     u16 c_dm = rgb565(255, 96, 230);  /* Magenta */
     u16 c_tp = rgb565(255, 128, 56);  /* Coral */
 
-    int32_t d_min = (s_ui_hist.dp_stat.min < s_ui_hist.dm_stat.min) ? s_ui_hist.dp_stat.min : s_ui_hist.dm_stat.min;
-    int32_t d_max = (s_ui_hist.dp_stat.max > s_ui_hist.dm_stat.max) ? s_ui_hist.dp_stat.max : s_ui_hist.dm_stat.max;
+    int dp_ok = (c->u8WinValidMask & 0x01U) ? 1 : 0;
+    int dm_ok = (c->u8WinValidMask & 0x02U) ? 1 : 0;
+    int tp_ok = (c->u8WinValidMask & 0x04U) ? 1 : 0;
+
+    int32_t d_min = 0, d_max = 0;
+    if (dp_ok && dm_ok) {
+        d_min = (c->ai32WinMin[0] < c->ai32WinMin[1]) ? c->ai32WinMin[0] : c->ai32WinMin[1];
+        d_max = (c->ai32WinMax[0] > c->ai32WinMax[1]) ? c->ai32WinMax[0] : c->ai32WinMax[1];
+    } else if (dp_ok) {
+        d_min = c->ai32WinMin[0]; d_max = c->ai32WinMax[0];
+    } else if (dm_ok) {
+        d_min = c->ai32WinMin[1]; d_max = c->ai32WinMax[1];
+    }
+    int32_t d_lo = 0, d_hi = 100, t_lo = 0, t_hi = 100;
+    vGraphComputeRange(graphSCALE_PAD_AUTO, d_min, d_max, 10, &d_lo, &d_hi);
+    if (tp_ok) {
+        vGraphComputeRange(graphSCALE_PAD_AUTO, c->ai32WinMin[2], c->ai32WinMax[2], 10, &t_lo, &t_hi);
+    }
 
     char lhi[12], llo[12], rhi[12], rlo[12], tmp[10];
     fmt_milli2(tmp, sizeof(tmp), d_max); snprintf(lhi, sizeof(lhi), "%sV", tmp);
     fmt_milli2(tmp, sizeof(tmp), d_min); snprintf(llo, sizeof(llo), "%sV", tmp);
-    if (s_ui_hist.temp_stat_valid) {
-        fmt_deci1(tmp, sizeof(tmp), s_ui_hist.temp_stat.max); snprintf(rhi, sizeof(rhi), "%sC", tmp);
-        fmt_deci1(tmp, sizeof(tmp), s_ui_hist.temp_stat.min); snprintf(rlo, sizeof(rlo), "%sC", tmp);
+    if (tp_ok) {
+        fmt_deci1(tmp, sizeof(tmp), c->ai32WinMax[2]); snprintf(rhi, sizeof(rhi), "%sC", tmp);
+        fmt_deci1(tmp, sizeof(tmp), c->ai32WinMin[2]); snprintf(rlo, sizeof(rlo), "%sC", tmp);
     } else {
         snprintf(rhi, sizeof(rhi), "--C");
         snprintf(rlo, sizeof(rlo), "--C");
     }
 
-    graph_trace_t tr[3] = {
-        { NULL, s_ui_hist.dp_mv,   NULL, s_ui_hist.count, d_min, d_max, c_dp },
-        { NULL, s_ui_hist.dm_mv,   NULL, s_ui_hist.count, d_min, d_max, c_dm },
-        { NULL, s_ui_hist.temp_dc, NULL, s_ui_hist.temp_stat_valid ? s_ui_hist.count : 0U,
-          s_ui_hist.temp_stat.min, s_ui_hist.temp_stat.max, c_tp },
+    cascade_trace_t tr[3] = {
+        { 0U, d_lo, d_hi, c_dp },
+        { 1U, d_lo, d_hi, c_dm },
+        { 2U, t_lo, t_hi, c_tp },
     };
     graph_axes_t axes = { lhi, llo, c_dp, rhi, rlo, c_tp };
-    draw_graph_canvas(tr, 3, &axes);
+    int cur_col = s_graph_hold ? (int)c->u16CursorCol : -1;
+    draw_graph_cascade_ex(c, tr, tp_ok ? 3 : 2, &axes, NULL, 0, eff_win_s, cur_col);
 
-    char cur[10], mn[10], av[10], mx[10];
-    fmt_milli2(cur, sizeof(cur), snap->dp_uv / 1000);
-    fmt_milli2(mn,  sizeof(mn),  snap->dm_uv / 1000);
-    fmt_milli2(av,  sizeof(av),  d_min);
-    fmt_milli2(mx,  sizeof(mx),  d_max);
-    /* Row 0: D+ & D- live + shared min/max */
-    {
-        char line[40];
-        u16 bg_stat = rgb565(10, 16, 26);
-        u16 bg_btn  = rgb565(18, 30, 48);
-        u16 div_col = rgb565(42, 64, 92);
-        u16 chev_c  = rgb565(160, 215, 255);
-        strip_clear(bg_stat, 18);
-        strip_fill_rect(0, 0, 16, 18, 18, bg_btn);
-        strip_fill_rect(16, 0, 1, 18, 18, div_col);
-        strip_fill_rect(223, 0, 1, 18, 18, div_col);
-        strip_fill_rect(224, 0, 16, 18, 18, bg_btn);
-        strip_draw_str(3, 11, 18, "<", chev_c, 2);
-        strip_draw_str(227, 11, 18, ">", chev_c, 2);
+    char cur[10], mn[10], av[10], mx[10], line[40];
+    if (s_graph_hold) {
+        char age_s[12];
+        fmt_cursor_age(graph_cursor_age_ms(c, c->u16CursorCol), age_s, sizeof(age_s));
+        int32_t dp0 = 0, dp1 = 0, dm0 = 0, dm1 = 0, t0 = 0, t1 = 0;
+        if (bGraphValCacheGetCol(c, c->u16CursorCol, 0U, &dp0, &dp1)) {
+            fmt_milli2(cur, sizeof(cur), (dp0 + dp1) / 2);
+        } else {
+            snprintf(cur, sizeof(cur), "--");
+        }
+        if (bGraphValCacheGetCol(c, c->u16CursorCol, 1U, &dm0, &dm1)) {
+            fmt_milli2(mn, sizeof(mn), (dm0 + dm1) / 2);
+        } else {
+            snprintf(mn, sizeof(mn), "--");
+        }
+        snprintf(line, sizeof(line), "+:%s -:%s %s", cur, mn, age_s);
+        draw_stat_twin_strip(182, 18, 1, line, c_dp, 0, 0);
+
+        if (bGraphValCacheGetCol(c, c->u16CursorCol, 2U, &t0, &t1)) {
+            fmt_deci1(av, sizeof(av), (t0 + t1) / 2);
+            snprintf(line, sizeof(line), "C:%sC TAP:LIVE", av);
+        } else {
+            snprintf(line, sizeof(line), "C:-- TAP:LIVE");
+        }
+        draw_stat_twin_strip(200, 18, 0, line, c_tp, 1, c_tp);
+    } else {
+        fmt_milli2(cur, sizeof(cur), snap->dp_uv / 1000);
+        fmt_milli2(mn,  sizeof(mn),  snap->dm_uv / 1000);
+        fmt_milli2(av,  sizeof(av),  d_min);
+        fmt_milli2(mx,  sizeof(mx),  d_max);
         snprintf(line, sizeof(line), "+:%s -:%s %s/%s", cur, mn, av, mx);
-        int x0 = 17 + (206 - (int)strlen(line) * 8) / 2;
-        if (x0 < 18) x0 = 18;
-        strip_draw_str_med(x0, 4, 18, line, c_dp);
-        flush_strip(182, 18);
-    }
+        draw_stat_twin_strip(182, 18, 1, line, c_dp, 0, 0);
 
-    if (snap->temp_valid) {
-        fmt_deci1(cur, sizeof(cur), snap->temp_deci_c);
-    } else {
-        snprintf(cur, sizeof(cur), "--");
+        if (snap->temp_valid) fmt_deci1(cur, sizeof(cur), snap->temp_deci_c);
+        else                  snprintf(cur, sizeof(cur), "--");
+        if (tp_ok) {
+            fmt_deci1(mn, sizeof(mn), c->ai32WinMin[2]);
+            fmt_deci1(av, sizeof(av), c->ai32WinAvg[2]);
+            fmt_deci1(mx, sizeof(mx), c->ai32WinMax[2]);
+        } else {
+            snprintf(mn, sizeof(mn), "--");
+            snprintf(av, sizeof(av), "--");
+            snprintf(mx, sizeof(mx), "--");
+        }
+        draw_stat_row2(200, 18, 0, "C", c_tp, cur, mn, av, mx);
     }
-    if (s_ui_hist.temp_stat_valid) {
-        fmt_deci1(mn, sizeof(mn), s_ui_hist.temp_stat.min);
-        fmt_deci1(av, sizeof(av), s_ui_hist.temp_stat.avg);
-        fmt_deci1(mx, sizeof(mx), s_ui_hist.temp_stat.max);
-    } else {
-        snprintf(mn, sizeof(mn), "--");
-        snprintf(av, sizeof(av), "--");
-        snprintf(mx, sizeof(mx), "--");
-    }
-    draw_stat_row2(200, 18, 0, "C", c_tp, cur, mn, av, mx);
 
     draw_footer("MENU", "PREV", "NEXT");
 }
 
 /* --- Page: GRAPH_RIPP (256-pt Ripple Scope) --- */
 
-static void render_graph_ripp(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
+static __attribute__((noinline)) void render_graph_ripp(
+    const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
     t3_sampler_trigger_ripple();
     uint32_t vpp_uv = 0, freq_hz = 0;
@@ -1381,16 +1692,15 @@ static void render_graph_ripp(const t3_meas_snapshot_t *snap, const t3_ble_link_
         }
         ravg = (int32_t)(sum / 256LL);
     }
+    int32_t lo = 0, hi = 10;
+    vGraphComputeRange(graphSCALE_PAD_AUTO, rmin, rmax, 4, &lo, &hi);
 
     char lhi[12], llo[12];
     snprintf(lhi, sizeof(lhi), "%ldmV", (long)rmax);
     snprintf(llo, sizeof(llo), "%ldmV", (long)rmin);
 
-    graph_trace_t tr[1] = {
-        { NULL, NULL, s_ui_ripple, ok ? 256U : 0U, rmin, rmax, c_r },
-    };
     graph_axes_t axes = { lhi, llo, c_r, NULL, NULL, 0 };
-    draw_graph_canvas(tr, 1, &axes);
+    draw_ripple_canvas(s_ui_ripple, ok ? 256U : 0U, lo, hi, c_r, &axes);
 
     char line[44];
     strip_clear(rgb565(10, 16, 26), 18);
@@ -1414,47 +1724,29 @@ static void render_graph_ripp(const t3_meas_snapshot_t *snap, const t3_ble_link_
 
 /* --- Page: GRAPH_VIB (400 Hz SC7A20 RMS & Peak + Threshold Line) --- */
 
-static void draw_stat_twin_strip(int y, int h, int is_top_row, const char *txt, u16 fg)
+static __attribute__((noinline)) void render_graph_vib(
+    const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
-    u16 bg_stat = rgb565(10, 16, 26);
-    u16 bg_btn  = rgb565(18, 30, 48);
-    u16 div_col = rgb565(42, 64, 92);
-    u16 chev_c  = rgb565(160, 215, 255);
-    strip_clear(bg_stat, h);
-    strip_fill_rect(0, 0, 16, h, h, bg_btn);
-    strip_fill_rect(16, 0, 1, h, h, div_col);
-    strip_fill_rect(223, 0, 1, h, h, div_col);
-    strip_fill_rect(224, 0, 16, h, h, bg_btn);
-    if (is_top_row) {
-        strip_draw_str(3, 11, h, "<", chev_c, 2);
-        strip_draw_str(227, 11, h, ">", chev_c, 2);
-    } else {
-        strip_draw_str(3, -7, h, "<", chev_c, 2);
-        strip_draw_str(227, -7, h, ">", chev_c, 2);
-    }
-    int x0 = 17 + (206 - (int)strlen(txt) * 8) / 2;
-    if (x0 < 18) x0 = 18;
-    strip_draw_str_med(x0, (h - 10) / 2, h, txt, fg);
-    flush_strip(y, h);
-}
-
-static void render_graph_vib(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
-{
-    uint16_t win_s = s_twin_opts[s_twin_idx & 3U];
+    uint16_t win_s = s_twin_opts[s_twin_idx % T3_TWIN_COUNT];
     t3_vib_state_t vib;
     t3_sampler_vib_get_info(&vib, NULL);
-    t3_sampler_get_history_masked(&s_ui_hist, win_s, T3_HIST_CH_VIB);
+    static const uint8_t ch_list[2] = { 0U, 1U }; /* 0=RMS, 1=Peak */
+    graph_cache_prepare_and_query(T3_GRAPH_GRP_VIB, (uint32_t)win_s * 1000U, ch_list, 2U);
+    const graph_val_cache_t *c = &s_ui_graph.cache;
+    uint16_t eff_win_s = (c->u32Win_ms >= 1000U) ? (uint16_t)(c->u32Win_ms / 1000U) : win_s;
 
     uint8_t rg = vib.range_g ? vib.range_g : 2U;
-    char badge[10];
-    if (win_s == 300U) snprintf(badge, sizeof(badge), "%uG5M", (unsigned)rg);
-    else snprintf(badge, sizeof(badge), "%uG%uS", (unsigned)rg, (unsigned)win_s);
-    draw_top_bar_ext("VIB", badge, snap, ble);
+    char wbuf[8], badge[10];
+    fmt_twin_short(eff_win_s, wbuf, sizeof(wbuf));
+    snprintf(badge, sizeof(badge), "%uG%s", (unsigned)rg, wbuf);
+    draw_graph_top_bar("VIB", badge, eff_win_s, snap, ble);
 
     /* Y-axis scales with active range_g, zoomed cleanly to >= 2*THR and >= max_peak */
     int32_t fs_mg = (int32_t)rg * 1000;
     int32_t y_hi  = (int32_t)vib.threshold_mg * 2;
-    if (s_ui_hist.vib_peak_stat.max + 20 > y_hi) y_hi = s_ui_hist.vib_peak_stat.max + 20;
+    if ((c->u8WinValidMask & 0x02U) && (c->ai32WinMax[1] + 20 > y_hi)) {
+        y_hi = c->ai32WinMax[1] + 20;
+    }
     if (y_hi < 100) y_hi = 100;
     if (y_hi > fs_mg) y_hi = fs_mg;
 
@@ -1468,30 +1760,44 @@ static void render_graph_vib(const t3_meas_snapshot_t *snap, const t3_ble_link_i
     snprintf(rhi, sizeof(rhi), "+/-%uG", (unsigned)rg);
     snprintf(rlo, sizeof(rlo), ">%uMG", (unsigned)vib.threshold_mg);
 
-    graph_trace_t tr[2] = {
-        { NULL, NULL, s_ui_hist.vib_peak, s_ui_hist.count, 0, y_hi, c_pk },
-        { NULL, NULL, s_ui_hist.vib_rms,  s_ui_hist.count, 0, y_hi, c_rms },
+    cascade_trace_t tr[2] = {
+        { 1U, 0, y_hi, c_pk  }, /* Peak drawn behind RMS */
+        { 0U, 0, y_hi, c_rms },
     };
     graph_axes_t axes = { lhi, llo, c_rms, rhi, rlo, c_thr };
     graph_hline_t hl[1] = {
         { (int32_t)vib.threshold_mg, 0, y_hi, c_thr },
     };
-    draw_graph_canvas_ex(tr, 2, &axes, hl, 1);
+    int cur_col = s_graph_hold ? (int)c->u16CursorCol : -1;
+    draw_graph_cascade_ex(c, tr, 2, &axes, hl, 1, eff_win_s, cur_col);
 
     char line[44];
-    if (!vib.enabled) {
-        draw_stat_twin_strip(182, 18, 1, "VIB OFF - TAP CFG", rgb565(180, 195, 215));
+    if (s_graph_hold) {
+        char age_s[12];
+        fmt_cursor_age(graph_cursor_age_ms(c, c->u16CursorCol), age_s, sizeof(age_s));
+        int32_t r0 = 0, r1 = 0, p0 = 0, p1 = 0;
+        int rok = bGraphValCacheGetCol(c, c->u16CursorCol, 0U, &r0, &r1) ? 1 : 0;
+        int pok = bGraphValCacheGetCol(c, c->u16CursorCol, 1U, &p0, &p1) ? 1 : 0;
+        if (rok && pok) {
+            snprintf(line, sizeof(line), "R:%ld P:%ld %s", (long)r1, (long)p1, age_s);
+        } else {
+            snprintf(line, sizeof(line), "VIB:-- %s", age_s);
+        }
+        draw_stat_twin_strip(182, 18, 1, line, c_rms, 0, 0);
+        snprintf(line, sizeof(line), "THR:>%uMG TAP:LIVE", (unsigned)vib.threshold_mg);
+        draw_stat_twin_strip(200, 18, 0, line, c_pk, 0, 0);
+    } else if (!vib.enabled) {
+        draw_stat_twin_strip(182, 18, 1, "VIB OFF - TAP CFG", rgb565(180, 195, 215), 0, 0);
         snprintf(line, sizeof(line), "SCALE:+/-%uG THR:>%uMG", (unsigned)rg, (unsigned)vib.threshold_mg);
-        draw_stat_twin_strip(200, 18, 0, line, c_rms);
+        draw_stat_twin_strip(200, 18, 0, line, c_rms, 0, 0);
     } else {
         snprintf(line, sizeof(line), "RMS:%u PK:%u %s",
                  (unsigned)vib.last_rms_mg, (unsigned)vib.last_peak_mg,
                  vib.active ? "ALERT!" : "IDLE");
-        draw_stat_twin_strip(182, 18, 1, line, vib.active ? c_thr : c_rms);
-        /* OVR counter moved to PAGE_DIAG */
+        draw_stat_twin_strip(182, 18, 1, line, vib.active ? c_thr : c_rms, 0, 0);
         snprintf(line, sizeof(line), "SCALE:+/-%uG THR:>%uMG",
                  (unsigned)rg, (unsigned)vib.threshold_mg);
-        draw_stat_twin_strip(200, 18, 0, line, c_pk);
+        draw_stat_twin_strip(200, 18, 0, line, c_pk, 0, 0);
     }
 
     draw_footer("MENU", "CFG", "NEXT");
@@ -1878,7 +2184,7 @@ static void render_att_3d_readouts(const t3_att_state_t *att)
     }
 }
 
-static void render_att(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble,
+static __attribute__((noinline)) void render_att(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble,
                        int full_chrome, int do_readouts)
 {
     t3_att_state_t att;
@@ -1971,7 +2277,7 @@ static void render_att(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t 
 
 /* --- Phase 2d: Operator Popup Overlay (DISPlay:TEXT) --- */
 
-static void render_popup_overlay(const t3_popup_state_t *pop, uint16_t rem_s)
+static __attribute__((noinline)) void render_popup_overlay(const t3_popup_state_t *pop, uint16_t rem_s)
 {
     if (!pop || !pop->active) return;
     const int PX = 12, PY = 28, PW = 216, PH = 184;
@@ -2048,7 +2354,7 @@ static void render_popup_overlay(const t3_popup_state_t *pop, uint16_t rem_s)
 
 /* --- P2b / P4: Non-Interfering Advisory Popup Overlay (C2-isolated from DISPlay:TEXT) --- */
 
-static void render_adv_overlay(const t3_adv_state_t *adv)
+static __attribute__((noinline)) void render_adv_overlay(const t3_adv_state_t *adv)
 {
     if (!adv || !adv->active) return;
     const int PX = 12, PY = 52, PW = 216, PH = 136;
@@ -2135,7 +2441,7 @@ static void render_zero_confirm(void)
     }
 }
 
-static void render_zero_overlay(void)
+static __attribute__((noinline)) void render_zero_overlay(void)
 {
     static const char TITLE[] = "ZERO CURRENT?";
     static const char LOAD[]  = "REMOVE THE LOAD FIRST";
@@ -2177,16 +2483,21 @@ static void fmt_mic_gain_label(uint8_t gain, char *out, size_t cap)
     snprintf(out, cap, "PGA %u/5", (unsigned)gain);
 }
 
-static void render_graph_mic(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
+static __attribute__((noinline)) void render_graph_mic(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
-    uint16_t win_s = s_twin_opts[s_twin_idx & 3U];
+    uint16_t win_s = s_twin_opts[s_twin_idx % T3_TWIN_COUNT];
     t3_mic_state_t mic;
     t3_sampler_mic_get_info(&mic);
-    t3_sampler_get_history_masked(&s_ui_hist, win_s, T3_HIST_CH_MIC);
+    static const uint8_t ch_list[1] = { 0U };
+    graph_cache_prepare_and_query(T3_GRAPH_GRP_MIC, (uint32_t)win_s * 1000U, ch_list, 1U);
+    const graph_val_cache_t *c = &s_ui_graph.cache;
+    uint16_t eff_win_s = (c->u32Win_ms >= 1000U) ? (uint16_t)(c->u32Win_ms / 1000U) : win_s;
 
-    char gshort[8];
+    char gshort[8], wbuf[8], badge[12];
     fmt_mic_gain_short(mic.gain, gshort, sizeof(gshort));
-    draw_top_bar_ext("MIC", gshort, snap, ble);
+    fmt_twin_short(eff_win_s, wbuf, sizeof(wbuf));
+    snprintf(badge, sizeof(badge), "%s/%s", gshort, wbuf);
+    draw_graph_top_bar("MIC", badge, eff_win_s, snap, ble);
 
     u16 c_low  = rgb565(46, 232, 255);  /* Cyan LOW bound */
     u16 c_mid  = rgb565(56, 240, 120);  /* Green MID */
@@ -2199,31 +2510,44 @@ static void render_graph_mic(const t3_meas_snapshot_t *snap, const t3_ble_link_i
     snprintf(rhi, sizeof(rhi), "HI>%d", (int)mic.high_dbrel);
     snprintf(rlo, sizeof(rlo), "LO<%d", (int)mic.low_dbrel);
 
-    graph_trace_t tr[1] = {
-        { NULL, NULL, s_ui_hist.mic_db, s_ui_hist.count, 0, 105, c_tr },
+    cascade_trace_t tr[1] = {
+        { 0U, 0, 105, c_tr },
     };
     graph_axes_t axes = { "105DB", "0DB", c_tr, rhi, rlo, c_high };
     graph_hline_t hl[2] = {
         { (int32_t)mic.low_dbrel,  0, 105, c_low },
         { (int32_t)mic.high_dbrel, 0, 105, c_high },
     };
-    draw_graph_canvas_ex(tr, 1, &axes, hl, 2);
+    int cur_col = s_graph_hold ? (int)c->u16CursorCol : -1;
+    draw_graph_cascade_ex(c, tr, 1, &axes, hl, 2, eff_win_s, cur_col);
 
     char line[44];
-    if (!mic.enabled) {
-        draw_stat_twin_strip(182, 18, 1, "MIC OFF - TAP CFG", rgb565(180, 195, 215));
+    if (s_graph_hold) {
+        char age_s[12];
+        fmt_cursor_age(graph_cursor_age_ms(c, c->u16CursorCol), age_s, sizeof(age_s));
+        int32_t m0 = 0, m1 = 0;
+        if (bGraphValCacheGetCol(c, c->u16CursorCol, 0U, &m0, &m1)) {
+            if (m0 == m1) snprintf(line, sizeof(line), "LEV:%ldDB %s", (long)m0, age_s);
+            else          snprintf(line, sizeof(line), "LEV:%ld..%ldDB %s", (long)m0, (long)m1, age_s);
+        } else {
+            snprintf(line, sizeof(line), "LEV:-- %s", age_s);
+        }
+        draw_stat_twin_strip(182, 18, 1, line, c_tr, 0, 0);
+        snprintf(line, sizeof(line), "LO<%d HI>%d TAP:LIVE", (int)mic.low_dbrel, (int)mic.high_dbrel);
+        draw_stat_twin_strip(200, 18, 0, line, rgb565(190, 215, 235), 0, 0);
+    } else if (!mic.enabled) {
+        draw_stat_twin_strip(182, 18, 1, "MIC OFF - TAP CFG", rgb565(180, 195, 215), 0, 0);
         snprintf(line, sizeof(line), "LO<%d HI>%d GAIN:%s",
                  (int)mic.low_dbrel, (int)mic.high_dbrel, gshort);
-        draw_stat_twin_strip(200, 18, 0, line, c_mid);
+        draw_stat_twin_strip(200, 18, 0, line, c_mid, 0, 0);
     } else {
-        /* TR transition counter moved to PAGE_DIAG */
         snprintf(line, sizeof(line), "LEV:%uDB  ZONE:%s",
                  (unsigned)mic.last_dbrel, t3_mic_zone_name(mic.zone));
-        draw_stat_twin_strip(182, 18, 1, line, c_tr);
+        draw_stat_twin_strip(182, 18, 1, line, c_tr, 0, 0);
         snprintf(line, sizeof(line), "LO<%d HI>%d H:%d D:%uMS",
                  (int)mic.low_dbrel, (int)mic.high_dbrel,
                  (int)mic.hyst_dbrel, (unsigned)mic.dwell_ms);
-        draw_stat_twin_strip(200, 18, 0, line, rgb565(190, 215, 235));
+        draw_stat_twin_strip(200, 18, 0, line, rgb565(190, 215, 235), 0, 0);
     }
 
     draw_footer("MENU", "SPEC", "CFG");
@@ -2245,7 +2569,7 @@ static void fmt_freq_khz(char *out, size_t cap, uint32_t hz)
     }
 }
 
-static void draw_spec_bars(int plot_top, int plot_bot, const uint8_t bins64[64], int show_labels)
+static __attribute__((noinline)) void draw_spec_bars(int plot_top, int plot_bot, const uint8_t bins64[64], int show_labels)
 {
     t3_stack_mark_sp(T3_TASK_UI);
     const int plot_h = plot_bot - plot_top;
@@ -2258,17 +2582,17 @@ static void draw_spec_bars(int plot_top, int plot_bot, const uint8_t bins64[64],
     int g50 = plot_bot - (plot_h * 50) / 100;
     int g75 = plot_bot - (plot_h * 75) / 100;
 
-    /* Precompute bar top and peak-cap y ONCE per frame (not per strip) */
-    int bar_top_arr[SPEC_WF_BINS];
-    int pky_arr[SPEC_WF_BINS];
+    /* Precompute bar top and peak-cap y ONCE per frame (int16_t saves 256 B stack) */
+    int16_t bar_top_arr[SPEC_WF_BINS];
+    int16_t pky_arr[SPEC_WF_BINS];
     for (int b = 0; b < (int)SPEC_WF_BINS; b++) {
         int bh = ((int)bins64[b] * plot_h) / 100;
-        bar_top_arr[b] = (bh > 0) ? (plot_bot - bh) : (plot_bot + 1);
+        bar_top_arr[b] = (int16_t)((bh > 0) ? (plot_bot - bh) : (plot_bot + 1));
         if (s_spec_peak[b] > 0U) {
             int pky = plot_bot - ((int)s_spec_peak[b] * plot_h) / 100;
             if (pky < plot_top) pky = plot_top;
             if (pky > plot_bot - 2) pky = plot_bot - 2;
-            pky_arr[b] = pky;
+            pky_arr[b] = (int16_t)pky;
         } else {
             pky_arr[b] = -1;
         }
@@ -2352,7 +2676,7 @@ static void draw_spec_axis(int y, int h, uint16_t srate)
     flush_strip(y, h);
 }
 
-static void render_spec(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int full_chrome)
+static __attribute__((noinline)) void render_spec(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int full_chrome)
 {
     t3_mic_state_t mic;
     t3_sampler_mic_get_info(&mic);
@@ -2539,7 +2863,7 @@ static void draw_cfg_row(int y, int h, const char *lbl, const char *val,
 
 /* --- Page: CFG_VIB (On-Device IMU Range + Alert Threshold Config) --- */
 
-static void render_cfg_vib(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_cfg_vib(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     t3_vib_state_t vib;
     t3_sampler_vib_get_info(&vib, NULL);
@@ -2587,7 +2911,7 @@ static void render_cfg_vib(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
 
 /* --- Page: CFG_MIC (On-Device Mic Gain + 3-Zone X<Y / Y..Z / X>Z Config) --- */
 
-static void render_cfg_mic(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_cfg_mic(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     t3_mic_state_t mic;
     t3_sampler_mic_get_info(&mic);
@@ -2632,7 +2956,7 @@ static void render_cfg_mic(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
 
 /* --- Page: CFG_AUD (On-Device Audio Sample Rate, FFT, DCC, Local REC ARM) --- */
 
-static void render_cfg_aud(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_cfg_aud(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     t3_mic_state_t mic;
     t3_sampler_mic_get_info(&mic);
@@ -2689,7 +3013,7 @@ static void render_cfg_aud(const t3_meas_snapshot_t *snap, const t3_ble_link_inf
 
 /* --- Page: BARO / ALTIMETER --- */
 
-static void render_baro(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
+static __attribute__((noinline)) void render_baro(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
     char line[44];
     draw_top_bar("BARO", snap, ble);
@@ -2775,7 +3099,7 @@ static void render_baro(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t
 
 /* --- Page: ABOUT (user-facing info only; debug telemetry moved to PAGE_DIAG) --- */
 
-static void render_about(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_about(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     char line[44];
     const t3_sensor_inventory_t *inv = t3_bsp_get_inventory();
@@ -2922,7 +3246,7 @@ static void draw_help_tile(int idx, int inverted)
     flush_rect_packed(x0, y0, TW, TH);
 }
 
-static void render_help(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_help(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_HELP,
                                        ui_top_sig(snap, ble), (uint64_t)s_rot_active, 0ULL, force_full);
@@ -2967,7 +3291,7 @@ static void help_scroll_by(int delta)
     }
 }
 
-static void render_help_topic(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_help_topic(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     uint8_t diag_on = t3_sampler_diag_is_unlocked() ? 1U : 0U;
     uint64_t bsig = ((uint64_t)s_help_topic_idx) |
@@ -3049,7 +3373,7 @@ static void draw_diag_row(int y, const char *txt, u16 fg, int alt)
     flush_strip(y, 16);
 }
 
-static void render_diag(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
+static __attribute__((noinline)) void render_diag(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
     char line[44];
     const t3_sensor_inventory_t *inv = t3_bsp_get_inventory();
@@ -3303,25 +3627,25 @@ static void render_tile_page(ui_page_t page, const char *title,
     draw_footer(fl, fm, fr);
 }
 
-static void render_menu(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_menu(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     render_tile_page(PAGE_MENU, "MENU", s_menu_tiles, 6, 0,
                      "HOME", "ABOUT", "NEXT", snap, ble, force_full);
 }
 
-static void render_graphs_menu(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_graphs_menu(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     render_tile_page(PAGE_GRAPHS, "GRAPHS", s_graphs_tiles, 6, 0,
                      "MENU", "HOME", "NEXT", snap, ble, force_full);
 }
 
-static void render_vibmenu(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_vibmenu(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     render_tile_page(PAGE_VIBMENU, "VIB/IMU", s_vibmenu_tiles, 4, 1,
                      "MENU", "HOME", "NEXT", snap, ble, force_full);
 }
 
-static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
+static __attribute__((noinline)) void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int force_full)
 {
     uint32_t ota_rem = 0U;
     uint8_t ota_armed = t3_ui_is_ota_armed(&ota_rem);
@@ -3412,12 +3736,41 @@ static void zero_dlg_touch(int16_t x1, int16_t y1, int16_t x2, int16_t y2, uint3
     zero_dlg_input(in, press_ms);
 }
 
+static void graph_clear_hold_local(void)
+{
+    s_graph_hold_reset_req = 0U;
+    s_graph_hold           = 0U;
+    s_graph_cache_valid    = 0U;
+    s_graph_cursor_col     = T3_GRAPH_COLS / 2U;
+    if (is_graph_hist_page(s_page)) {
+        vGraphValCacheSetHold(&s_ui_graph.cache, false);
+    }
+}
+
+static void graph_toggle_hold(void)
+{
+    if (s_graph_hold) {
+        s_graph_hold = 0U;
+        if (s_graph_cache_valid) {
+            vGraphValCacheSetHold(&s_ui_graph.cache, false);
+        }
+    } else {
+        s_graph_hold       = 1U;
+        s_graph_cursor_col = T3_GRAPH_COLS / 2U;
+        if (s_graph_cache_valid) {
+            vGraphValCacheSetHold(&s_ui_graph.cache, true);
+        }
+    }
+    s_need_redraw = 1;
+}
+
 static void set_page(ui_page_t p)
 {
     (void)t3_zdlg_cancel(&s_zdlg);
     if (p >= PAGE_COUNT) p = PAGE_HOME;
     if (s_page != p) {
         ui_page_t prev = s_page;
+        graph_clear_hold_local();
         s_page = p;
         s_need_full_clear = 1;
         t3_ui_cache_invalidate(&s_ui_cache);
@@ -3525,8 +3878,8 @@ static void handle_tap(int16_t x, int16_t y)
         t3_ui_cache_invalidate(&s_ui_cache);
         return;
     }
-    /* Footer 3-zone touch bar (y >= 214) */
-    if (y >= 214) {
+    /* Footer 3-zone touch bar (y >= 216; visual footer starts at y = 218) */
+    if (y >= 216) {
         int zone = (x < 80) ? 0 : ((x < 160) ? 1 : 2);
         if (s_page == PAGE_HOME) {
             if (zone == 0) set_page(PAGE_MENU);
@@ -3612,29 +3965,52 @@ static void handle_tap(int16_t x, int16_t y)
         return;
     }
 
-    /* Graph plot canvas tap -> quick-cycle V+I -> V+P -> I+P */
-    if ((s_page == PAGE_GRAPH_VI || s_page == PAGE_GRAPH_VP || s_page == PAGE_GRAPH_IP) &&
-        y >= 22 && y < 182) {
-        if (s_page == PAGE_GRAPH_VI)      set_page(PAGE_GRAPH_VP);
-        else if (s_page == PAGE_GRAPH_VP) set_page(PAGE_GRAPH_IP);
-        else                              set_page(PAGE_GRAPH_VI);
+    /* Graph top-bar HOLD toggle (badge x=44..109 or right side x>=140, y<22) */
+    if (is_graph_hist_page(s_page) && y < 22 && ((x >= 44 && x < 110) || x >= 140)) {
+        graph_toggle_hold();
         return;
     }
 
-    /* Graph statistics panel Left/Right time-window touch zones (y = 182..213) */
-    if ((s_page == PAGE_GRAPH_VI || s_page == PAGE_GRAPH_VP ||
-         s_page == PAGE_GRAPH_IP || s_page == PAGE_GRAPH_USB ||
-         s_page == PAGE_GRAPH_VIB || s_page == PAGE_GRAPH_MIC) &&
-        y >= 182 && y < 214) {
+    /* Graph plot canvas tap (y = 22..181):
+     * - In HOLD: place cursor directly at tapped x (0..239)
+     * - In LIVE on V+I/V+P/I+P: quick-cycle V+I -> V+P -> I+P */
+    if (is_graph_hist_page(s_page) && y >= 22 && y < 182) {
+        if (s_graph_hold) {
+            int16_t cx = (x < 0) ? 0 : ((x >= DISP_W) ? (DISP_W - 1) : x);
+            s_graph_cursor_col = (uint16_t)cx;
+            s_need_redraw = 1;
+            return;
+        }
+        if (s_page == PAGE_GRAPH_VI)      { set_page(PAGE_GRAPH_VP); return; }
+        if (s_page == PAGE_GRAPH_VP)      { set_page(PAGE_GRAPH_IP); return; }
+        if (s_page == PAGE_GRAPH_IP)      { set_page(PAGE_GRAPH_VI); return; }
+    }
+
+    /* Graph statistics panel (y = 182..215):
+     * - '<' (x < 48) / '>' (x >= 192): step cursor +/-4 in HOLD, else wrap-step window 1..240s
+     * - Center (48..191): toggle zero-copy HOLD <-> LIVE */
+    if (is_graph_hist_page(s_page) && y >= 182 && y < 216) {
         if (x < 48) {
-            if (s_twin_idx > 0U) s_twin_idx--;
-            else s_twin_idx = 3U;
+            if (s_graph_hold) {
+                s_graph_cursor_col = (s_graph_cursor_col >= 4U) ? (uint16_t)(s_graph_cursor_col - 4U) : 0U;
+            } else {
+                s_twin_idx = (uint8_t)((s_twin_idx + T3_TWIN_COUNT - 1U) % T3_TWIN_COUNT);
+            }
+            s_need_redraw = 1;
             return;
         }
         if (x >= 192) {
-            s_twin_idx = (uint8_t)((s_twin_idx + 1U) & 3U);
+            if (s_graph_hold) {
+                uint16_t nxt = (uint16_t)(s_graph_cursor_col + 4U);
+                s_graph_cursor_col = (nxt < T3_GRAPH_COLS) ? nxt : (T3_GRAPH_COLS - 1U);
+            } else {
+                s_twin_idx = (uint8_t)((s_twin_idx + 1U) % T3_TWIN_COUNT);
+            }
+            s_need_redraw = 1;
             return;
         }
+        graph_toggle_hold();
+        return;
     }
 
     /* SPEC canvas tap -> toggle Split+Waterfall (0) <-> Full-Height 64-Band (1) */
@@ -3967,7 +4343,7 @@ static void handle_key_event(uint8_t key_mask, uint8_t real)
     }
 }
 
-static void poll_inputs(void)
+static __attribute__((noinline)) void poll_inputs(void)
 {
     /* 1. Hardware CST816D touch (D12 local lockout gated; DISPlay:TEXT ACK, C2 advisory dismiss,
      * and >= 3.0 s continuous screen touch hold emergency unlock always pass through). */
@@ -4083,6 +4459,81 @@ static void poll_inputs(void)
     }
 }
 
+static __attribute__((noinline)) void ui_paint_ota_committing(void)
+{
+    u16 bg = rgb565(120, 12, 12);
+    for (int y = 0; y < 88; y += 22) {
+        strip_clear(bg, 22);
+        flush_strip(y, 22);
+    }
+    strip_clear(bg, 22);
+    strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565(255, 255, 255), 2);
+    flush_strip(88, 22);
+    strip_clear(bg, 22);
+    strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
+    flush_strip(110, 22);
+    for (int y = 132; y < DISP_H; y += 22) {
+        int h = (DISP_H - y < 22) ? (DISP_H - y) : 22;
+        strip_clear(bg, h);
+        flush_strip(y, h);
+    }
+}
+
+static __attribute__((noinline)) void ui_run_lcd_probe(void)
+{
+    unsigned int dpi_con = (unsigned int)JL_VDOCOM->DPI_CON;
+    strip_clear(rgb565(0, 0, 0), STRIP_H);
+    lcd_wait_dma_done();
+    uint32_t dma_s[5], sem_s[5], area_us = 0U, kick_us = 0U;
+    /* 1) 5-strip raw hardware DMA time (min / med / max) */
+    for (int p = 0; p < 5; p++) {
+        unsigned long t0 = jiffies_usec();
+        s_lcd->set_draw_area(0, DISP_W - 1, 0, STRIP_H - 1);
+        unsigned long t1 = jiffies_usec();
+        os_sem_set(&s_lcd_done_sem, 0);
+        s_lcd->draw((u8 *)s_strip, 0, DISP_W - 1, 0, STRIP_H - 1);
+        unsigned long t2 = jiffies_usec();
+        while (dbi_var.dbi_busy) {
+            udelay(10);
+        }
+        if (p == 0) {
+            int da = jiffies_usec2offset(t0, t1);
+            int dk = jiffies_usec2offset(t1, t2);
+            area_us = (da >= 0) ? (uint32_t)da : 0U;
+            kick_us = (dk >= 0) ? (uint32_t)dk : 0U;
+        }
+        dma_s[p] = ui_elapsed_us(t2);
+    }
+    /* 2) 5-strip ISR-driven semaphore wait (min / med / max) */
+    for (int p = 0; p < 5; p++) {
+        s_lcd->set_draw_area(0, DISP_W - 1, 0, STRIP_H - 1);
+        os_sem_set(&s_lcd_done_sem, 0);
+        s_lcd->draw((u8 *)s_strip, 0, DISP_W - 1, 0, STRIP_H - 1);
+        unsigned long t4 = jiffies_usec();
+        lcd_wait_dma_done();
+        sem_s[p] = ui_elapsed_us(t4);
+    }
+    /* 3) Legacy SDK lcd_wait_busy() for direct A/B comparison */
+    s_lcd->set_draw_area(0, DISP_W - 1, 0, STRIP_H - 1);
+    s_lcd->draw((u8 *)s_strip, 0, DISP_W - 1, 0, STRIP_H - 1);
+    unsigned long t6 = jiffies_usec();
+    lcd_wait_busy();
+    uint32_t old_us = ui_elapsed_us(t6);
+    uint32_t dmin = 0U, dmed = 0U, dmax = 0U, smin = 0U, smed = 0U, smax = 0U;
+    t3_stats5_u32(dma_s, &dmin, &dmed, &dmax);
+    t3_stats5_u32(sem_s, &smin, &smed, &smax);
+    snprintf(s_lcd_probe_buf, sizeof(s_lcd_probe_buf),
+             "DPI=0x%08x,AREA=%u,KICK=%u,DMA=%u,SEM=%u,OLD=%u,RE=%u,FB=%u,DMIN=%u,DMAX=%u,SMIN=%u,SMAX=%u",
+             dpi_con,
+             (unsigned)ui_clamp7(area_us), (unsigned)ui_clamp7(kick_us),
+             (unsigned)ui_clamp7(dmed), (unsigned)ui_clamp7(smed), (unsigned)ui_clamp7(old_us),
+             (unsigned)ui_clamp7(s_lcd_clk_reapply), (unsigned)ui_clamp7(s_tile_fb_us),
+             (unsigned)ui_clamp7(dmin), (unsigned)ui_clamp7(dmax),
+             (unsigned)ui_clamp7(smin), (unsigned)ui_clamp7(smax));
+    s_lcd_probe_done  = 1U;
+    s_need_full_clear = 1;
+}
+
 static __attribute__((noinline)) void ui_task(void *priv)
 {
     (void)priv;
@@ -4099,6 +4550,9 @@ static __attribute__((noinline)) void ui_task(void *priv)
 
     uint32_t tick = 0;
     for (;;) {
+        if (s_graph_hold_reset_req) {
+            graph_clear_hold_local();
+        }
         poll_inputs();
 
         t3_meas_snapshot_t snap;
@@ -4159,22 +4613,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
 
         if (s_ota_committing_ui) {
             if (!s_ota_painted_once) {
-                u16 bg = rgb565(120, 12, 12);
-                for (int y = 0; y < 88; y += 22) {
-                    strip_clear(bg, 22);
-                    flush_strip(y, 22);
-                }
-                strip_clear(bg, 22);
-                strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565(255, 255, 255), 2);
-                flush_strip(88, 22);
-                strip_clear(bg, 22);
-                strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
-                flush_strip(110, 22);
-                for (int y = 132; y < DISP_H; y += 22) {
-                    int h = (DISP_H - y < 22) ? (DISP_H - y) : 22;
-                    strip_clear(bg, h);
-                    flush_strip(y, h);
-                }
+                ui_paint_ota_committing();
                 s_ota_painted_once = 1U;
                 s_ota_painted_ack = 1U;
             }
@@ -4185,57 +4624,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
 
         if (s_lcd_probe_req) {
             s_lcd_probe_req = 0U;
-            unsigned int dpi_con = (unsigned int)JL_VDOCOM->DPI_CON;
-            strip_clear(rgb565(0, 0, 0), STRIP_H);
-            lcd_wait_dma_done();
-            uint32_t dma_s[5], sem_s[5], area_us = 0U, kick_us = 0U;
-            /* 1) 5-strip raw hardware DMA time (min / med / max) */
-            for (int p = 0; p < 5; p++) {
-                unsigned long t0 = jiffies_usec();
-                s_lcd->set_draw_area(0, DISP_W - 1, 0, STRIP_H - 1);
-                unsigned long t1 = jiffies_usec();
-                os_sem_set(&s_lcd_done_sem, 0);
-                s_lcd->draw((u8 *)s_strip, 0, DISP_W - 1, 0, STRIP_H - 1);
-                unsigned long t2 = jiffies_usec();
-                while (dbi_var.dbi_busy) {
-                    udelay(10);
-                }
-                if (p == 0) {
-                    int da = jiffies_usec2offset(t0, t1);
-                    int dk = jiffies_usec2offset(t1, t2);
-                    area_us = (da >= 0) ? (uint32_t)da : 0U;
-                    kick_us = (dk >= 0) ? (uint32_t)dk : 0U;
-                }
-                dma_s[p] = ui_elapsed_us(t2);
-            }
-            /* 2) 5-strip ISR-driven semaphore wait (min / med / max) */
-            for (int p = 0; p < 5; p++) {
-                s_lcd->set_draw_area(0, DISP_W - 1, 0, STRIP_H - 1);
-                os_sem_set(&s_lcd_done_sem, 0);
-                s_lcd->draw((u8 *)s_strip, 0, DISP_W - 1, 0, STRIP_H - 1);
-                unsigned long t4 = jiffies_usec();
-                lcd_wait_dma_done();
-                sem_s[p] = ui_elapsed_us(t4);
-            }
-            /* 3) Legacy SDK lcd_wait_busy() for direct A/B comparison */
-            s_lcd->set_draw_area(0, DISP_W - 1, 0, STRIP_H - 1);
-            s_lcd->draw((u8 *)s_strip, 0, DISP_W - 1, 0, STRIP_H - 1);
-            unsigned long t6 = jiffies_usec();
-            lcd_wait_busy();
-            uint32_t old_us = ui_elapsed_us(t6);
-            uint32_t dmin = 0U, dmed = 0U, dmax = 0U, smin = 0U, smed = 0U, smax = 0U;
-            t3_stats5_u32(dma_s, &dmin, &dmed, &dmax);
-            t3_stats5_u32(sem_s, &smin, &smed, &smax);
-            snprintf(s_lcd_probe_buf, sizeof(s_lcd_probe_buf),
-                     "DPI=0x%08x,AREA=%u,KICK=%u,DMA=%u,SEM=%u,OLD=%u,RE=%u,FB=%u,DMIN=%u,DMAX=%u,SMIN=%u,SMAX=%u",
-                     dpi_con,
-                     (unsigned)ui_clamp7(area_us), (unsigned)ui_clamp7(kick_us),
-                     (unsigned)ui_clamp7(dmed), (unsigned)ui_clamp7(smed), (unsigned)ui_clamp7(old_us),
-                     (unsigned)ui_clamp7(s_lcd_clk_reapply), (unsigned)ui_clamp7(s_tile_fb_us),
-                     (unsigned)ui_clamp7(dmin), (unsigned)ui_clamp7(dmax),
-                     (unsigned)ui_clamp7(smin), (unsigned)ui_clamp7(smax));
-            s_lcd_probe_done  = 1U;
-            s_need_full_clear = 1;
+            ui_run_lcd_probe();
         }
 
         /* Secondary UI guard: btstack disconnect callback already disarms immediately (P2-01) */
@@ -4604,10 +4993,10 @@ int t3_ui_diag_get_state(char *buf, size_t cap)
     uint32_t fmin = (s_frame_min_us == 0xFFFFFFFFU) ? 0U : ui_clamp7(s_frame_min_us);
     uint32_t tmin = (s_tap_lat_min_us == 0xFFFFFFFFU) ? 0U : ui_clamp7(s_tap_lat_min_us);
     snprintf(buf, cap,
-             "PAGE=%s,ROT=%u,TWIN=%u,DRAW=%lu,UP=%lu,LMAX=%u,SPEC=%u/%lu,FRM=%lu/%lu,TAP=%lu/%lu,ARM=%u,LOCK=%u,FMIN=%lu,TMIN=%lu,HOME=%u",
+             "PAGE=%s,ROT=%u,TWIN=%u,DRAW=%lu,UP=%lu,LMAX=%u,SPEC=%u/%lu,FRM=%lu/%lu,TAP=%lu/%lu,ARM=%u,LOCK=%u,FMIN=%lu,TMIN=%lu,HOME=%u,HOLD=%u,CUR=%u",
              s_page_names[p],
              (unsigned)s_rot_active,
-             (unsigned)s_twin_opts[s_twin_idx & 3U],
+             (unsigned)s_twin_opts[s_twin_idx % T3_TWIN_COUNT],
              (unsigned long)s_draw_count,
              (unsigned long)(ts_ms / 1000U),
              (unsigned)max_loop_ms,
@@ -4621,8 +5010,18 @@ int t3_ui_diag_get_state(char *buf, size_t cap)
              (unsigned)(t3_sampler_get_lock_mask() != T3_LOCK_NONE ? 1U : 0U),
              (unsigned long)fmin,
              (unsigned long)tmin,
-             (unsigned)(s_home_layout ? 1U : 0U));
+             (unsigned)(s_home_layout ? 1U : 0U),
+             (unsigned)(s_graph_hold ? 1U : 0U),
+             (unsigned)s_graph_cursor_col);
     return 0;
+}
+
+void t3_ui_reset_graph_hold(void)
+{
+    s_graph_hold_reset_req = 1U;
+    s_graph_hold           = 0U;
+    s_graph_cache_valid    = 0U;
+    s_need_redraw          = 1;
 }
 
 int t3_ui_diag_lcd_info(char *buf, size_t cap)

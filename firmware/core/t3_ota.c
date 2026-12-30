@@ -1089,7 +1089,7 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
             addr += ch;
             rem -= ch;
             raw_done += ch;
-            if ((raw_done & 0x7FFFU) == 0U && ota->ops->delay_ms) {
+            if ((raw_done & 0x3FFFU) == 0U && ota->ops->delay_ms) {
                 ota->ops->delay_ms(ota->ops_ctx, 10U);
             }
         }

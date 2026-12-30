@@ -10,9 +10,11 @@ BASE_CPPFLAGS = -I$(SHIP_INC) -DscpiCHAN_MAX=1 \
                 -DscpiLINE_MAX=256 -DscpiREPLY_MAX=256 \
                 -DLFS_NAME_MAX=63 -DLFS_NO_MALLOC -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
                 -DhelpMAX_TOPICS=16 -DhelpMAX_OVERRIDE=4 -DhelpBLOCK_TEXT=512 -DhelpBLOCK_RUNS=24 -DHELP_NO_MALLOC \
+                -DGRAPH_VIEW_NO_RING -DGRAPH_CASCADE_CFG_I32=0 -DGRAPH_CASCADE_CFG_AVG=0 \
                 -I../../third_party/scpi/include \
                 -I../../vendor/littlefs \
                 -I../../vendor/help \
+                -I../../vendor/graphing \
                 -I../../firmware/core \
                 -I../../firmware/proto \
                 -I../../firmware/transport \
@@ -31,6 +33,8 @@ SCPI_SRCS = \
 	../../vendor/littlefs/lfs.c \
 	../../vendor/littlefs/lfs_util.c \
 	../../vendor/help/help.c \
+	../../vendor/graphing/graph_cascade.c \
+	../../vendor/graphing/graph_view.c \
 	../../firmware/core/t3_i2c_diag.c \
 	../../firmware/core/t3_mem_diag.c \
 	../../firmware/core/t3_time.c \

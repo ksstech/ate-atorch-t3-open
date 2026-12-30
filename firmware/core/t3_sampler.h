@@ -10,6 +10,7 @@
 #include "t3_evlog.h"
 #include "t3_vib.h"
 #include "t3_mic.h"
+#include "graph_cascade.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,11 +35,25 @@ uint16_t t3_sampler_get_avg_count(void);
 void t3_sampler_get_ui_diag(uint32_t *out_ts_ms, uint16_t *out_max_loop_ms);
 uint8_t t3_sampler_is_time_synced(void);
 
-/* Thread-safe chronological copy of history for window_s (5, 15, 60, or 300) + min/avg/max.
- * Masked variant copies & computes stats ONLY for channels set in chan_mask (T3_HIST_CH_*);
- * all channels remain continuously recorded in sampler rings so page switches never gap. */
-void t3_sampler_get_history(t3_hist_snapshot_t *out, uint16_t window_s);
-void t3_sampler_get_history_masked(t3_hist_snapshot_t *out, uint16_t window_s, uint16_t chan_mask);
+/* Phase G4: Multi-tier cascading history (500 Hz 10 s Raw T1 + 30/60/240 s cascade, N=240).
+ * T3_PWR_T1_SPAN_S is tunable (10 s = 20,000 B default; >= 8 KiB OTA-commit RAM0 floor). */
+#define T3_GRAPH_COLS     240U
+#ifndef T3_PWR_T1_SPAN_S
+#define T3_PWR_T1_SPAN_S  10U
+#endif
+#define T3_PWR_T1_CAP     (500U * T3_PWR_T1_SPAN_S)
+
+typedef enum {
+    T3_GRAPH_GRP_PWR = 0, /* ch0=V (mV), ch1=I (mA), ch2=derived P (mW, 10 mW env scale) */
+    T3_GRAPH_GRP_USB = 1, /* ch0=D+ (mV), ch1=D- (mV), ch2=Temp (0.1 C, -32768 sentinel) */
+    T3_GRAPH_GRP_VIB = 2, /* ch0=RMS (mg), ch1=Peak (mg), 100 Hz pure envelope */
+    T3_GRAPH_GRP_MIC = 3  /* ch0=dBrel (0..105), 20 Hz Raw T1 + 60/240 s envelope */
+} t3_graph_grp_t;
+
+/* Populate caller-owned N=240 value column cache under short s_graph_mutex (zero-copy HOLD safe). */
+void t3_sampler_query_graph(t3_graph_grp_t grp, uint32_t win_ms,
+                            const uint8_t *ch_list, uint8_t num_ch,
+                            graph_val_cache_t *cache);
 
 /* Thread-safe copy of the latest 256-sample ripple waveform (mV). */
 int t3_sampler_get_ripple_wave(uint16_t out256[256], uint32_t *vpp_uv, uint32_t *freq_hz);

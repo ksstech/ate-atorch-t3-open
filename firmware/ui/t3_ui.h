@@ -48,6 +48,7 @@ int t3_ui_diag_get_state(char *buf, size_t cap);
 int t3_ui_diag_lcd_info(char *buf, size_t cap);  /* pure read-only, zero LCD draw */
 int t3_ui_diag_lcd_probe(char *buf, size_t cap); /* locked 5-strip LCD timing bench */
 void t3_ui_reset_timing_stats(void);
+void t3_ui_reset_graph_hold(void);
 uint32_t t3_ui_static_ram_bytes(void);
 
 #ifdef __cplusplus

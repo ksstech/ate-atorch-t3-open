@@ -99,6 +99,8 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "vendor" / "littlefs" / "lfs.h",
         REPO_ROOT / "vendor" / "littlefs" / "lfs_util.h",
         REPO_ROOT / "vendor" / "help" / "help.h",
+        REPO_ROOT / "vendor" / "graphing" / "graph_cascade.h",
+        REPO_ROOT / "vendor" / "graphing" / "graph_view.h",
         REPO_ROOT / "vendor" / "open-atorch-t3" / "include" / "t3_board.h",
         REPO_ROOT / "vendor" / "open-atorch-t3" / "include" / "t3_bsp.h",
         REPO_ROOT / "firmware" / "core" / "t3_i2c_diag.h",
@@ -166,6 +168,8 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "vendor" / "littlefs" / "lfs.c",
         REPO_ROOT / "vendor" / "littlefs" / "lfs_util.c",
         REPO_ROOT / "vendor" / "help" / "help.c",
+        REPO_ROOT / "vendor" / "graphing" / "graph_cascade.c",
+        REPO_ROOT / "vendor" / "graphing" / "graph_view.c",
         REPO_ROOT / "vendor" / "open-atorch-t3" / "src" / "t3_bsp.c",
         REPO_ROOT / "firmware" / "core" / "t3_i2c_diag.c",
         REPO_ROOT / "firmware" / "core" / "t3_mem_diag.c",
@@ -255,6 +259,7 @@ def main() -> int:
         "DEFINES += -DscpiLINE_MAX=256 -DscpiREPLY_MAX=256 -DscpiCHAN_MAX=1 "
         "-DLFS_NAME_MAX=63 -DLFS_NO_MALLOC -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NO_ASSERT "
         "-DhelpMAX_TOPICS=16 -DhelpMAX_OVERRIDE=4 -DhelpBLOCK_TEXT=512 -DhelpBLOCK_RUNS=24 -DHELP_NO_MALLOC "
+        "-DGRAPH_VIEW_NO_RING -DGRAPH_CASCADE_CFG_I32=0 -DGRAPH_CASCADE_CFG_AVG=0 "
         "-DT3_OTA_TARGET_AC707N=1\n"
         "c_SRC_FILES += " + " ".join(f1_srcs) + "\n\ninclude build/fileList.mk",
         "build/Makefile.mk",

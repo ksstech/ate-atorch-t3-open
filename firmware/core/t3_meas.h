@@ -1324,6 +1324,12 @@ typedef struct {
     int  (*ble_acl_add)(void *user_ctx, const char *arg);
     int  (*ble_acl_set_state)(void *user_ctx, uint8_t enable);
     int  (*ble_acl_clear)(void *user_ctx);
+
+    /* Phase G4: Read-only 500 Hz Raw Tier-1 trace export (TRACe:STATus?, TRACe:DATA?) */
+    int  (*trace_get_status)(void *user_ctx, uint32_t *out_count, uint32_t *out_cap,
+                             uint16_t *out_rate_hz, uint32_t *out_span_ms);
+    int  (*trace_read_raw)(void *user_ctx, uint32_t oldest_idx,
+                           int32_t *out_v_mv, int32_t *out_i_ma);
 } t3_meas_ops_t;
 
 #ifdef __cplusplus

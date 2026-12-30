@@ -89,8 +89,12 @@ Tapping any tile briefly flashes **that tile inverted** (accent background, dark
 | **`BACK`** *(dark, no accent bar)* | `MENU` | Return to main `MENU` |
 
 ### Graph Controls
-- **Plot canvas tap (`V+I`, `V+P`, `I+P`):** Quick-cycles `V+I → V+P → I+P → V+I`.
-- **Time-window `<` / `>` zones (`y = 182..213`, left/right edges of stats panel):** Steps between **`5 s`**, **`15 s`**, **`60 s`**, and **`300 s`** on all time-series graphs (`V+I`, `V+P`, `I+P`, `USB/TEMP`, `VIB`, `MIC`; not `RIPPLE`/`SPEC`).
+- **Full-width `240`-column min/max envelope canvas (`y = 22..181`):** Every valid `INA226` sample (`10..500 Hz`) is fed into a `5,000`-sample Raw Tier-1 ring (`10 s` at `500 Hz`, `50 s` at `100 Hz`) plus cascading `30/60/240 s` min/max envelope tiers (`z-comp/graphing`), preserving single-sample spikes across every zoom level.
+- **Time-window `<` / `>` zones (`y = 182..215`, left/right edges of stats panel):** In `LIVE` mode, steps between **`1 s`**, **`6 s`**, **`12 s`**, **`30 s`** *(default)*, **`60 s`**, and **`4 m` (`240 s`)** on all time-series graphs (`V+I`, `V+P`, `I+P`, `USB/TEMP`, `VIB`, `MIC`; not `RIPPLE`/`SPEC`) with round vertical grid divisions (`4` divs on `1 s`/`4 m`, `6` divs on `6/12/30/60 s`).
+- **Zero-copy `HOLD` & touch cursor:**
+  - Tap the **center stats panel (`x = 48..191, y = 182..215`)** or the **top-bar window badge (`H:30S` amber in `HOLD`)** to toggle `HOLD ↔ LIVE` without dropping background sampling.
+  - While in `HOLD`: tap anywhere on the plot canvas (`x = 0..239, y = 22..181`) to place the vertical cursor line and read exact time offset (`-12.5S`, `-250MS`) + channel values; tap amber `<` / `>` to step the cursor `±4 px`; tap center stats panel or badge to resume `LIVE`. Switching pages or running `RESET STATS` / `*RST` exits `HOLD` automatically.
+- **Plot canvas tap in `LIVE` (`V+I`, `V+P`, `I+P`):** Quick-cycles `V+I → V+P → I+P → V+I`.
 - **Footer:** `MENU` | `PREV` | `NEXT` (on `GRAPHS` sub-menu: `MENU` | `HOME` | `NEXT`).
 
 ---

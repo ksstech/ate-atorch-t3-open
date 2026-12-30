@@ -38,18 +38,19 @@ PRELUDE = r"""
 #include "t3_evlog.h"
 #include "t3_meas.h"
 #include "t3_nvcal.h"
+#include "graph_cascade.h"
 
 typedef int OS_MUTEX;
-static OS_MUTEX s_cfg_mutex, s_snap_mutex;
+static OS_MUTEX s_cfg_mutex, s_snap_mutex, s_graph_mutex;
 static t3_nvcal_engine_t  s_nvcal;
 static t3_att_cal_t       s_acc_cal;
 static t3_ripple_cal_t    s_ripp_cal;
 static t3_trim_cal_t      s_trim_cal;
 static t3_meas_snapshot_t s_snap;
 static uint8_t  s_i_rev_auto, s_board, s_cal_ram_mask;
-static struct { int32_t i_ma[T3_HIST_FAST_LEN]; } s_hfast;
-static struct { int32_t i_ma[T3_HIST_SLOW_LEN]; } s_hslow;
-static int64_t s_acc_i;
+static graph_cascade_t s_cas_pwr;
+static uint8_t s_pwr_t1[64U * 4U];
+static uint8_t s_pwr_e0[16U * 8U];
 static t3_board_guard_t s_board_guard;
 static t3_adv_state_t   s_adv;
 static t3_popup_state_t s_popup;
@@ -65,7 +66,7 @@ static void (*g_other)(void);
 /* Start the other task from call g_start_at on, once it can take both mutexes. */
 static void maybe_switch(void)
 {
-    if (!g_started && g_calls >= g_start_at && !s_cfg_mutex && !s_snap_mutex) {
+    if (!g_started && g_calls >= g_start_at && !s_cfg_mutex && !s_snap_mutex && !s_graph_mutex) {
         g_started = 1;
         g_other();
     }
@@ -74,7 +75,8 @@ static int os_mutex_pend(OS_MUTEX *m, int timeout)
 {
     (void)timeout;
     maybe_switch();
-    if (*m || (m == &s_cfg_mutex && s_snap_mutex)) g_bad_lock = 1; /* order: cfg -> snap */
+    if (*m || (m == &s_cfg_mutex && (s_snap_mutex || s_graph_mutex)) ||
+        (m == &s_snap_mutex && s_graph_mutex)) g_bad_lock = 1; /* order: cfg -> snap -> graph */
     *m = 1;
     g_calls++;
     return 0;
@@ -145,15 +147,37 @@ static int run(const char *name, void (*first)(void), void (*other)(void))
 static int late_board(void)
 {
     g_started = 1; /* no switching here */
+    graph_cascade_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.u8RawCh = 2U; cfg.u8DerCh = 0U; cfg.u16ActiveRate_hz = 100U;
+    cfg.u32T1Cap = 64U; cfg.pvT1Buf = s_pwr_t1;
+    cfg.asCh[0] = (graph_ch_desc_t){ graphCH_U16, graphCH_U16, 1U, false, 0 };
+    cfg.asCh[1] = (graph_ch_desc_t){ graphCH_I16, graphCH_I16, 1U, false, 0 };
+    cfg.u8NumTiers = 1U;
+    cfg.asTiers[0] = (graph_tier_cfg_t){ 200U, 16U, graphENV_MINMAX, s_pwr_e0 };
+    vGraphCascadeInit(&s_cas_pwr, &cfg);
+
     s_trim_cal.i_rev_mode = T3_I_REV_AUTO;
     s_board = T3_BOARD_UNKNOWN; s_i_rev_auto = 0U;
-    s_snap.ibus_ua = -1000000; s_acc_i = -3000;
-    for (int i = 0; i < (int)T3_HIST_FAST_LEN; i++) s_hfast.i_ma[i] = -1000 - i;
-    for (int i = 0; i < (int)T3_HIST_SLOW_LEN; i++) s_hslow.i_ma[i] = -2000 - i;
+    s_snap.ibus_ua = -1000000;
+    for (int i = 0; i < 60; i++) {
+        int32_t raw[2] = { 5000, -1000 - i };
+        vGraphCascadePush(&s_cas_pwr, raw);
+    }
     sampler_set_board(T3_BOARD_BMP280, 0U);
-    int bad = (s_snap.ibus_ua != 1000000 || s_acc_i != 3000);
-    for (int i = 0; i < (int)T3_HIST_FAST_LEN; i++) bad |= (s_hfast.i_ma[i] != 1000 + i);
-    for (int i = 0; i < (int)T3_HIST_SLOW_LEN; i++) bad |= (s_hslow.i_ma[i] != 2000 + i);
+    int bad = (s_snap.ibus_ua != 1000000);
+    for (uint32_t i = 0U; i < 60U; i++) {
+        int32_t out[2] = { 0, 0 };
+        uint8_t m = 0U;
+        if (!bGraphCascadeReadRaw(&s_cas_pwr, i, out, &m) || out[1] != (int32_t)(1000U + i)) bad = 1;
+    }
+    uint16_t cmin[2U * 16U], cmax[2U * 16U];
+    uint8_t cval[16U];
+    graph_val_cache_t cache;
+    memset(&cache, 0, sizeof(cache));
+    cache.u16Cols = 16U; cache.pu16Min = cmin; cache.pu16Max = cmax; cache.pu8ValidMask = cval;
+    vGraphCascadeQueryWindow(&s_cas_pwr, 3200U, NULL, 0U, &cache);
+    if (cache.ai32WinMin[1] != 1000 || cache.ai32WinMax[1] != 1059) bad = 1;
     if (bad) printf("late board detection left mixed directions\n");
     return bad;
 }
@@ -231,8 +255,11 @@ class CalLoadReverseRaceTest(unittest.TestCase):
             c_file, exe = pathlib.Path(tmp, "race.c"), pathlib.Path(tmp, "race")
             c_file.write_text(code, encoding="utf-8")
             cmd = shlex.split(os.environ.get("CC", "cc")) + [
-                "-std=c99", "-O1", "-Wall", "-Wextra", "-Werror", f"-I{CORE}", "-o", str(exe),
-                str(c_file), str(CORE / "t3_nvcal.c"), str(CORE / "t3_att.c"), "-lm"]
+                "-std=c99", "-O1", "-Wall", "-Wextra", "-Werror",
+                "-DGRAPH_CASCADE_CFG_I32=0", "-DGRAPH_CASCADE_CFG_AVG=0",
+                f"-I{CORE}", f"-I{REPO_ROOT / 'vendor' / 'graphing'}", "-o", str(exe),
+                str(c_file), str(CORE / "t3_nvcal.c"), str(CORE / "t3_att.c"),
+                str(REPO_ROOT / "vendor" / "graphing" / "graph_cascade.c"), "-lm"]
             cc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             self.assertEqual(cc.returncode, 0, "\n" + cc.stderr)
             res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)

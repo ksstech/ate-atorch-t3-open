@@ -28,6 +28,8 @@
 #include "t3_help.h"
 #include "t3_ota.h"
 #include "t3_ble_acl.h"
+#include "graph_cascade.h"
+#include "graph_view.h"
 
 /* Static 704 KiB backing store for LittleFS 1 -> 0 NOR simulator (0x140000..0x1EFFFF). */
 static uint8_t s_lfs_nor_mem[T3_FS_SIZE_BYTES];
@@ -2263,6 +2265,29 @@ static int mock_ens_ack(void *ctx)   { return ((mock_board_bus_t *)ctx)->ens_ack
 static uint8_t mock_identify(mock_board_bus_t *bus)
 {
     return t3_board_identify(bus, mock_bmp_id_ok, mock_bmp_ack, mock_ens_ack);
+}
+
+static int g4_mock_trace_stat(void *ctx, uint32_t *cnt, uint32_t *cap,
+                              uint16_t *rate, uint32_t *span)
+{
+    const graph_cascade_t *cas = (const graph_cascade_t *)ctx;
+    if (!cas) return -1;
+    if (cnt)  *cnt  = cas->u32T1Count;
+    if (cap)  *cap  = cas->sCfg.u32T1Cap;
+    if (rate) *rate = cas->u16ActiveRate_hz;
+    if (span) *span = cas->u16ActiveRate_hz ? ((cas->u32T1Count * 1000U) / cas->u16ActiveRate_hz) : 0U;
+    return 0;
+}
+
+static int g4_mock_trace_read(void *ctx, uint32_t idx, int32_t *v_mv, int32_t *i_ma)
+{
+    const graph_cascade_t *cas = (const graph_cascade_t *)ctx;
+    int32_t vals[graphCASCADE_MAX_CH];
+    uint8_t mask = 0U;
+    if (!cas || !bGraphCascadeReadRaw(cas, idx, vals, &mask)) return -1;
+    if (v_mv) *v_mv = vals[0];
+    if (i_ma) *i_ma = vals[1];
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -8023,6 +8048,133 @@ int main(int argc, char **argv)
         assert(n_ok == T3_ZDLG_BTN_W * T3_ZDLG_BTN_H && n_no == n_ok);
         assert(t3_zdlg_hit(60, 150) == NO && t3_zdlg_hit(180, 150) == OK);
         g_pass += 9;
+    }
+
+    /* 49. Phase G4: TRACe:STATus? / TRACe:DATA?, 500 Hz spike retention, REVERSE negation, HOLD */
+    {
+        static uint8_t  t1_buf[5000U * 4U];
+        static uint8_t  e30_buf[240U * 12U];
+        static uint8_t  e60_buf[240U * 12U];
+        static uint8_t  e240_buf[240U * 12U];
+        static uint16_t vc_min[3U * 240U];
+        static uint16_t vc_max[3U * 240U];
+        static uint8_t  vc_val[240U];
+
+        /* Local derive callback matching t3_sampler.c */
+        struct g4_trace_ctx {
+            graph_cascade_t cas;
+        };
+        static struct g4_trace_ctx g4;
+
+        /* Derive P_mW = round(V_mV * |I_mA| / 1000) */
+        graph_cascade_cfg_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.u8RawCh          = 2U;
+        cfg.u8DerCh          = 0U;
+        cfg.u16ActiveRate_hz = 500U;
+        cfg.u32T1Cap         = 5000U;
+        cfg.pvT1Buf          = t1_buf;
+        cfg.asCh[0]          = (graph_ch_desc_t){ graphCH_U16, graphCH_U16, 1U, false, 0 };
+        cfg.asCh[1]          = (graph_ch_desc_t){ graphCH_I16, graphCH_I16, 1U, false, 0 };
+        cfg.u8NumTiers       = 3U;
+        cfg.asTiers[0]       = (graph_tier_cfg_t){ 125U,  240U, graphENV_MINMAX, e30_buf };
+        cfg.asTiers[1]       = (graph_tier_cfg_t){ 250U,  240U, graphENV_MINMAX, e60_buf };
+        cfg.asTiers[2]       = (graph_tier_cfg_t){ 1000U, 240U, graphENV_MINMAX, e240_buf };
+        vGraphCascadeInit(&g4.cas, &cfg);
+
+        /* Push 6,000 samples @ 500 Hz (12 s total): 1-sample spike (+12500 mV, +4200 mA)
+         * at sample 200 (11.6 s old -> in envelope only) AND at sample 5800 (0.4 s old -> in Raw T1) */
+        for (uint32_t k = 0U; k < 6000U; k++) {
+            int32_t s[2] = { 5000, 1000 };
+            if (k == 200U || k == 5800U) {
+                s[0] = 12500;
+                s[1] = 4200;
+            }
+            vGraphCascadePush(&g4.cas, s);
+        }
+        assert(g4.cas.u32T1Count == 5000U);
+
+        /* Query across all 6 Phase G4 windows: 1s, 6s, 12s, 30s, 60s, 240s */
+        const uint32_t wins_ms[6] = { 1000U, 6000U, 12000U, 30000U, 60000U, 240000U };
+        const uint8_t ch_vi[2] = { 0U, 1U };
+        graph_val_cache_t cache;
+        memset(&cache, 0, sizeof(cache));
+        cache.u16Cols      = 240U;
+        cache.pu16Min      = vc_min;
+        cache.pu16Max      = vc_max;
+        cache.pu8ValidMask = vc_val;
+        for (int wi = 0; wi < 6; wi++) {
+            vGraphCascadeQueryWindow(&g4.cas, wins_ms[wi], ch_vi, 2U, &cache);
+            assert((cache.u8WinValidMask & 0x03U) == 0x03U);
+            assert(cache.ai32WinMax[0] == 12500);
+            assert(cache.ai32WinMax[1] == 4200);
+        }
+
+        /* Verify 12 s hybrid stitch captures BOTH spikes (one in envelope left, one in T1 right) */
+        vGraphCascadeQueryWindow(&g4.cas, 12000U, ch_vi, 2U, &cache);
+        int saw_left = 0, saw_right = 0;
+        for (uint16_t col = 0U; col < 240U; col++) {
+            int32_t mn = 0, mx = 0;
+            if (bGraphValCacheGetCol(&cache, col, 0U, &mn, &mx) && mx == 12500) {
+                if (col < 30U) saw_left = 1;
+                if (col > 210U) saw_right = 1;
+            }
+        }
+        assert(saw_left && saw_right);
+
+        /* Zero-copy HOLD freezes cache against further queries */
+        vGraphValCacheSetHold(&cache, true);
+        int32_t held_max_v = cache.ai32WinMax[0];
+        int32_t hi_s[2] = { 28000, 5000 };
+        vGraphCascadePush(&g4.cas, hi_s);
+        vGraphCascadeQueryWindow(&g4.cas, 1000U, ch_vi, 2U, &cache);
+        assert(cache.ai32WinMax[0] == held_max_v);
+        vGraphValCacheSetHold(&cache, false);
+
+        /* REVERSE sign-flip: negate channel 1 (I) across Raw T1 + open acc + all envelope tiers */
+        vGraphCascadeNegateCh(&g4.cas, 1U);
+        vGraphCascadeQueryWindow(&g4.cas, 30000U, ch_vi, 2U, &cache);
+        assert(cache.ai32WinMin[1] == -5000);
+        assert(cache.ai32WinMax[1] == -1000);
+
+        /* Verify SCPI TRACe:STATus? and TRACe:DATA? end-to-end */
+        t3_meas_ops_t t_ops = s_mock_ops;
+        t_ops.trace_get_status = g4_mock_trace_stat;
+        t_ops.trace_read_raw   = g4_mock_trace_read;
+        t3_scpi_config_t tcfg = {
+            .serial = "000001", .fw_version = T3_FW_VERSION,
+            .num_chans = 1, .meas_ops = &t_ops, .meas_ctx = &g4.cas,
+        };
+        assert(t3_scpi_global_init(&tcfg) == 0);
+        t3_scpi_chan_t tch;
+        tx_capture_t tcap;
+        cap_clear(&tcap);
+        t3_scpi_chan_init(&tch, 0, cap_write, &tcap);
+
+        send_and_expect(&tch, &tcap, "TRAC:STAT?\n", "5000,5000,500,10000\n");
+        /* Last sample (idx=4999) is our pushed hi_s {28000, -5000} after REVERSE negation */
+        send_and_expect(&tch, &tcap, "TRAC:DATA? 4999,1\n", "1,5000;28000,-5000\n");
+        /* Default args -> 12 samples starting at 0, reply < 240 B */
+        cap_clear(&tcap);
+        t3_scpi_chan_feed(&tch, (const uint8_t *)"TRAC:DATA?\n", 11);
+        assert(strncmp(tcap.buf, "12,5000;5000,-1000;", 19) == 0);
+        assert(tcap.len < 240U);
+        /* Explicit count 10 -> valid and < 240 B */
+        cap_clear(&tcap);
+        t3_scpi_chan_feed(&tch, (const uint8_t *)"TRAC:DATA? 0,10\n", 16);
+        assert(strncmp(tcap.buf, "10,5000;", 8) == 0);
+        assert(tcap.len < 240U);
+        /* EOF: start >= total -> 0,5000 */
+        send_and_expect(&tch, &tcap, "TRAC:DATA? 5000,4\n", "0,5000\n");
+        /* Out-of-range count (>12 or <1) and negative start -> -222 */
+        send_and_expect(&tch, &tcap, "TRAC:DATA? 0,13\n", "\n");
+        send_and_expect(&tch, &tcap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
+        send_and_expect(&tch, &tcap, "TRAC:DATA? 0,0\n", "\n");
+        send_and_expect(&tch, &tcap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
+        send_and_expect(&tch, &tcap, "TRAC:DATA? -1,1\n", "\n");
+        send_and_expect(&tch, &tcap, "SYST:ERR?\n", "-222,\"Data out of range\"\n");
+        send_and_expect(&tch, &tcap, "SYST:ERR?\n", "0,\"No error\"\n");
+        g_pass += 8;
     }
 
     printf("[test_scpi] PASS: %d assertions passed.\n", g_pass);

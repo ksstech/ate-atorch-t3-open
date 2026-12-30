@@ -2408,6 +2408,66 @@ static const scpi_par_t pDlogRead[] = {
     { "count",     scpiT_INT, 0, NULL, 0, 0, 0, NULL },
 };
 
+static const scpi_par_t pTraceData[] = {
+    { "start", scpiT_INT, scpiPF_OPT, NULL, 0, 0, 0, NULL },
+    { "count", scpiT_INT, scpiPF_OPT, NULL, 0, 0, 0, NULL },
+};
+
+static int fn_trace_stat_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    if (!s_ops || !s_ops->trace_get_status) return -200;
+    uint32_t cnt = 0U, cap = 0U, span_ms = 0U;
+    uint16_t rate_hz = 0U;
+    int rc = s_ops->trace_get_status(s_ops_ctx, &cnt, &cap, &rate_hz, &span_ms);
+    if (rc != 0) return rc;
+    vScpiReply(x, "%lu,%lu,%u,%lu",
+               (unsigned long)cnt, (unsigned long)cap,
+               (unsigned)rate_hz, (unsigned long)span_ms);
+    return 0;
+}
+
+static int fn_trace_data_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    if (!s_ops || !s_ops->trace_get_status || !s_ops->trace_read_raw) return -200;
+    int32_t start = bScpiGiven(x, 0) ? v[0].i : 0;
+    int32_t want  = bScpiGiven(x, 1) ? v[1].i : 12;
+    if (start < 0 || want < 1 || want > 12) return -222;
+
+    uint32_t total = 0U, cap = 0U, span_ms = 0U;
+    uint16_t rate_hz = 0U;
+    int rc = s_ops->trace_get_status(s_ops_ctx, &total, &cap, &rate_hz, &span_ms);
+    if (rc != 0) return rc;
+
+    if ((uint32_t)start >= total) {
+        vScpiReply(x, "0,%lu", (unsigned long)total);
+        return 0;
+    }
+
+    char pairs[224];
+    size_t pos = 0U;
+    pairs[0] = '\0';
+    uint32_t ret_n = 0U;
+    for (int32_t i = 0; i < want && ((uint32_t)start + (uint32_t)i) < total; i++) {
+        int32_t v_mv = 0, i_ma = 0;
+        if (s_ops->trace_read_raw(s_ops_ctx, (uint32_t)start + (uint32_t)i, &v_mv, &i_ma) != 0) {
+            break;
+        }
+        char item[32];
+        int iw = snprintf(item, sizeof(item), ";%ld,%ld", (long)v_mv, (long)i_ma);
+        if (iw <= 0 || pos + (size_t)iw >= 216U) {
+            break;
+        }
+        memcpy(pairs + pos, item, (size_t)iw);
+        pos += (size_t)iw;
+        pairs[pos] = '\0';
+        ret_n++;
+    }
+    vScpiReply(x, "%lu,%lu%s", (unsigned long)ret_n, (unsigned long)total, pairs);
+    return 0;
+}
+
 static const scpi_par_t pSystHelp[] = {
     { "topic",      scpiT_STR, scpiPF_OPT, NULL, 0, 0, 0, NULL },
     { "start_line", scpiT_INT, scpiPF_OPT, NULL, 0, 0, 0, NULL },
@@ -2557,6 +2617,8 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "DATA:LOG:CLEar",                0, NULL,      0, fn_dlog_clear,     NULL, 0, NULL,                "remove /log/meas.{bin,old} and /log/events.{csv,old} (-221 while active)" },
     { "DATA:LOG:STATus",               0, NULL,      0, NULL,              NULL, 0, fn_dlog_stat_q,      "logger status: ACTIVE,INT_MS,MODE,RECS,BYTES,DROPS,EVENTS" },
     { "DATA:LOG:READ",                 0, NULL,      0, NULL,              pDlogRead, 2, fn_dlog_read_q, "read 1..3 logged records: ret_n,total[;idx,ts_ms,syn,V,A,W,C]" },
+    { "TRACe:STATus",                  0, NULL,      0, NULL,              NULL, 0, fn_trace_stat_q,      "raw Tier-1 trace status: count,cap,rate_hz,span_ms" },
+    { "TRACe:DATA",                    0, NULL,      0, NULL,              pTraceData, 2, fn_trace_data_q,"read 1..12 raw Tier-1 samples: ret_n,total[;v_mv,i_ma]..." },
     { "FETCh",                         0, NULL, 0, NULL,            NULL, 0, fn_fetch_q,           "CSV: V,A,W,Ah,Wh,D+,D-,C" },
     { "DIAG:TOUCh:TAP",                0, pDiagTap,   2, fn_diag_tap,   NULL, 0, NULL,             "DIAG (unlock): inject logical touch tap x,y" },
     { "DIAG:TOUCh:SWIPe",              0, pDiagSwipe, 4, fn_diag_swipe, NULL, 0, NULL,             "DIAG (unlock): inject logical touch swipe" },

@@ -228,6 +228,8 @@ Audio capture streams mic audio over dedicated BLE Notify characteristic **`6E40
 | `DATA:LOG:CLEar` | — | Remove `/log/meas.bin`, `/log/meas.old`, `/log/events.csv`, and `/log/events.old` (`LOG_CLEAR`, `v1=removed_count`; `-200` unmounted, `-221` while `DATA:LOG` active) |
 | `DATA:LOG:STATus?` | `ACTIVE=<0\|1>,INT_MS=<u32>,MODE=<CIRC\|STOP>,RECS=<u32>,BYTES=<u32>,DROPS=<u32>,EVENTS=<0\|1>` | Flush pending staged records and return active `/log/meas.bin` record/byte counts and ring drop counter |
 | `DATA:LOG:READ? <start_idx>,<count>` | `<ret_n>,<total_recs>[;<idx>,<ts_ms>,<synced>,<V %.4f>,<A %.4f>,<W %.4f>,<C %.1f>]...` | Read `1..3` CRC-8-verified records from `/log/meas.bin` in a single `< 245`-char line (`9.91E37` for `<C>` on NTC fault; `0,<total_recs>` at/past end). Errors: `-200` unmounted / CRC-8 error, `-222` `<start_idx> < 0` or `<count>` outside `1..3` |
+| `TRACe:STATus?` | `<count>,<cap>,<rate_hz>,<span_ms>` | Read-only Release query for the `INA226` Raw Tier-1 circular buffer (`5,000` samples = `10,000 ms` at `500 Hz`, `50,000 ms` at `100 Hz`) |
+| `TRACe:DATA? [<start>[,<count>]]` | `<ret_n>,<total>[;<v_mv>,<i_ma>]...` | Read `1..12` oldest-first Raw Tier-1 `(V_mV, I_mA)` samples starting at `<start>` (defaults `0,12`, clamped `< 240 B`; returns `0,<total>` at/past end; `-222` if `<start> < 0` or `<count>` outside `1..12`) |
 
 ---
 
