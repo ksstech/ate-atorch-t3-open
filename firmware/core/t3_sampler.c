@@ -193,7 +193,10 @@ static uint16_t          s_rot_cand_deg   = 0;
 static uint8_t           s_rot_cand_ticks = 0;
 static t3_att_cal_t      s_acc_cal        = { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
 static t3_ripple_cal_t   s_ripp_cal       = { 1.0f, 0.0f, 0.0f, 0.0f };
-static t3_trim_cal_t     s_trim_cal       = { 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+static t3_trim_cal_t     s_trim_cal       = { 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, T3_I_REV_AUTO };
+static uint8_t           s_i_rev_auto     = 0U; /* default direction of s_board */
+static uint8_t           s_board          = T3_BOARD_UNKNOWN;
+static t3_board_guard_t  s_board_guard; /* sampler task only */
 static t3_oem_cal_t      s_oem_cal        = { 1.0f, 1.0f, 0.0f, 0.0f };
 static uint8_t           s_oem_cal_valid  = 0U;
 static t3_nvcal_engine_t s_nvcal;
@@ -287,6 +290,62 @@ static uint32_t cal_now_epoch_s(void)
     return synced ? (uint32_t)(ts_ms / 1000ULL) : 0U;
 }
 
+/* Effective current direction. Call with s_snap_mutex held. */
+static uint8_t i_reverse_locked(void)
+{
+    return t3_meas_i_reverse_eff(s_trim_cal.i_rev_mode, s_i_rev_auto);
+}
+
+static uint8_t i_dir_locked(void)
+{
+    return t3_meas_i_dir_state(s_board, s_trim_cal.i_rev_mode, s_board_guard.tries);
+}
+
+/* Re-express everything in RAM that holds signed current, so the graphs never mix two directions.
+ * Call with s_snap_mutex held whenever the effective direction changes. */
+static void flip_current_locked(void)
+{
+    t3_meas_flip_current(&s_snap);
+    for (uint32_t i = 0U; i < T3_HIST_FAST_LEN; i++) s_hfast.i_ma[i] = -s_hfast.i_ma[i];
+    for (uint32_t i = 0U; i < T3_HIST_SLOW_LEN; i++) s_hslow.i_ma[i] = -s_hslow.i_ma[i];
+    s_acc_i = -s_acc_i;
+}
+
+static void sampler_set_board(uint8_t board)
+{
+    os_mutex_pend(&s_snap_mutex, 0);
+    uint8_t old_rev = i_reverse_locked();
+    s_board      = board;
+    s_i_rev_auto = t3_meas_i_reverse_auto(board);
+    if (i_reverse_locked() != old_rev) flip_current_locked();
+    os_mutex_post(&s_snap_mutex);
+}
+
+/* 2 Hz: retry an unknown board, then warn while AUTO relies on the fallback direction. */
+static void sampler_board_guard(uint32_t now_ms)
+{
+    t3_board_act_t act = t3_board_guard_step(&s_board_guard, s_board, t3_sampler_get_curr_rev_mode());
+    if (act == T3_BOARD_ACT_RETRY) {
+        uint8_t board = t3_bsp_detect_board();
+        if (board != T3_BOARD_UNKNOWN) {
+            sampler_set_board(board);
+            t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "BOARD_LATE", (int32_t)board,
+                                 (int32_t)s_board_guard.tries);
+        }
+    } else if (act == T3_BOARD_ACT_WARN) {
+        os_mutex_pend(&s_snap_mutex, 0);
+        /* Wait for a visible advisory (e.g. USB HID) to finish instead of replacing it. */
+        if (!s_adv.active && t3_adv_show(&s_adv, &s_popup, T3_BOARD_UNK_TEXT, T3_BOARD_UNK_MS, 1U, now_ms) == 0) {
+            s_adv_seq++;
+            s_board_guard.warned = 1U;
+        }
+        os_mutex_post(&s_snap_mutex);
+        if (s_board_guard.warned) {
+            t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "BOARD_UNK", 0, 0);
+        }
+    }
+}
+
 static int sampler_nvcal_load_apply(void)
 {
     t3_att_cal_t    limu;
@@ -295,20 +354,24 @@ static int sampler_nvcal_load_apply(void)
     os_mutex_pend(&s_cfg_mutex, 0);
     int rc = t3_nvcal_load(&s_nvcal, &limu, &lripp, &ltrim);
     t3_nvcal_status_t pst = s_nvcal.persisted;
-    os_mutex_post(&s_cfg_mutex);
     if (rc != 0) {
+        os_mutex_post(&s_cfg_mutex);
         t3_sampler_log_event(T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 0);
         return -200;
     }
+    /* Keep s_cfg_mutex until RAM matches the record, or a REVERSE tap in between would be undone. */
     os_mutex_pend(&s_snap_mutex, 0);
     s_acc_cal      = limu;
     s_ripp_cal     = lripp;
+    uint8_t old_rev = i_reverse_locked();
     s_trim_cal     = ltrim;
+    if (i_reverse_locked() != old_rev) flip_current_locked();
     s_cal_ram_mask = pst.valid ? pst.valid_mask : 0U;
     s_cal_imu_ts   = pst.valid ? pst.imu_epoch_s : 0U;
     s_cal_ripp_ts  = pst.valid ? pst.ripp_epoch_s : 0U;
     s_cal_trim_ts  = pst.valid ? pst.trim_epoch_s : 0U;
     os_mutex_post(&s_snap_mutex);
+    os_mutex_post(&s_cfg_mutex);
     if (pst.valid) {
         t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "NVCAL_LOAD",
                              (int32_t)pst.seq, (int32_t)pst.valid_mask);
@@ -663,6 +726,10 @@ static void sampler_task(void *priv)
         t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "OEM_CAL", oem_voff_uv, oem_iz_ua);
     }
 
+    const t3_sensor_inventory_t *boot_inv = t3_bsp_get_inventory();
+    sampler_set_board(boot_inv->bmp280_ok ? T3_BOARD_BMP280 :
+                      boot_inv->ens220_ok ? T3_BOARD_ENS220 : T3_BOARD_UNKNOWN);
+
     t3_nvcal_init(&s_nvcal, &s_bsp_nvcal_ops, NULL);
     (void)sampler_nvcal_load_apply();
 
@@ -973,7 +1040,8 @@ static void sampler_task(void *priv)
             }
             if (ina_rc == 0 && m.valid) {
                 int32_t v_uv = t3_meas_apply_vbus_uv(m.raw_bus, s_v_uv_per_lsb, s_v_offset_uv);
-                /* Native INA226 raw_shunt: Bottom USB-C (female, IN) -> Top USB-C (male, OUT) is +A */
+                /* Bottom USB-C (female, IN) -> Top USB-C (male, OUT) is +A. Native INA226 polarity on
+                 * ENS220 boards; BMP280 boards have the shunt side mirrored (SENSe:CURRent:REVerse:AUTO). */
                 int32_t raw_i_ua = (int32_t)((float)m.raw_shunt * s_i_ua_per_lsb);
 
                 if (t3_curr_zero_step(&curr_zero, raw_i_ua, now_ms, &s_i_zero_ua)) {
@@ -989,7 +1057,9 @@ static void sampler_task(void *priv)
                 }
 
                 os_mutex_pend(&s_snap_mutex, 0);
-                int32_t i_ua = t3_curr_db_apply(&s_curr_db, raw_i_ua - s_i_zero_ua);
+                uint8_t i_rev = i_reverse_locked();
+                int32_t i_ua = t3_curr_db_apply(&s_curr_db,
+                                                t3_meas_apply_ibus_ua(raw_i_ua, s_i_zero_ua, i_rev));
                 uint8_t db_in_zero = s_curr_db.in_zero;
                 t3_samp_pace_record_sample(&s_pace, now_ms);
                 os_mutex_post(&s_snap_mutex);
@@ -1006,10 +1076,13 @@ static void sampler_task(void *priv)
                 }
                 uint64_t sess_ms = t3_sess_timer_step(&sess_tmr, dt_us);
                 os_mutex_pend(&s_snap_mutex, 0);
+                /* The direction may have changed while the mutex was released above. */
+                i_ua = t3_meas_resign_ibus_ua(i_ua, i_rev, i_reverse_locked());
                 s_snap.seq++;
                 s_snap.timestamp_ms    = now_ms;
                 s_snap.session_time_ms = sess_ms;
                 s_snap.ina_valid       = 1;
+                s_snap.i_dir           = i_dir_locked();
                 s_snap.vbus_uv      = v_uv;
                 s_snap.ibus_ua      = i_ua;
                 s_snap.power_uw     = p_uw;
@@ -1203,10 +1276,14 @@ static void sampler_task(void *priv)
             int64_t l_p_uw   = s_snap.power_uw;
             uint8_t l_tmp_ok = s_snap.temp_valid;
             int16_t l_tmp_dc = s_snap.temp_deci_c;
+            uint8_t l_i_dir  = i_dir_locked();
             os_mutex_post(&s_snap_mutex);
-            t3_fs_sampler_tick(&s_fs, now_ms, l_ts, l_syn,
-                               l_ina_ok, l_v_uv, l_i_ua, l_p_uw,
-                               l_tmp_ok, l_tmp_dc);
+            /* Records on flash cannot be corrected later: wait until the direction is settled. */
+            if (l_i_dir != T3_I_DIR_PENDING) {
+                t3_fs_sampler_tick(&s_fs, now_ms, l_ts, l_syn,
+                                   l_ina_ok, l_v_uv, l_i_ua, l_p_uw,
+                                   l_tmp_ok, l_tmp_dc, (l_i_dir == T3_I_DIR_FALLBACK) ? 1U : 0U);
+            }
         }
 
         /* 3. 5 Hz (200 ms drift-free cadence) history ring buffer + SC7A20 (R1-15, R2-03) */
@@ -1297,6 +1374,7 @@ static void sampler_task(void *priv)
             if ((uint32_t)(now_ms - last_baro_ms) >= 500U) {
                 last_baro_ms = now_ms;
             }
+            sampler_board_guard(now_ms);
             t3_baro_sample_t baro;
             if (t3_bsp_read_baro(&baro, s_sea_level_pa) == 0 && baro.valid && baro.pressure_pa > 0U) {
                 os_mutex_pend(&s_snap_mutex, 0);
@@ -2167,6 +2245,96 @@ static int ops_ripp_cal_clear(void *ctx)
     return 0;
 }
 
+static int ops_curr_rev_set(void *ctx, uint8_t mode)
+{
+    (void)ctx;
+    if (mode > T3_I_REV_OFF) return -224;
+    uint32_t now_ep = cal_now_epoch_s();
+    os_mutex_pend(&s_snap_mutex, 0);
+    uint8_t old_rev = i_reverse_locked();
+    s_trim_cal.i_rev_mode = mode;
+    uint8_t rev = i_reverse_locked();
+    if (rev != old_rev) flip_current_locked();
+    s_cal_ram_mask      |= (uint8_t)T3_NVCAL_MASK_TRIM;
+    s_cal_trim_ts        = now_ep;
+    os_mutex_post(&s_snap_mutex);
+    t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "CFG_I_REV", (int32_t)rev, (int32_t)mode);
+    return 0;
+}
+
+static int ops_curr_rev_get(void *ctx, uint8_t *reverse)
+{
+    (void)ctx;
+    if (!reverse) return -200;
+    os_mutex_pend(&s_snap_mutex, 0);
+    *reverse = i_reverse_locked();
+    os_mutex_post(&s_snap_mutex);
+    return 0;
+}
+
+uint8_t t3_sampler_get_curr_rev_mode(void)
+{
+    os_mutex_pend(&s_snap_mutex, 0);
+    uint8_t mode = s_trim_cal.i_rev_mode;
+    os_mutex_post(&s_snap_mutex);
+    return mode;
+}
+
+uint8_t t3_sampler_get_board(void)
+{
+    os_mutex_pend(&s_snap_mutex, 0);
+    uint8_t board = s_board;
+    os_mutex_post(&s_snap_mutex);
+    return board;
+}
+
+static int ops_curr_rev_board_get(void *ctx, uint8_t *board, uint8_t *i_dir)
+{
+    (void)ctx;
+    if (!board || !i_dir) return -200;
+    os_mutex_pend(&s_snap_mutex, 0);
+    *board = s_board;
+    *i_dir = i_dir_locked();
+    os_mutex_post(&s_snap_mutex);
+    return 0;
+}
+
+static int ops_curr_rev_auto_get(void *ctx, uint8_t *is_auto)
+{
+    (void)ctx;
+    if (!is_auto) return -200;
+    *is_auto = (t3_sampler_get_curr_rev_mode() == T3_I_REV_AUTO) ? 1U : 0U;
+    return 0;
+}
+
+uint8_t t3_sampler_get_curr_reverse(void)
+{
+    uint8_t rev = 0U;
+    (void)ops_curr_rev_get(NULL, &rev);
+    return rev;
+}
+
+void t3_sampler_cycle_curr_reverse_local(void)
+{
+    uint8_t cur  = t3_sampler_get_curr_rev_mode();
+    uint8_t mode = (cur == T3_I_REV_AUTO) ? T3_I_REV_ON :
+                   (cur == T3_I_REV_ON)   ? T3_I_REV_OFF : T3_I_REV_AUTO;
+    uint32_t now_ep = cal_now_epoch_s();
+    os_mutex_pend(&s_cfg_mutex, 0);
+    int rc = t3_nvcal_save_i_rev_mode(&s_nvcal, mode, now_ep);
+    t3_nvcal_status_t pst = s_nvcal.persisted;
+    if (rc == 0) (void)ops_curr_rev_set(NULL, mode); /* under s_cfg_mutex, so CAL:STOR cannot save the old direction */
+    os_mutex_post(&s_cfg_mutex);
+    if (rc != 0) {
+        /* Not on flash: keep the old direction so the screen matches what a reboot restores. */
+        t3_sampler_log_event(T3_EVSEV_ERR, T3_EVSRC_SYS, "NVCAL_ERR", rc, 1);
+        (void)t3_sampler_adv_show("REVERSE|NOT SAVED", T3_DIAG_ADV_AUTO_MS, 1U);
+        return;
+    }
+    t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "NVCAL_SAVE",
+                         (int32_t)pst.seq, (int32_t)pst.valid_mask);
+}
+
 static int ops_cal_store(void *ctx)
 {
     (void)ctx;
@@ -2176,6 +2344,7 @@ static int ops_cal_store(void *ctx)
     uint8_t         mask;
     uint32_t        imu_ts, ripp_ts, trim_ts;
 
+    os_mutex_pend(&s_cfg_mutex, 0);
     os_mutex_pend(&s_snap_mutex, 0);
     c_imu   = s_acc_cal;
     c_ripp  = s_ripp_cal;
@@ -2186,7 +2355,6 @@ static int ops_cal_store(void *ctx)
     trim_ts = s_cal_trim_ts;
     os_mutex_post(&s_snap_mutex);
 
-    os_mutex_pend(&s_cfg_mutex, 0);
     int rc = t3_nvcal_save(&s_nvcal, mask,
                            &c_imu, imu_ts,
                            &c_ripp, ripp_ts,
@@ -4111,6 +4279,10 @@ static const t3_meas_ops_t s_sampler_ops = {
     .ripp_cal_set       = ops_ripp_cal_set,
     .ripp_cal_get       = ops_ripp_cal_get,
     .ripp_cal_clear     = ops_ripp_cal_clear,
+    .curr_rev_set       = ops_curr_rev_set,
+    .curr_rev_get       = ops_curr_rev_get,
+    .curr_rev_auto_get  = ops_curr_rev_auto_get,
+    .curr_rev_board_get = ops_curr_rev_board_get,
     .cal_store          = ops_cal_store,
     .cal_load           = ops_cal_load,
     .cal_get_status     = ops_cal_get_status,

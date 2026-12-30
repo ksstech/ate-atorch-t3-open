@@ -737,7 +737,7 @@ static void draw_top_bar_col(const char *title, const char *badge,
      * Rotates CCW with CW screen rotation so arrow always points along physical flow.
      */
     int8_t fwd = 0;
-    int dir_deg = t3_meas_curr_arrow_deg(snap->ina_valid, snap->ibus_ua, s_rot_active, &fwd);
+    int dir_deg = t3_meas_curr_arrow_deg((snap->ina_valid && snap->i_dir != T3_I_DIR_PENDING) ? 1U : 0U, snap->ibus_ua, s_rot_active, &fwd);
     u16 arr_col = (fwd > 0) ? rgb565(56, 240, 120) /* bright green forward */
                 : ((fwd < 0) ? rgb565(255, 180, 40) /* amber reverse */
                              : rgb565(90, 108, 128));
@@ -801,7 +801,7 @@ static void draw_top_bar(const char *title, const t3_meas_snapshot_t *snap,
 static uint32_t ui_top_sig(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble)
 {
     uint32_t dir = 0U;
-    if (snap->ina_valid) {
+    if (snap->ina_valid && snap->i_dir != T3_I_DIR_PENDING) {
         if (snap->ibus_ua > 0)       dir = 1U;
         else if (snap->ibus_ua < 0)  dir = 2U;
     }
@@ -3071,6 +3071,28 @@ static void draw_compact_card(int y, const char *title, const char *sub, u16 acc
     flush_strip(y + 18, 13);
 }
 
+/* Two half-width tap targets sharing one compact-card row (split at x = 120). */
+static void draw_compact_card_pair(int y, const char *lt, const char *ls, u16 la,
+                                   const char *rt, const char *rs, u16 ra)
+{
+    const int HX = DISP_W / 2;
+    u16 bg = rgb565(14, 24, 40), tc = rgb565(235, 242, 255), sc = rgb565(150, 175, 205);
+    strip_clear(bg, 18);
+    strip_fill_rect(0, 0, 5, 18, 18, la);
+    strip_fill_rect(HX, 0, 5, 18, 18, ra);
+    strip_draw_str(12, 2, 18, lt, tc, 2);
+    strip_draw_str(HX + 12, 2, 18, rt, tc, 2);
+    flush_strip(y, 18);
+
+    strip_clear(bg, 13);
+    strip_fill_rect(0, 0, 5, 13, 13, la);
+    strip_fill_rect(HX, 0, 5, 13, 13, ra);
+    strip_draw_str_med(12, 1, 13, ls, sc);
+    strip_draw_str_med(HX + 12, 1, 13, rs, sc);
+    strip_fill_rect(0, 12, DISP_W, 1, 13, rgb565(32, 48, 70));
+    flush_strip(y + 18, 13);
+}
+
 /* --- Phase 2f: Menu & Sub-menu Tile Grid Renderer (MENU 2x3, GRAPHS 2x3, VIBMENU 2x2) --- */
 
 typedef struct {
@@ -3227,11 +3249,17 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     uint32_t ota_rem = 0U;
     uint8_t ota_armed = t3_ui_is_ota_armed(&ota_rem);
     uint8_t acl_esc = (t3_sampler_ble_acl_is_enabled() && !ble->connected) ? 1U : 0U;
+    uint8_t i_rev = t3_sampler_get_curr_reverse();
+    uint8_t i_rev_auto = (t3_sampler_get_curr_rev_mode() == T3_I_REV_AUTO) ? 1U : 0U;
+    uint8_t i_rev_unk = (i_rev_auto && t3_sampler_get_board() == T3_BOARD_UNKNOWN) ? 1U : 0U;
     uint64_t bsig = ((uint64_t)(uint16_t)s_rot_cfg) |
                     ((uint64_t)(s_rot_active & 0x1FFU) << 16) |
                     ((uint64_t)snap->ina_avg_count << 32) |
                     ((uint64_t)ota_armed << 48) |
-                    ((uint64_t)acl_esc << 49);
+                    ((uint64_t)acl_esc << 49) |
+                    ((uint64_t)i_rev << 50) |
+                    ((uint64_t)i_rev_auto << 51) |
+                    ((uint64_t)i_rev_unk << 52);
     t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_SETTINGS,
                                        ui_top_sig(snap, ble), bsig,
                                        ota_armed ? (uint64_t)ota_rem : 0ULL, force_full);
@@ -3249,7 +3277,12 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     draw_compact_card(22,  "ROTATION",     sub,                          rgb565(46, 232, 255));
     snprintf(sub, sizeof(sub), "CURRENT AVG: %u SAMPLES", (unsigned)snap->ina_avg_count);
     draw_compact_card(54,  "INA226 AVG",   sub,                          rgb565(255, 190, 48));
-    draw_compact_card(86,  "ZERO CURRENT", "CAPTURE 0.0000A OFFSET",     rgb565(56, 240, 120));
+    draw_compact_card_pair(86, "ZERO I",  "SET 0A OFFSET", rgb565(56, 240, 120),
+                               "REVERSE", i_rev_unk  ? "AUTO: UNKNOWN" :
+                                          i_rev_auto ? (i_rev ? "AUTO: ON" : "AUTO: OFF")
+                                                     : (i_rev ? "FIXED: ON" : "FIXED: OFF"),
+                               i_rev_unk ? rgb565(255, 190, 48) :
+                               i_rev ? rgb565(56, 240, 120) : rgb565(180, 195, 215));
     draw_compact_card(118, "RESET STATS",  "CLEAR AH, WH, TIME, GRAPHS", rgb565(255, 110, 90));
     if (acl_esc) {
         draw_compact_card(150, "OTA ARM", "ACL ON - TAP CLR ACL", rgb565(255, 190, 48));
@@ -3709,7 +3742,15 @@ static void handle_tap(int16_t x, int16_t y)
     } else if (s_page == PAGE_SETTINGS) {
         if (y >= 22 && y < 54)        cycle_rotation_setting();
         else if (y >= 54 && y < 86)   cycle_avg_setting();
-        else if (y >= 86 && y < 118)  t3_sampler_zero_current();
+        else if (y >= 86 && y < 118) {
+            if (x < DISP_W / 2) {
+                t3_sampler_zero_current();
+            } else {
+                t3_sampler_cycle_curr_reverse_local();
+                t3_ui_cache_invalidate(&s_ui_cache);
+                s_need_redraw = 1;
+            }
+        }
         else if (y >= 118 && y < 150) t3_sampler_reset_accumulators();
         else if (y >= 150 && y < 182) {
             t3_ble_link_info_t ble_now;

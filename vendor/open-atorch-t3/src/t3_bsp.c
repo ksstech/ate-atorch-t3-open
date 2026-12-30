@@ -825,15 +825,34 @@ static void t3_bsp_probe_sensors(t3_sensor_inventory_t *out)
     if (t3_i2c1_read_reg(T3_SC7A20_ADDR, T3_SC7A20_REG_WHOAMI, &whoami, 1) == 0) {
         out->sc7a20_ok = (whoami == T3_SC7A20_WHOAMI_VAL) ? 1 : 0;
     }
+}
 
-    u8 bmp_id = 0;
-    if (t3_i2c1_read_reg(T3_BMP280_ADDR, T3_BMP280_REG_ID, &bmp_id, 1) == 0) {
-        out->bmp280_ok = (bmp_id == T3_BMP280_ID_VAL) ? 1 : 0;
-    }
+static int bsp_bmp280_id_ok(void *ctx)
+{
+    (void)ctx;
+    u8 id = 0;
+    return (t3_i2c1_read_reg(T3_BMP280_ADDR, T3_BMP280_REG_ID, &id, 1) == 0 &&
+            id == T3_BMP280_ID_VAL) ? 1 : 0;
+}
 
-    if (t3_i2c1_probe(T3_ENS220_ADDR) == 0) {
-        out->ens220_ok = 1;
-    }
+static int bsp_bmp280_answers(void *ctx)
+{
+    (void)ctx;
+    return (t3_i2c1_probe(T3_BMP280_ADDR) == 0) ? 1 : 0;
+}
+
+static int bsp_ens220_answers(void *ctx)
+{
+    (void)ctx;
+    return (t3_i2c1_probe(T3_ENS220_ADDR) == 0) ? 1 : 0;
+}
+
+u8 t3_bsp_detect_board(void)
+{
+    u8 board = t3_board_identify(NULL, bsp_bmp280_id_ok, bsp_bmp280_answers, bsp_ens220_answers);
+    g_inventory.bmp280_ok = (board == T3_BOARD_BMP280) ? 1 : 0;
+    g_inventory.ens220_ok = (board == T3_BOARD_ENS220) ? 1 : 0;
+    return board;
 }
 
 static int bsp_i2c1_write_step(void *ctx, uint8_t reg, uint8_t val)
@@ -922,6 +941,12 @@ void t3_bsp_init(void)
         t3_bsp_i2c_set_mode(1U, 0U /* SOFT */, 100U);
     }
     t3_bsp_probe_sensors(&g_inventory);
+    /* Two attempts only: a third failed read in a row would put the bus into its 1 s backoff.
+     * The sampler keeps retrying an unknown board. */
+    if (t3_bsp_detect_board() == T3_BOARD_UNKNOWN) {
+        mdelay(10);
+        (void)t3_bsp_detect_board();
+    }
 
     if (g_inventory.sc7a20_ok) {
         (void)sc7a20_ensure_init();

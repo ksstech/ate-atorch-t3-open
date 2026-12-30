@@ -623,7 +623,7 @@ int t3_fs_delete(t3_fs_engine_t *fs, const char *path)
 void t3_fs_sampler_tick(t3_fs_engine_t *fs, uint32_t now_raw_ms,
                         uint64_t ts_ms, uint8_t synced,
                         uint8_t ina_valid, int32_t vbus_uv, int32_t ibus_ua, int64_t power_uw,
-                        uint8_t temp_valid, int16_t temp_deci_c)
+                        uint8_t temp_valid, int16_t temp_deci_c, uint8_t dir_unk)
 {
     if (!fs || !fs->log_active) return;
 
@@ -659,7 +659,8 @@ void t3_fs_sampler_tick(t3_fs_engine_t *fs, uint32_t now_raw_ms,
                 rec.temp_deci_c = temp_valid ? temp_deci_c : 0;
                 rec.flags       = (uint8_t)((synced ? T3_LOG_FLAG_SYNCED : 0U) |
                                             (ina_valid ? T3_LOG_FLAG_INA_VALID : 0U) |
-                                            (temp_valid ? T3_LOG_FLAG_TEMP_VALID : 0U));
+                                            (temp_valid ? T3_LOG_FLAG_TEMP_VALID : 0U) |
+                                            (dir_unk ? T3_LOG_FLAG_DIR_UNK : 0U));
                 uint8_t raw24[24];
                 t3_log_rec_serialize(&rec, raw24);
                 rec.crc8 = raw24[23];

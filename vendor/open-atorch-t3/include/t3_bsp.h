@@ -55,6 +55,7 @@ typedef struct {
 
 void t3_bsp_init(void);
 const t3_sensor_inventory_t *t3_bsp_get_inventory(void);
+u8 t3_bsp_detect_board(void); /* one barometer probe; updates the inventory, returns T3_BOARD_* */
 
 int  t3_bsp_i2c_set_mode(u8 bus, u8 drv, u16 khz);
 int  t3_bsp_i2c_probe(u8 bus, u8 addr7);

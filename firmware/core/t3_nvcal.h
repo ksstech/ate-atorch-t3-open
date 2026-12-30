@@ -41,6 +41,16 @@ extern "C" {
 #define T3_NVCAL_MASK_TRIM      (1U << 2)
 #define T3_NVCAL_MASK_ALL       0x07U
 
+/* t3_nvcal_rec_t.flags bits, honoured only with T3_NVCAL_MASK_TRIM. <= v0.6.1 firmware
+ * ignores this byte, so records stay readable in both directions. */
+#define T3_NVCAL_FLAG_I_REVERSE (1U << 0) /* direction fixed to reversed */
+#define T3_NVCAL_FLAG_I_NORMAL  (1U << 1) /* direction fixed to normal; neither bit = automatic */
+
+/* t3_trim_cal_t.i_rev_mode */
+#define T3_I_REV_AUTO           0U /* from the board type, see t3_meas_i_reverse_auto() */
+#define T3_I_REV_ON             1U
+#define T3_I_REV_OFF            2U
+
 /* Ripple scope calibration limits */
 #define T3_RIPP_CAL_GAIN_MIN    0.10f
 #define T3_RIPP_CAL_GAIN_MAX    10.0f
@@ -82,6 +92,7 @@ typedef struct {
     float i_zero_ma;   /* -100..+100 mA (def 0.0) */
     float ntc_off_c;   /* -10..+10 C (def 0.0) */
     float baro_off_pa; /* -5000..+5000 Pa (def 0.0) */
+    uint8_t i_rev_mode; /* T3_I_REV_*: negate shunt current on boards with mirrored shunt side (def AUTO) */
 } t3_trim_cal_t;
 
 /* Exact 128-byte T3C1 on-flash calibration record (naturally aligned, 0 padding bytes). */
@@ -110,7 +121,8 @@ typedef struct {
     float    ntc_off_c;
     float    baro_off_pa;
     uint32_t trim_epoch_s;
-    uint8_t  reserved[32];     /* +92..123: 0x00 */
+    uint8_t  flags;            /* +92:     T3_NVCAL_FLAG_* (0x00 on records from <= v0.6.1) */
+    uint8_t  reserved[31];     /* +93..123: 0x00 */
     uint32_t crc32;            /* +124..127: IEEE 802.3 CRC-32 over bytes 0..123 */
 } t3_nvcal_rec_t;
 
@@ -121,7 +133,8 @@ typedef char t3_nvcal_rec_size_assert[(sizeof(t3_nvcal_rec_t) == 128U) ? 1 : -1]
 typedef char t3_nvcal_rec_imu_off_assert[(offsetof(t3_nvcal_rec_t, imu_ox_mg) == 16U) ? 1 : -1];
 typedef char t3_nvcal_rec_ripp_off_assert[(offsetof(t3_nvcal_rec_t, ripp_vpp_gain) == 44U) ? 1 : -1];
 typedef char t3_nvcal_rec_trim_off_assert[(offsetof(t3_nvcal_rec_t, v_gain_mul) == 64U) ? 1 : -1];
-typedef char t3_nvcal_rec_res_off_assert[(offsetof(t3_nvcal_rec_t, reserved) == 92U) ? 1 : -1];
+typedef char t3_nvcal_rec_flags_off_assert[(offsetof(t3_nvcal_rec_t, flags) == 92U) ? 1 : -1];
+typedef char t3_nvcal_rec_res_off_assert[(offsetof(t3_nvcal_rec_t, reserved) == 93U) ? 1 : -1];
 typedef char t3_nvcal_rec_crc_off_assert[(offsetof(t3_nvcal_rec_t, crc32) == 124U) ? 1 : -1];
 
 /* Pluggable NOR flash backend (BSP tzflash on target, 1->0 NOR simulator on host). */
@@ -178,6 +191,7 @@ int      t3_ripple_cal_set(t3_ripple_cal_t *cal, float vpp_gain, float vpp_off_m
 uint32_t t3_ripple_cal_apply_uv(uint32_t raw_vpp_uv, const t3_ripple_cal_t *cal);
 
 void t3_trim_cal_init(t3_trim_cal_t *cal);
+/* Sets the numeric trims only; cal->i_rev_mode is left unchanged. */
 int  t3_trim_cal_set(t3_trim_cal_t *cal, float v_gain_mul, float i_gain_mul,
                      float v_off_mv, float i_zero_ma, float ntc_off_c, float baro_off_pa);
 
@@ -203,6 +217,11 @@ int t3_nvcal_save(t3_nvcal_engine_t *eng,
                   const t3_att_cal_t *imu, uint32_t imu_epoch_s,
                   const t3_ripple_cal_t *ripp, uint32_t ripp_epoch_s,
                   const t3_trim_cal_t *trim, uint32_t trim_epoch_s);
+
+/* Persist only the current-direction mode (T3_I_REV_*), carrying over the calibration already on flash
+ * (unsaved RAM calibration is not written). Returns 0 if a reload gives the new mode (also when only
+ * the vault mirror write failed), < 0 if the mode is not persisted. */
+int t3_nvcal_save_i_rev_mode(t3_nvcal_engine_t *eng, uint8_t i_rev_mode, uint32_t epoch_s);
 
 int t3_nvcal_format_status(const t3_nvcal_status_t *st, char *buf, size_t cap);
 

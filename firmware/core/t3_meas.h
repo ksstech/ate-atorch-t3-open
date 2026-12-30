@@ -122,6 +122,7 @@ typedef struct {
     uint8_t  ibus_max_synced;
     uint8_t  last_zero_synced;
     uint8_t  minmax_valid;   /* 1 once >= 1 INA sample recorded since boot/acc reset */
+    uint8_t  i_dir;          /* T3_I_DIR_*: how far the sign of ibus_ua can be trusted */
 } t3_meas_snapshot_t;
 
 /* Pure-C session min/max tracker for HOME V/I/P rows (shared by sampler & host tests).
@@ -155,6 +156,104 @@ static inline void t3_meas_minmax_sample(t3_meas_snapshot_t *snap,
         if (p_uw < snap->power_min_uw) snap->power_min_uw = p_uw;
         if (p_uw > snap->power_max_uw) snap->power_max_uw = p_uw;
     }
+}
+
+/* Board type, told apart by the barometer. */
+#define T3_BOARD_UNKNOWN 0U /* no barometer confirmed: absent, or the probe failed */
+#define T3_BOARD_BMP280  1U
+#define T3_BOARD_ENS220  2U
+
+/* One detection attempt. BMP280 needs its ID. ENS220 only has to answer, so its answer counts only
+ * if the BMP280 address stays silent: a bus with SDA stuck low answers at every address. */
+static inline uint8_t t3_board_identify(void *ctx,
+                                        int (*bmp280_id_ok)(void *ctx),
+                                        int (*bmp280_answers)(void *ctx),
+                                        int (*ens220_answers)(void *ctx))
+{
+    if (bmp280_id_ok(ctx)) return T3_BOARD_BMP280;
+    if (ens220_answers(ctx) && !bmp280_answers(ctx)) return T3_BOARD_ENS220;
+    return T3_BOARD_UNKNOWN;
+}
+
+/* Shunt side of the detected board. Stock V2.0.3/V2.0.4 firmware tells the two board types apart
+ * the same way: BMP280 boards read Bottom -> Top as negative, ENS220 boards as positive. An
+ * unknown board falls back to normal, and t3_board_guard_step() asks for a warning. */
+static inline uint8_t t3_meas_i_reverse_auto(uint8_t board)
+{
+    return (board == T3_BOARD_BMP280) ? 1U : 0U;
+}
+
+#define T3_BOARD_RETRY_MAX 10U /* sampler retries at 2 Hz, after the attempts at boot */
+#define T3_BOARD_UNK_TEXT  "BOARD NOT DETECTED|CURRENT MAY BE REVERSED|CHECK SETTINGS: REVERSE"
+#define T3_BOARD_UNK_MS    8000U
+
+typedef enum {
+    T3_BOARD_ACT_NONE  = 0,
+    T3_BOARD_ACT_RETRY = 1, /* probe the barometer again */
+    T3_BOARD_ACT_WARN  = 2  /* AUTO fell back to normal; set guard->warned once shown */
+} t3_board_act_t;
+
+typedef struct {
+    uint8_t tries;
+    uint8_t warned;
+} t3_board_guard_t;
+
+/* Call at 2 Hz. Retries come first, then one warning each time AUTO is in use on an unknown board. */
+static inline t3_board_act_t t3_board_guard_step(t3_board_guard_t *g, uint8_t board, uint8_t mode)
+{
+    if (board != T3_BOARD_UNKNOWN) return T3_BOARD_ACT_NONE;
+    if (g->tries < T3_BOARD_RETRY_MAX) {
+        g->tries++;
+        return T3_BOARD_ACT_RETRY;
+    }
+    if (mode != T3_I_REV_AUTO) {
+        g->warned = 0U;
+        return T3_BOARD_ACT_NONE;
+    }
+    return g->warned ? T3_BOARD_ACT_NONE : T3_BOARD_ACT_WARN;
+}
+
+/* Effective direction (1 = negate) for a T3_I_REV_* mode. */
+static inline uint8_t t3_meas_i_reverse_eff(uint8_t mode, uint8_t auto_rev)
+{
+    if (mode == T3_I_REV_ON)  return 1U;
+    if (mode == T3_I_REV_OFF) return 0U;
+    return auto_rev ? 1U : 0U;
+}
+
+/* Trust in the current sign. PENDING lasts only while retries can still change the direction. */
+#define T3_I_DIR_OK       0U
+#define T3_I_DIR_PENDING  1U /* AUTO, board not detected yet: the sign may still flip */
+#define T3_I_DIR_FALLBACK 2U /* AUTO, board unknown, retries used up: normal direction assumed */
+
+static inline uint8_t t3_meas_i_dir_state(uint8_t board, uint8_t mode, uint8_t tries)
+{
+    if (mode != T3_I_REV_AUTO || board != T3_BOARD_UNKNOWN) return T3_I_DIR_OK;
+    return (tries < T3_BOARD_RETRY_MAX) ? T3_I_DIR_PENDING : T3_I_DIR_FALLBACK;
+}
+
+/* Zero-corrected shunt current. The zero offset is kept in the raw sensor domain so it
+ * stays valid when the direction is toggled. */
+static inline int32_t t3_meas_apply_ibus_ua(int32_t raw_i_ua, int32_t i_zero_ua, uint8_t i_reverse)
+{
+    int32_t i_ua = raw_i_ua - i_zero_ua;
+    return i_reverse ? -i_ua : i_ua;
+}
+
+/* A sample computed under one direction and published under another needs its sign flipped. */
+static inline int32_t t3_meas_resign_ibus_ua(int32_t i_ua, uint8_t rev_sampled, uint8_t rev_now)
+{
+    return ((rev_sampled != 0U) != (rev_now != 0U)) ? -i_ua : i_ua;
+}
+
+/* Re-express the live and session min/max current after a direction change. */
+static inline void t3_meas_flip_current(t3_meas_snapshot_t *snap)
+{
+    if (!snap) return;
+    int32_t old_min    = snap->ibus_min_ua;
+    snap->ibus_ua      = -snap->ibus_ua;
+    snap->ibus_min_ua  = -snap->ibus_smax_ua;
+    snap->ibus_smax_ua = -old_min;
 }
 
 static inline void t3_meas_minmax_display(const t3_meas_snapshot_t *snap,
@@ -1107,6 +1206,10 @@ typedef struct {
     int  (*ripp_cal_set)(void *user_ctx, const t3_ripple_cal_t *cal);
     int  (*ripp_cal_get)(void *user_ctx, t3_ripple_cal_t *out);
     int  (*ripp_cal_clear)(void *user_ctx);
+    int  (*curr_rev_set)(void *user_ctx, uint8_t mode); /* T3_I_REV_*; survives *RST; persist via CAL:STOR */
+    int  (*curr_rev_get)(void *user_ctx, uint8_t *reverse); /* effective direction, 1 = negated */
+    int  (*curr_rev_auto_get)(void *user_ctx, uint8_t *is_auto);
+    int  (*curr_rev_board_get)(void *user_ctx, uint8_t *board, uint8_t *i_dir); /* T3_BOARD_*, T3_I_DIR_* */
     int  (*cal_store)(void *user_ctx);
     int  (*cal_load)(void *user_ctx);
     int  (*cal_get_status)(void *user_ctx, char *buf, size_t cap);

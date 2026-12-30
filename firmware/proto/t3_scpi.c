@@ -160,6 +160,15 @@ static int get_ina_snap(t3_meas_snapshot_t *snap)
     return 0;
 }
 
+/* For replies with signed current: also fails while the direction may still flip after boot. */
+static int get_ina_signed_snap(t3_meas_snapshot_t *snap)
+{
+    if (get_ina_snap(snap) != 0 || snap->i_dir == T3_I_DIR_PENDING) {
+        return -200;
+    }
+    return 0;
+}
+
 static int scpi_reply_ts_synced(scpi_t *x, uint64_t ts_ms, uint8_t synced)
 {
     char tbuf[24];
@@ -361,7 +370,7 @@ static int fn_meas_curr_q(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)v; (void)n;
     t3_meas_snapshot_t snap;
-    if (get_ina_snap(&snap) != 0) return -200;
+    if (get_ina_signed_snap(&snap) != 0) return -200;
     vScpiReply(x, "%.6f", (double)snap.ibus_ua / 1e6);
     return 0;
 }
@@ -1517,6 +1526,52 @@ static int fn_sens_ripp_cal_clr(scpi_t *x, const scpi_val_t *v, int n)
     return scpi_call_void_strict(SCPI_OP(ripp_cal_clear));
 }
 
+static int fn_sens_curr_rev(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    uint8_t en = 0U;
+    int err = parse_on_off(v[0].s, &en);
+    if (err != 0) return err;
+    return scpi_call_u8_hw(x, SCPI_OP(curr_rev_set), en ? T3_I_REV_ON : T3_I_REV_OFF);
+}
+
+static int fn_sens_curr_rev_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_u8_op(x, SCPI_OP(curr_rev_get), 1);
+}
+
+/* AUTO OFF keeps the direction that is in effect now. */
+static int fn_sens_curr_rev_auto(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)n;
+    uint8_t en = 0U, rev = 0U;
+    int err = parse_on_off(v[0].s, &en);
+    if (err != 0) return err;
+    if (en) return scpi_call_u8_hw(x, SCPI_OP(curr_rev_set), T3_I_REV_AUTO);
+    int (*get)(void *, uint8_t *) = SCPI_OP(curr_rev_get);
+    if (!get || get(s_ops_ctx, &rev) != 0) return -200;
+    return scpi_call_u8_hw(x, SCPI_OP(curr_rev_set), rev ? T3_I_REV_ON : T3_I_REV_OFF);
+}
+
+static int fn_sens_curr_rev_auto_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    return scpi_reply_u8_op(x, SCPI_OP(curr_rev_auto_get), 1);
+}
+
+static int fn_sens_curr_rev_board_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    static const char *const k_board[] = { "UNKNOWN", "BMP280", "ENS220" };
+    static const char *const k_dir[]   = { "OK", "PENDING", "FALLBACK" };
+    uint8_t board = 0U, dir = 0U;
+    int (*get)(void *, uint8_t *, uint8_t *) = SCPI_OP(curr_rev_board_get);
+    if (!get || get(s_ops_ctx, &board, &dir) != 0 || board > 2U || dir > 2U) return -200;
+    vScpiReply(x, "%s,%s", k_board[board], k_dir[dir]);
+    return 0;
+}
+
 static int fn_cal_store(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)x; (void)v; (void)n;
@@ -2163,7 +2218,7 @@ static int fn_fetch_q(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)v; (void)n;
     t3_meas_snapshot_t snap;
-    if (get_ina_snap(&snap) != 0) return -200;
+    if (get_ina_signed_snap(&snap) != 0) return -200;
     if (!snap.temp_valid) return -241;
     vScpiReply(
         x,
@@ -2425,6 +2480,9 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SENSe:CURRent:ZERO",            0, NULL, 0, fn_sens_curr_zero, NULL, 0, NULL,               "capture zero-current offset" },
     { "SENSe:CURRent:ZERO:TIME",       0, NULL, 0, NULL,            NULL, 0, fn_sens_curr_zero_time_q, "timestamp (ms) and synced flag of last current zero" },
     { "SENSe:CURRent:DEADband",        0, pCurrDb, 1, fn_sens_curr_db, NULL, 0, fn_sens_curr_db_q, "hysteretic current dead-band in mA (0.00..10.00, DEF 1.00; resets on *RST)" },
+    { "SENSe:CURRent:REVerse",         0, pOnOff, 1, fn_sens_curr_rev, NULL, 0, fn_sens_curr_rev_q, "fix reversed current sign ON|OFF, ends AUTO; ? = direction in effect (survives *RST; persist via CAL:STOR)" },
+    { "SENSe:CURRent:REVerse:AUTO",    0, pOnOff, 1, fn_sens_curr_rev_auto, NULL, 0, fn_sens_curr_rev_auto_q, "current sign from board type ON|OFF, DEF ON (survives *RST; persist via CAL:STOR)" },
+    { "SENSe:CURRent:REVerse:BOARD",   0, NULL, 0, NULL, NULL, 0, fn_sens_curr_rev_board_q, "detected board, current direction OK|PENDING|FALLBACK" },
     { "SENSe:PEAK:VOLTage:TIME",       0, NULL, 0, NULL,            NULL, 0, fn_sens_peak_volt_time_q, "timestamp (ms) and synced flag of session VBUS max" },
     { "SENSe:PEAK:CURRent:TIME",       0, NULL, 0, NULL,            NULL, 0, fn_sens_peak_curr_time_q, "timestamp (ms) and synced flag of session |I| max" },
     { "SENSe:AVERage:COUNt",           0, pAvgCount, 1, fn_sens_avg_count, NULL, 0, fn_sens_avg_count_q, "INA226 averaging count (1,4,16,64,128)" },

@@ -49,6 +49,10 @@ const t3_meas_ops_t *t3_sampler_get_meas_ops(void);
 /* Control actions (also callable from UI / buttons). */
 void t3_sampler_reset_accumulators(void);
 void t3_sampler_zero_current(void);
+uint8_t t3_sampler_get_curr_reverse(void);  /* effective direction, 1 = negated */
+uint8_t t3_sampler_get_curr_rev_mode(void); /* T3_I_REV_* */
+uint8_t t3_sampler_get_board(void);         /* T3_BOARD_* */
+void t3_sampler_cycle_curr_reverse_local(void); /* AUTO -> ON -> OFF and persist (SETTINGS card) */
 void t3_sampler_zero_altitude(void);
 int  t3_sampler_set_avg_count(uint16_t avg_count, uint8_t src);
 int  t3_sampler_set_rotation(int16_t deg);

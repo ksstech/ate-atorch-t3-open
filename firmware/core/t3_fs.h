@@ -57,6 +57,7 @@ extern "C" {
 #define T3_LOG_FLAG_SYNCED     (1U << 0)
 #define T3_LOG_FLAG_INA_VALID  (1U << 1)
 #define T3_LOG_FLAG_TEMP_VALID (1U << 2)
+#define T3_LOG_FLAG_DIR_UNK    (1U << 3) /* board not detected: sign of ibus_ua is a guess */
 
 typedef enum {
     T3_LOG_MODE_CIRC = 0,
@@ -161,7 +162,7 @@ int  t3_fs_delete(t3_fs_engine_t *fs, const char *path);
 void t3_fs_sampler_tick(t3_fs_engine_t *fs, uint32_t now_raw_ms,
                         uint64_t ts_ms, uint8_t synced,
                         uint8_t ina_valid, int32_t vbus_uv, int32_t ibus_ua, int64_t power_uw,
-                        uint8_t temp_valid, int16_t temp_deci_c);
+                        uint8_t temp_valid, int16_t temp_deci_c, uint8_t dir_unk);
 void t3_fs_stage_event(t3_fs_engine_t *fs, const t3_evlog_entry_t *ev);
 
 /* Async & synchronous flush pump (runs on scpi_task, NEVER on t3_sampler). */
