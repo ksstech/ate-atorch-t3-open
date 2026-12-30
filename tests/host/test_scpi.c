@@ -4261,6 +4261,8 @@ int main(int argc, char **argv)
         assert(g.tries == 0U);
         for (unsigned i = 0; i < T3_BOARD_RETRY_MAX; i++) {
             assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_ON) == T3_BOARD_ACT_RETRY);
+            assert(g.tries == i); /* counted only once the probe is done */
+            g.tries++;
         }
         assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_ON) == T3_BOARD_ACT_NONE);
         /* Keeps asking until shown, then stays quiet until AUTO is chosen again */

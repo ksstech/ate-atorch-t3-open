@@ -348,7 +348,7 @@ static t3_ripple_cal_t   s_ripp_cal       = { 1.0f, 0.0f, 0.0f, 0.0f };
 static t3_trim_cal_t     s_trim_cal       = { 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, T3_I_REV_AUTO };
 static uint8_t           s_i_rev_auto     = 0U; /* default direction of s_board */
 static uint8_t           s_board          = T3_BOARD_UNKNOWN;
-static t3_board_guard_t  s_board_guard; /* sampler task only */
+static t3_board_guard_t  s_board_guard; /* written by the sampler task only */
 static t3_oem_cal_t      s_oem_cal        = { 1.0f, 1.0f, 0.0f, 0.0f };
 static uint8_t           s_oem_cal_valid  = 0U;
 static t3_nvcal_engine_t s_nvcal;
@@ -463,13 +463,22 @@ static void flip_current_locked(void)
     s_acc_i = -s_acc_i;
 }
 
-static void sampler_set_board(uint8_t board)
+/* Bring s_snap in line with a new mode or detection state. Call in the same s_snap_mutex section
+ * that changed it, with the effective direction from before the change. */
+static void direction_sync_locked(uint8_t old_rev)
+{
+    if (i_reverse_locked() != old_rev) flip_current_locked();
+    s_snap.i_dir = i_dir_locked();
+}
+
+static void sampler_set_board(uint8_t board, uint8_t is_retry)
 {
     os_mutex_pend(&s_snap_mutex, 0);
     uint8_t old_rev = i_reverse_locked();
+    if (is_retry) s_board_guard.tries++;
     s_board      = board;
     s_i_rev_auto = t3_meas_i_reverse_auto(board);
-    if (i_reverse_locked() != old_rev) flip_current_locked();
+    direction_sync_locked(old_rev);
     os_mutex_post(&s_snap_mutex);
 }
 
@@ -479,8 +488,8 @@ static void sampler_board_guard(uint32_t now_ms)
     t3_board_act_t act = t3_board_guard_step(&s_board_guard, s_board, t3_sampler_get_curr_rev_mode());
     if (act == T3_BOARD_ACT_RETRY) {
         uint8_t board = t3_bsp_detect_board();
+        sampler_set_board(board, 1U);
         if (board != T3_BOARD_UNKNOWN) {
-            sampler_set_board(board);
             t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "BOARD_LATE", (int32_t)board,
                                  (int32_t)s_board_guard.tries);
         }
@@ -517,7 +526,7 @@ static int sampler_nvcal_load_apply(void)
     s_ripp_cal     = lripp;
     uint8_t old_rev = i_reverse_locked();
     s_trim_cal     = ltrim;
-    if (i_reverse_locked() != old_rev) flip_current_locked();
+    direction_sync_locked(old_rev);
     s_cal_ram_mask = pst.valid ? pst.valid_mask : 0U;
     s_cal_imu_ts   = pst.valid ? pst.imu_epoch_s : 0U;
     s_cal_ripp_ts  = pst.valid ? pst.ripp_epoch_s : 0U;
@@ -880,7 +889,7 @@ static __attribute__((noinline)) void sampler_task(void *priv)
 
     const t3_sensor_inventory_t *boot_inv = t3_bsp_get_inventory();
     sampler_set_board(boot_inv->bmp280_ok ? T3_BOARD_BMP280 :
-                      boot_inv->ens220_ok ? T3_BOARD_ENS220 : T3_BOARD_UNKNOWN);
+                      boot_inv->ens220_ok ? T3_BOARD_ENS220 : T3_BOARD_UNKNOWN, 0U);
 
     t3_nvcal_init(&s_nvcal, &s_bsp_nvcal_ops, NULL);
     (void)sampler_nvcal_load_apply();
@@ -1243,7 +1252,6 @@ static __attribute__((noinline)) void sampler_task(void *priv)
                 s_snap.timestamp_ms    = now_ms;
                 s_snap.session_time_ms = sess_ms;
                 s_snap.ina_valid       = 1;
-                s_snap.i_dir           = i_dir_locked();
                 s_snap.vbus_uv      = v_uv;
                 s_snap.ibus_ua      = i_ua;
                 s_snap.power_uw     = p_uw;
@@ -2430,7 +2438,7 @@ static int ops_curr_rev_set(void *ctx, uint8_t mode)
     uint8_t old_rev = i_reverse_locked();
     s_trim_cal.i_rev_mode = mode;
     uint8_t rev = i_reverse_locked();
-    if (rev != old_rev) flip_current_locked();
+    direction_sync_locked(old_rev);
     s_cal_ram_mask      |= (uint8_t)T3_NVCAL_MASK_TRIM;
     s_cal_trim_ts        = now_ep;
     os_mutex_post(&s_snap_mutex);
