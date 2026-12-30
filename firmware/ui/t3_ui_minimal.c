@@ -3251,13 +3251,15 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     uint8_t acl_esc = (t3_sampler_ble_acl_is_enabled() && !ble->connected) ? 1U : 0U;
     uint8_t i_rev = t3_sampler_get_curr_reverse();
     uint8_t i_rev_auto = (t3_sampler_get_curr_rev_mode() == T3_I_REV_AUTO) ? 1U : 0U;
+    uint8_t i_rev_unk = (i_rev_auto && t3_sampler_get_board() == T3_BOARD_UNKNOWN) ? 1U : 0U;
     uint64_t bsig = ((uint64_t)(uint16_t)s_rot_cfg) |
                     ((uint64_t)(s_rot_active & 0x1FFU) << 16) |
                     ((uint64_t)snap->ina_avg_count << 32) |
                     ((uint64_t)ota_armed << 48) |
                     ((uint64_t)acl_esc << 49) |
                     ((uint64_t)i_rev << 50) |
-                    ((uint64_t)i_rev_auto << 51);
+                    ((uint64_t)i_rev_auto << 51) |
+                    ((uint64_t)i_rev_unk << 52);
     t3_ui_dirty_t d = t3_ui_cache_eval(&s_ui_cache, (uint8_t)PAGE_SETTINGS,
                                        ui_top_sig(snap, ble), bsig,
                                        ota_armed ? (uint64_t)ota_rem : 0ULL, force_full);
@@ -3276,8 +3278,10 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     snprintf(sub, sizeof(sub), "CURRENT AVG: %u SAMPLES", (unsigned)snap->ina_avg_count);
     draw_compact_card(54,  "INA226 AVG",   sub,                          rgb565(255, 190, 48));
     draw_compact_card_pair(86, "ZERO I",  "SET 0A OFFSET", rgb565(56, 240, 120),
-                               "REVERSE", i_rev_auto ? (i_rev ? "AUTO: ON" : "AUTO: OFF")
+                               "REVERSE", i_rev_unk  ? "AUTO: UNKNOWN" :
+                                          i_rev_auto ? (i_rev ? "AUTO: ON" : "AUTO: OFF")
                                                      : (i_rev ? "FIXED: ON" : "FIXED: OFF"),
+                               i_rev_unk ? rgb565(255, 190, 48) :
                                i_rev ? rgb565(56, 240, 120) : rgb565(180, 195, 215));
     draw_compact_card(118, "RESET STATS",  "CLEAR AH, WH, TIME, GRAPHS", rgb565(255, 110, 90));
     if (acl_esc) {

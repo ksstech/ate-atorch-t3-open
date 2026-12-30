@@ -2228,6 +2228,15 @@ static int test_acl_set(void *c, uint8_t e)            { (void)c; return t3_ble_
 static int test_acl_clr(void *c)                       { (void)c; return t3_ble_acl_clear(&s_test_acl); }
 static void acl_scpi_diag_log_locked(void *ctx, int32_t cid) { (void)ctx; assert(cid == 27); }
 
+typedef struct { int bmp_id_ok, bmp_ack, ens_ack; } mock_board_bus_t;
+static int mock_bmp_id_ok(void *ctx) { return ((mock_board_bus_t *)ctx)->bmp_id_ok; }
+static int mock_bmp_ack(void *ctx)   { return ((mock_board_bus_t *)ctx)->bmp_ack; }
+static int mock_ens_ack(void *ctx)   { return ((mock_board_bus_t *)ctx)->ens_ack; }
+static uint8_t mock_identify(mock_board_bus_t *bus)
+{
+    return t3_board_identify(bus, mock_bmp_id_ok, mock_bmp_ack, mock_ens_ack);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "--verify-t3o1") == 0) {
@@ -4079,6 +4088,40 @@ int main(int argc, char **argv)
             assert(inited == 1U);
             assert(ms.calls == 4);
         }
+        g_pass++;
+    }
+
+    /* 26b. Board detection: failed probes are UNKNOWN, retried, then warned about while AUTO is used */
+    {
+        mock_board_bus_t bus = { .bmp_id_ok = 1, .bmp_ack = 1, .ens_ack = 0 };
+        assert(mock_identify(&bus) == T3_BOARD_BMP280);
+        bus.bmp_id_ok = 0; /* ID read failed on a BMP280 board: not a confirmed ENS220 */
+        assert(mock_identify(&bus) == T3_BOARD_UNKNOWN);
+        bus.bmp_ack = 0;   /* nothing answers */
+        assert(mock_identify(&bus) == T3_BOARD_UNKNOWN);
+        bus.ens_ack = 1;
+        assert(mock_identify(&bus) == T3_BOARD_ENS220);
+        bus.bmp_ack = 1;   /* SDA stuck low: every address seems to answer */
+        assert(mock_identify(&bus) == T3_BOARD_UNKNOWN);
+
+        t3_board_guard_t g = { 0U, 0U };
+        assert(t3_board_guard_step(&g, T3_BOARD_BMP280, T3_I_REV_AUTO) == T3_BOARD_ACT_NONE);
+        assert(t3_board_guard_step(&g, T3_BOARD_ENS220, T3_I_REV_AUTO) == T3_BOARD_ACT_NONE);
+        assert(g.tries == 0U);
+        for (unsigned i = 0; i < T3_BOARD_RETRY_MAX; i++) {
+            assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_ON) == T3_BOARD_ACT_RETRY);
+        }
+        assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_ON) == T3_BOARD_ACT_NONE);
+        /* Keeps asking until shown, then stays quiet until AUTO is chosen again */
+        assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_AUTO) == T3_BOARD_ACT_WARN);
+        assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_AUTO) == T3_BOARD_ACT_WARN);
+        g.warned = 1U;
+        assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_AUTO) == T3_BOARD_ACT_NONE);
+        assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_OFF) == T3_BOARD_ACT_NONE);
+        assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_AUTO) == T3_BOARD_ACT_WARN);
+        t3_adv_state_t adv;
+        t3_adv_init(&adv);
+        assert(t3_adv_show(&adv, NULL, T3_BOARD_UNK_TEXT, T3_BOARD_UNK_MS, 1U, 0U) == 0 && adv.line_cnt == 3U);
         g_pass++;
     }
 
@@ -6779,7 +6822,9 @@ int main(int argc, char **argv)
                     assert(ltrim.i_rev_mode == T3_I_REV_ON);
 
                     /* Board default (BMP280 = mirrored shunt) and manual override */
-                    assert(t3_meas_i_reverse_auto(1U) == 1U && t3_meas_i_reverse_auto(0U) == 0U);
+                    assert(t3_meas_i_reverse_auto(T3_BOARD_BMP280) == 1U);
+                    assert(t3_meas_i_reverse_auto(T3_BOARD_ENS220) == 0U);
+                    assert(t3_meas_i_reverse_auto(T3_BOARD_UNKNOWN) == 0U);
                     assert(t3_meas_i_reverse_eff(T3_I_REV_AUTO, 1U) == 1U);
                     assert(t3_meas_i_reverse_eff(T3_I_REV_AUTO, 0U) == 0U);
                     assert(t3_meas_i_reverse_eff(T3_I_REV_ON, 1U) == 1U); /* fixed ON is not flipped twice */

@@ -194,7 +194,9 @@ static uint8_t           s_rot_cand_ticks = 0;
 static t3_att_cal_t      s_acc_cal        = { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
 static t3_ripple_cal_t   s_ripp_cal       = { 1.0f, 0.0f, 0.0f, 0.0f };
 static t3_trim_cal_t     s_trim_cal       = { 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, T3_I_REV_AUTO };
-static uint8_t           s_i_rev_auto     = 0U; /* board default, set once before the first sample */
+static uint8_t           s_i_rev_auto     = 0U; /* default direction of s_board */
+static uint8_t           s_board          = T3_BOARD_UNKNOWN;
+static t3_board_guard_t  s_board_guard; /* sampler task only */
 static t3_oem_cal_t      s_oem_cal        = { 1.0f, 1.0f, 0.0f, 0.0f };
 static uint8_t           s_oem_cal_valid  = 0U;
 static t3_nvcal_engine_t s_nvcal;
@@ -292,6 +294,41 @@ static uint32_t cal_now_epoch_s(void)
 static uint8_t i_reverse_locked(void)
 {
     return t3_meas_i_reverse_eff(s_trim_cal.i_rev_mode, s_i_rev_auto);
+}
+
+static void sampler_set_board(uint8_t board)
+{
+    os_mutex_pend(&s_snap_mutex, 0);
+    uint8_t old_rev = i_reverse_locked();
+    s_board      = board;
+    s_i_rev_auto = t3_meas_i_reverse_auto(board);
+    if (i_reverse_locked() != old_rev) t3_meas_flip_current(&s_snap);
+    os_mutex_post(&s_snap_mutex);
+}
+
+/* 2 Hz: retry an unknown board, then warn while AUTO relies on the fallback direction. */
+static void sampler_board_guard(uint32_t now_ms)
+{
+    t3_board_act_t act = t3_board_guard_step(&s_board_guard, s_board, t3_sampler_get_curr_rev_mode());
+    if (act == T3_BOARD_ACT_RETRY) {
+        uint8_t board = t3_bsp_detect_board();
+        if (board != T3_BOARD_UNKNOWN) {
+            sampler_set_board(board);
+            t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "BOARD_LATE", (int32_t)board,
+                                 (int32_t)s_board_guard.tries);
+        }
+    } else if (act == T3_BOARD_ACT_WARN) {
+        os_mutex_pend(&s_snap_mutex, 0);
+        /* Wait for a visible advisory (e.g. USB HID) to finish instead of replacing it. */
+        if (!s_adv.active && t3_adv_show(&s_adv, &s_popup, T3_BOARD_UNK_TEXT, T3_BOARD_UNK_MS, 1U, now_ms) == 0) {
+            s_adv_seq++;
+            s_board_guard.warned = 1U;
+        }
+        os_mutex_post(&s_snap_mutex);
+        if (s_board_guard.warned) {
+            t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "BOARD_UNK", 0, 0);
+        }
+    }
 }
 
 static int sampler_nvcal_load_apply(void)
@@ -674,9 +711,9 @@ static void sampler_task(void *priv)
         t3_sampler_log_event(T3_EVSEV_INFO, T3_EVSRC_SYS, "OEM_CAL", oem_voff_uv, oem_iz_ua);
     }
 
-    os_mutex_pend(&s_snap_mutex, 0);
-    s_i_rev_auto = t3_meas_i_reverse_auto(t3_bsp_get_inventory()->bmp280_ok);
-    os_mutex_post(&s_snap_mutex);
+    const t3_sensor_inventory_t *boot_inv = t3_bsp_get_inventory();
+    sampler_set_board(boot_inv->bmp280_ok ? T3_BOARD_BMP280 :
+                      boot_inv->ens220_ok ? T3_BOARD_ENS220 : T3_BOARD_UNKNOWN);
 
     t3_nvcal_init(&s_nvcal, &s_bsp_nvcal_ops, NULL);
     (void)sampler_nvcal_load_apply();
@@ -1317,6 +1354,7 @@ static void sampler_task(void *priv)
             if ((uint32_t)(now_ms - last_baro_ms) >= 500U) {
                 last_baro_ms = now_ms;
             }
+            sampler_board_guard(now_ms);
             t3_baro_sample_t baro;
             if (t3_bsp_read_baro(&baro, s_sea_level_pa) == 0 && baro.valid && baro.pressure_pa > 0U) {
                 os_mutex_pend(&s_snap_mutex, 0);
@@ -2220,6 +2258,14 @@ uint8_t t3_sampler_get_curr_rev_mode(void)
     uint8_t mode = s_trim_cal.i_rev_mode;
     os_mutex_post(&s_snap_mutex);
     return mode;
+}
+
+uint8_t t3_sampler_get_board(void)
+{
+    os_mutex_pend(&s_snap_mutex, 0);
+    uint8_t board = s_board;
+    os_mutex_post(&s_snap_mutex);
+    return board;
 }
 
 static int ops_curr_rev_auto_get(void *ctx, uint8_t *is_auto)

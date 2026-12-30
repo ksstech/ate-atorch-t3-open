@@ -148,7 +148,7 @@ Sign convention: positive current (`+A`) = **Bottom USB-C (female, IN) → Top U
 | `SENSe:CURRent:ZERO:TIME?` | `<ts_ms>,<synced>` | Timestamp (UTC epoch ms if `synced=1`, else uptime ms) of last completed `SENS:CURR:ZERO` |
 | `SENSe:CURRent:DEADband <mA>` / `?` | `0.00..10.00` mA (`MIN\|MAX\|DEF` = `0.0\|10.0\|1.0`; `?` → `%.2f`) | Set/query hysteretic current dead-band (exits zero at `\|I\| >= db`, re-enters zero at `\|I\| < 0.75 * db`; `0.00` disables; note the `0.75*db..db` band — `750..999 µA` at default `1.00 mA` — is sticky once non-zero, and real units with `i_gain ≈ 0.996` have `~498 µA/LSB` steps so `2 LSB = 996 µA` stays zero until `>= 1000 µA` and stays non-zero after falling back from `>= 1000 µA`; `SENS:CURR:ZERO` and `SENS:ACC:RES` re-enter zero; while in zero state, `I = 0`, `P = 0`, and `Ah`/`Wh`/`TIME` do not integrate; logs `CFG_I_DB` on change; resets to `1.00` on `*RST`; `-222` out of range, `-104` non-numeric) |
 | `SENSe:CURRent:REVerse <ON\|OFF\|1\|0>` / `?` | `0\|1` | Fix the current direction by hand and end `REVerse:AUTO`: `ON` negates the measured current, so Bottom → Top reads `+A` on boards whose shunt side is mirrored. The query returns the direction in effect, also with `AUTO`. Survives `*RST`; run `CALibration:STORe` to keep it across power cycles. Logs `CFG_I_REV` |
-| `SENSe:CURRent:REVerse:AUTO <ON\|OFF\|1\|0>` / `?` | `0\|1` (default `1`) | Choose the direction from the board type, as stock firmware does: reversed with a `BMP280` barometer, normal with `ENS220` or no barometer. `OFF` keeps the direction in effect. Survives `*RST`; run `CALibration:STORe` to keep it across power cycles. Logs `CFG_I_REV` |
+| `SENSe:CURRent:REVerse:AUTO <ON\|OFF\|1\|0>` / `?` | `0\|1` (default `1`) | Choose the direction from the board type, as stock firmware does: reversed with a `BMP280` barometer, normal with `ENS220`. If no barometer is confirmed after several attempts, it falls back to normal, shows a warning and logs `BOARD_UNK`. `OFF` keeps the direction in effect. Survives `*RST`; run `CALibration:STORe` to keep it across power cycles. Logs `CFG_I_REV` |
 | `SENSe:PEAK:VOLTage:TIME?` | `<ts_ms>,<synced>` | Timestamp and sync flag when session `VBUS` maximum was latched (re-stamped on `SENS:ACC:RES`) |
 | `SENSe:PEAK:CURRent:TIME?` | `<ts_ms>,<synced>` | Timestamp and sync flag when session `|IBUS|` maximum was latched (cleared to `0,0` on `SENS:ACC:RES`) |
 | `SENSe:PRESsure:ZERO` | — | Set QNH reference to current pressure (`altitude = 0.0 m`) on the next sampler tick. No-op without error if the barometer is absent or reads `<= 30000 Pa`. Default `101325 Pa`; volatile; not changed by `*RST`. |
@@ -312,6 +312,8 @@ Tags are at most 11 characters. All 68 tags in firmware:
 | `NVCAL_LOAD` | `SYS` | `6` | loaded `seq` | loaded `valid_mask` |
 | `NVCAL_SAVE` | `SYS` | `6` | saved `seq` | saved `valid_mask` |
 | `NVCAL_ERR` | `SYS` | `3` | error code | `0`=load, `1`=store |
+| `BOARD_UNK` | `SYS` | `4` | `0` | `0` (no barometer confirmed, `REVerse:AUTO` fell back to normal) |
+| `BOARD_LATE` | `SYS` | `5` | `1`=`BMP280`, `2`=`ENS220` | retry count (board detected after boot) |
 | `FS_MOUNT` | `SYS` | `6` | allocated blocks (`USED_BLK`) | total blocks (`176`) |
 | `FS_FORMAT` | `SYS` | `5` | `0`=blank-flash auto-boot, `1`=`MMEM:FORM` | `0` |
 | `FS_ERR` | `SYS` | `3` | LittleFS / I/O error code | step (`0`=mount, `1`=format, `2`=rotate, `3..4`=meas, `5`=events, `6`=CRC-8) |

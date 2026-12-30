@@ -10,7 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - **Automatic Current Direction With Persistent Override (`SENSe:CURRent:REVerse ON|OFF`, `SENSe:CURRent:REVerse:AUTO ON|OFF`, `SETTINGS` → `REVERSE`, default `AUTO`):**
   - Some units (seen on a `T3/P/L` shipped with stock `V2.0.3`) read Bottom → Top flow as `-A`, with meter self-draw appearing on Bottom-port supply instead of Top. Reversing negates the zero-corrected shunt current, so the reading, arrow, graphs, and logs all follow the `Bottom → Top = +A` convention.
-  - `AUTO` picks the direction from the barometer: reversed for `BMP280`, normal for `ENS220` or no barometer. Disassembled stock `V2.0.3` and `V2.0.4` firmware separates the two board types the same way.
+  - `AUTO` picks the direction from the barometer: reversed for `BMP280`, normal for `ENS220`. An unconfirmed barometer is retried, then the normal direction is used with a warning (`BOARD NOT DETECTED`, `AUTO: UNKNOWN`, `BOARD_UNK` in the event log). Disassembled stock `V2.0.3` and `V2.0.4` firmware separates the two board types the same way.
   - Stored as two flags in a previously reserved `T3C1` byte (`+92`, with `MASK` `0x04`; bit 0 = fixed `ON`, bit 1 = fixed `OFF`), so existing records load as `AUTO` and `<= v0.6.1` firmware still accepts new records. The on-device card saves immediately without persisting other unsaved calibration; over SCPI use `CALibration:STORe`.
 
 ---

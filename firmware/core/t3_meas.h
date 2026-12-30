@@ -157,12 +157,59 @@ static inline void t3_meas_minmax_sample(t3_meas_snapshot_t *snap,
     }
 }
 
-/* Shunt side of the detected board. Stock V2.0.3/V2.0.4 firmware tells the two board types apart
- * by the barometer, probing BMP280 first: BMP280 boards read Bottom -> Top as negative, ENS220
- * boards as positive. Without a known barometer the direction stays normal. */
-static inline uint8_t t3_meas_i_reverse_auto(uint8_t bmp280_ok)
+/* Board type, told apart by the barometer. */
+#define T3_BOARD_UNKNOWN 0U /* no barometer confirmed: absent, or the probe failed */
+#define T3_BOARD_BMP280  1U
+#define T3_BOARD_ENS220  2U
+
+/* One detection attempt. BMP280 needs its ID. ENS220 only has to answer, so its answer counts only
+ * if the BMP280 address stays silent: a bus with SDA stuck low answers at every address. */
+static inline uint8_t t3_board_identify(void *ctx,
+                                        int (*bmp280_id_ok)(void *ctx),
+                                        int (*bmp280_answers)(void *ctx),
+                                        int (*ens220_answers)(void *ctx))
 {
-    return bmp280_ok ? 1U : 0U;
+    if (bmp280_id_ok(ctx)) return T3_BOARD_BMP280;
+    if (ens220_answers(ctx) && !bmp280_answers(ctx)) return T3_BOARD_ENS220;
+    return T3_BOARD_UNKNOWN;
+}
+
+/* Shunt side of the detected board. Stock V2.0.3/V2.0.4 firmware tells the two board types apart
+ * the same way: BMP280 boards read Bottom -> Top as negative, ENS220 boards as positive. An
+ * unknown board falls back to normal, and t3_board_guard_step() asks for a warning. */
+static inline uint8_t t3_meas_i_reverse_auto(uint8_t board)
+{
+    return (board == T3_BOARD_BMP280) ? 1U : 0U;
+}
+
+#define T3_BOARD_RETRY_MAX 10U /* sampler retries at 2 Hz, after the attempts at boot */
+#define T3_BOARD_UNK_TEXT  "BOARD NOT DETECTED|CURRENT MAY BE REVERSED|CHECK SETTINGS: REVERSE"
+#define T3_BOARD_UNK_MS    8000U
+
+typedef enum {
+    T3_BOARD_ACT_NONE  = 0,
+    T3_BOARD_ACT_RETRY = 1, /* probe the barometer again */
+    T3_BOARD_ACT_WARN  = 2  /* AUTO fell back to normal; set guard->warned once shown */
+} t3_board_act_t;
+
+typedef struct {
+    uint8_t tries;
+    uint8_t warned;
+} t3_board_guard_t;
+
+/* Call at 2 Hz. Retries come first, then one warning each time AUTO is in use on an unknown board. */
+static inline t3_board_act_t t3_board_guard_step(t3_board_guard_t *g, uint8_t board, uint8_t mode)
+{
+    if (board != T3_BOARD_UNKNOWN) return T3_BOARD_ACT_NONE;
+    if (g->tries < T3_BOARD_RETRY_MAX) {
+        g->tries++;
+        return T3_BOARD_ACT_RETRY;
+    }
+    if (mode != T3_I_REV_AUTO) {
+        g->warned = 0U;
+        return T3_BOARD_ACT_NONE;
+    }
+    return g->warned ? T3_BOARD_ACT_NONE : T3_BOARD_ACT_WARN;
 }
 
 /* Effective direction (1 = negate) for a T3_I_REV_* mode. */
