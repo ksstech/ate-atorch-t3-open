@@ -21,6 +21,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Improved `DIAGnostic:CRASh?` exception snippet extraction (`t3_bsp_diag_crash_status`, `224 B` SCPI buffer) to skip the leading `"Exception Info"` banner and surface `RETI` + `emu err`/`EMU_MSG` directly over BLE.
 
 ### Fixed
+- **Blinking Static Pages:** `SETTINGS`, `MENU`, `GRAPHS`, `VIB/IMU`, `ABOUT`, `HELP` and the `CFG` pages went black for a moment about every `5 s`, because the periodic safety repaint cleared the whole screen first. It now draws over the page and repaints only the gaps around it, so damaged pixels are still repaired but nothing blinks.
 - **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
 - **Current Direction Status (`SENSe:CURRent:REVerse:BOARD?`, `firmware/core/t3_meas.h`, `firmware/core/t3_sampler.c`; PR #6, thanks to Radek Sipka `@rsipka`):** `MEASure:CURRent?` and `FETCh?` could return signed current for one more sample after switching to `AUTO` on a board that is still being detected, and `PENDING` ended before the last detection attempt was finished. The status now changes together with the mode, the loaded calibration, and the detected board.
 

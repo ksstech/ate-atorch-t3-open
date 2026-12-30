@@ -593,11 +593,28 @@ static void strip_draw_str_med(int x, int y, int strip_h, const char *s, u16 fg)
     strip_draw_str_med_w(x, y, DISP_W, strip_h, s, fg);
 }
 
+/* Areas painted since heal_begin(), so heal_gaps() can repaint only the background around them. */
+#define HEAL_MAX_RECTS 48
+static struct { uint8_t x, y, w, h; } s_heal[HEAL_MAX_RECTS];
+static uint8_t s_heal_n;
+static uint8_t s_heal_on;
+
 static void flush_rect_packed(int x, int y, int w, int h)
 {
     if (!s_lcd || w <= 0 || h <= 0 || x < 0 || y < 0 || x >= DISP_W || y >= DISP_H) return;
     if (x + w > DISP_W) w = DISP_W - x;
     if (y + h > DISP_H) h = DISP_H - y;
+    if (s_heal_on) {
+        if (s_heal_n < HEAL_MAX_RECTS) {
+            s_heal[s_heal_n].x = (uint8_t)x;
+            s_heal[s_heal_n].y = (uint8_t)y;
+            s_heal[s_heal_n].w = (uint8_t)w;
+            s_heal[s_heal_n].h = (uint8_t)h;
+            s_heal_n++;
+        } else {
+            s_heal_on = 0U; /* list incomplete: heal_gaps() must not paint over the page */
+        }
+    }
     int dst_x = x, dst_y = y;
     if (s_flip_180) {
         int n = w * h;
@@ -630,6 +647,44 @@ static void flush_strip(int y, int h)
 {
     if (h > STRIP_H) h = STRIP_H;
     flush_rect_packed(0, y, DISP_W, h);
+}
+
+static void heal_begin(void)
+{
+    s_heal_n  = 0U;
+    s_heal_on = 1U;
+}
+
+/* Paint the background wherever the page drawn since heal_begin() did not. Blanking the whole
+ * screen before drawing the page would do the same, but shows as a blink. */
+static void heal_gaps(void)
+{
+    for (int y = 0; y < DISP_H && s_heal_on; y++) {
+        int x = 0;
+        while (x < DISP_W && s_heal_on) {
+            int x1 = DISP_W, h = DISP_H - y, covered = 0;
+            for (int i = 0; i < s_heal_n; i++) { /* painted here? else where does the gap end? */
+                if (y < s_heal[i].y || y >= s_heal[i].y + s_heal[i].h) continue;
+                if (x >= s_heal[i].x && x < s_heal[i].x + s_heal[i].w) {
+                    x = s_heal[i].x + s_heal[i].w;
+                    covered = 1;
+                    break;
+                }
+                if (s_heal[i].x > x && s_heal[i].x < x1) x1 = s_heal[i].x;
+            }
+            if (covered) continue;
+            for (int i = 0; i < s_heal_n; i++) { /* how far down is it free? */
+                if (s_heal[i].y > y && s_heal[i].y - y < h &&
+                    s_heal[i].x < x1 && s_heal[i].x + s_heal[i].w > x) h = s_heal[i].y - y;
+            }
+            int max_h = (DISP_W * STRIP_H) / (x1 - x); /* what the strip buffer holds */
+            if (h > max_h) h = max_h;
+            strip_clear(rgb565(0, 0, 0), STRIP_H);
+            flush_rect_packed(x, y, x1 - x, h);  /* also records it as painted */
+            x = x1;
+        }
+    }
+    s_heal_on = 0U;
 }
 
 /* --- Hardware ST7789V MADCTL (0x36) + 180-deg strip-flip rotation --- */
@@ -4287,7 +4342,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
 
 /* F4: periodic full-chrome safety refresh for cached static/config pages.
  * 160 ticks @ 30 ms = 4.8 s (aligned to 20 x 8-tick 5 Hz draws; ~1.1% avg LCD duty).
- * M-4: triggers full-screen clear on cached static pages so unpainted margins also self-heal. */
+ * M-4: heal_gaps() repaints the margins too. No blanking here: that made these pages blink. */
 #define T3_UI_CACHE_SAFETY_TICKS 160U
 
         if (do_draw) {
@@ -4300,7 +4355,6 @@ static __attribute__((noinline)) void ui_task(void *priv)
             int safety_refresh = (tick != 0U && (tick % T3_UI_CACHE_SAFETY_TICKS) == 0U &&
                                   is_cached_pg && !pop.active && !adv_vis && !zdlg_vis) ? 1 : 0;
             if (safety_refresh) {
-                s_need_full_clear = 1;
                 t3_ui_cache_invalidate(&s_ui_cache);
             }
             int draw_bg = ((!pop.active && !adv_vis && !zdlg_vis) || s_need_full_clear) ? 1 : 0;
@@ -4317,6 +4371,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
                     }
                 }
             }
+            if (safety_refresh) heal_begin();
             if (draw_bg) {
                 switch (s_page) {
                 case PAGE_HOME:       render_home(&snap, &ble, home_chrome);          break;
@@ -4344,6 +4399,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
                 default:              render_home(&snap, &ble, home_chrome);        break;
                 }
             }
+            if (safety_refresh) heal_gaps();
             if (pop.active) {
                 t3_ui_cache_invalidate(&s_ui_cache);
                 render_popup_overlay(&pop, pop_rem_s);
