@@ -297,6 +297,8 @@ typedef struct {
     int                i2c_abort_calls;
     int                i2c_reset_calls;
     int8_t             i2c_last_reset_bus;
+    t3_mem_peak_t      mem_peak;
+    t3_stack_stat_t    stack_stats[T3_TASK_COUNT];
 } mock_state_t;
 
 typedef struct {
@@ -1146,6 +1148,21 @@ static int mock_diag_get_mem(void *ctx, char *buf, size_t cap)
     return (t3_mem_format_diag(&mc, buf, cap) >= 0) ? 0 : -200;
 }
 
+static int g_test_mem_probe_hits = 0;
+static void test_mem_probe_cb(void) { g_test_mem_probe_hits++; }
+
+static int mock_diag_get_mem_peak(void *ctx, char *buf, size_t cap)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return (t3_mem_format_peak(&m->mem_peak, buf, cap) >= 0) ? 0 : -200;
+}
+
+static int mock_diag_get_stack(void *ctx, char *buf, size_t cap)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return (t3_stack_format_all(m->stack_stats, buf, cap) >= 0) ? 0 : -200;
+}
+
 static int mock_diag_log_burst(void *ctx, uint32_t count)
 {
     mock_state_t *m = (mock_state_t *)ctx;
@@ -1629,6 +1646,8 @@ static const t3_meas_ops_t s_mock_ops = {
     .diag_i2c_get_stats   = mock_diag_i2c_get_stats,
     .diag_i2c_reset_stats = mock_diag_i2c_reset_stats,
     .diag_get_mem         = mock_diag_get_mem,
+    .diag_get_mem_peak    = mock_diag_get_mem_peak,
+    .diag_get_stack       = mock_diag_get_stack,
     .diag_log_burst       = mock_diag_log_burst,
     .diag_vib_hold        = mock_diag_vib_hold,
     .diag_vib_motor       = mock_diag_vib_motor,
@@ -3019,6 +3038,129 @@ int main(int argc, char **argv)
         assert(t3_scpi_static_ram_bytes() > 0U);
         send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
         g_pass++;
+
+        /* 18b. Peak heap probe hook, t3_mem_format_peak, SYST:DIAG:MEM:PEAK? & *RST/ACC:RES invariance */
+        {
+            g_test_mem_probe_hits = 0;
+            t3_mem_probe_register(NULL);
+            t3_mem_probe(); /* NULL hook is a no-op */
+            assert(g_test_mem_probe_hits == 0);
+            t3_mem_probe_register(test_mem_probe_cb);
+            t3_mem_probe();
+            t3_mem_probe();
+            assert(g_test_mem_probe_hits == 2);
+            t3_mem_probe_register(NULL);
+            t3_mem_probe();
+            assert(g_test_mem_probe_hits == 2);
+
+            /* Format SAME=1, SAME=0, zero/uninit port, small buffer, NULL */
+            t3_mem_peak_t pk;
+            memset(&pk, 0, sizeof(pk));
+            pk.free_b = 76000U; pk.floor_b = 34000U; pk.total_b = 118336U;
+            pk.port_free_b = 76000U; pk.port_min_b = 32000U; pk.probes = 3U;
+            assert(t3_mem_format_peak(&pk, mbuf, sizeof(mbuf)) > 0);
+            assert(strcmp(mbuf, "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=3") == 0);
+
+            pk.port_free_b = 75900U;
+            assert(t3_mem_format_peak(&pk, mbuf, sizeof(mbuf)) > 0);
+            assert(strstr(mbuf, ",SAME=0,PROBES=3") != NULL);
+
+            pk.port_free_b = 0U; pk.port_min_b = 0U;
+            assert(t3_mem_format_peak(&pk, mbuf, sizeof(mbuf)) > 0);
+            assert(strstr(mbuf, ",PORT_FREE=0,PORT_MIN=0,PORT_PEAK=0,SAME=0,PROBES=3") != NULL);
+            assert(t3_mem_format_peak(&pk, mbuf, 16) == -1);
+            assert(t3_mem_format_peak(NULL, mbuf, sizeof(mbuf)) == -1);
+
+            /* SCPI SYST:DIAG:MEM:PEAK? (read-only, Release; floor unaffected by SENS:ACC:RES or *RST) */
+            mock.mem_peak.free_b      = 76000U;
+            mock.mem_peak.floor_b     = 34000U;
+            mock.mem_peak.total_b     = 118336U;
+            mock.mem_peak.port_free_b = 76000U;
+            mock.mem_peak.port_min_b  = 32000U;
+            mock.mem_peak.probes      = 4U;
+            send_and_expect(&ch, &cap, "SYST:DIAG:MEM:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "SYSTem:DIAGnostic:MEMory:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "SENS:ACC:RES\n", "");
+            send_and_expect(&ch, &cap, "SYST:DIAG:MEM:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "*RST\n", "");
+            send_and_expect(&ch, &cap, "SYST:DIAG:MEM:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+            g_pass += 5;
+        }
+
+        /* 18c. Pure-C99 stack HWM scanner (clean, partial, saturated, not painted) & SYST:DIAG:STACk? */
+        {
+            uint32_t fake_stk[64];
+            t3_stack_stat_t st;
+            uintptr_t fake_anchor = (uintptr_t)&fake_stk[64] + 32U;
+
+            /* 1) Clean (all painted words untouched) */
+            for (int i = 0; i < 64; i++) fake_stk[i] = T3_STACK_PAINT_PAT;
+            t3_stack_scan_buf(fake_stk, 64U, fake_anchor, 192U, &st);
+            assert(st.painted == 1U && st.saturated == 0U);
+            assert(st.free_b == 64U * 4U && st.used_b == 32U && st.size_b == 192U * 4U);
+
+            /* 2) Partial (words 40..63 overwritten -> 40 words = 160 B untouched) */
+            fake_stk[40] = 0x12345678UL;
+            fake_stk[63] = 0xCAFEBABEUL;
+            t3_stack_scan_buf(fake_stk, 64U, fake_anchor, 192U, &st);
+            assert(st.painted == 1U && st.saturated == 0U);
+            assert(st.free_b == 40U * 4U && st.used_b == (24U * 4U + 32U) && st.size_b == 192U * 4U);
+
+            /* 3) Saturated (lowest painted word [0] overwritten) */
+            fake_stk[0] = 0xDEADBEEFUL;
+            t3_stack_scan_buf(fake_stk, 64U, fake_anchor, 192U, &st);
+            assert(st.painted == 1U && st.saturated == 1U);
+            assert(st.free_b == 0U && st.used_b == (64U * 4U + 32U) && st.size_b == 192U * 4U);
+
+            /* 4) Not painted (NULL / 0 words) */
+            t3_stack_scan_buf(NULL, 0U, 0U, 512U, &st);
+            assert(st.painted == 0U && st.saturated == 0U);
+            assert(st.free_b == 0U && st.used_b == 0U && st.size_b == 512U * 4U);
+
+            /* 5) Monotonic HWM recording, CSW sync, saturation latch & slot export */
+            t3_stack_reset_slots();
+            t3_stack_set_os_ops(NULL);
+            t3_stack_task_register(T3_TASK_SAMPLER, (uintptr_t)0x00405000UL);
+            t3_stack_record_hwm(T3_TASK_SAMPLER, 1100U, 0U, 0U);
+            t3_stack_record_hwm(T3_TASK_SAMPLER,  900U, 0U, 1U); /* lower value must not regress HWM */
+            t3_stack_record_hwm(T3_TASK_AUDIO,   1990U, 0U, 0U); /* within 64 B of 2048 -> saturated */
+            t3_stack_record_hwm(T3_TASK_SCPI,    2400U, 1U, 1U); /* explicit paint saturation */
+            t3_stack_stat_t live[T3_TASK_COUNT];
+            t3_stack_scan_all(live);
+            assert(live[T3_TASK_SAMPLER].painted == 1U && live[T3_TASK_SAMPLER].used_b == 1100U);
+            assert(live[T3_TASK_SAMPLER].free_b == 4096U - 1100U && live[T3_TASK_SAMPLER].saturated == 0U);
+            assert(live[T3_TASK_AUDIO].used_b == 1990U && live[T3_TASK_AUDIO].saturated == 1U);
+            assert(live[T3_TASK_SCPI].used_b == 2400U && live[T3_TASK_SCPI].saturated == 1U);
+            assert(live[T3_TASK_UI].painted == 0U && live[T3_TASK_UI].used_b == 0U && live[T3_TASK_UI].free_b == 0U);
+            t3_stack_reset_slots();
+
+            /* Format + bounds check + 32-bit static RAM <= 64 B invariant (48 B on 32-bit, 96 B on 64-bit) */
+            t3_stack_stat_t all[T3_TASK_COUNT] = {
+                { 1200U, 2384U, 4096U, 1U, 0U },
+                {  800U,  736U, 2048U, 1U, 0U },
+                { 2200U, 3432U, 6144U, 1U, 0U },
+                { 3600U,    0U, 4096U, 1U, 1U },
+            };
+            assert(t3_stack_format_all(all, mbuf, sizeof(mbuf)) > 0);
+            assert(strcmp(mbuf, "SAMPLER=1200/2384/4096/0,AUDIO=800/736/2048/0,SCPI=2200/3432/6144/0,UI=3600/0/4096/1") == 0);
+            assert(t3_stack_format_all(all, mbuf, 16) == -1);
+            assert(t3_stack_format_all(NULL, mbuf, sizeof(mbuf)) == -1);
+            assert(t3_stack_static_ram_bytes() <= ((sizeof(uintptr_t) == 4U) ? 64U : 96U));
+
+            /* SCPI SYST:DIAG:STAC? & SYSTem:DIAGnostic:STACk? (read-only, Release) */
+            memcpy(mock.stack_stats, all, sizeof(all));
+            send_and_expect(&ch, &cap, "SYST:DIAG:STAC?\n",
+                            "SAMPLER=1200/2384/4096/0,AUDIO=800/736/2048/0,SCPI=2200/3432/6144/0,UI=3600/0/4096/1\n");
+            send_and_expect(&ch, &cap, "SYSTem:DIAGnostic:STACk?\n",
+                            "SAMPLER=1200/2384/4096/0,AUDIO=800/736/2048/0,SCPI=2200/3432/6144/0,UI=3600/0/4096/1\n");
+            send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+            g_pass += 7;
+        }
     }
 
     /* 19. v0.4 P3 pure-C MPSC t3_evlog + property fuzzer + SYST:LOG:* SCPI */

@@ -1251,6 +1251,8 @@ typedef struct {
 
     /* P2 component memory diagnostics */
     int  (*diag_get_mem)(void *user_ctx, char *buf, size_t cap);
+    int  (*diag_get_mem_peak)(void *user_ctx, char *buf, size_t cap);
+    int  (*diag_get_stack)(void *user_ctx, char *buf, size_t cap);
 
     /* P3 forced overflow test hook */
     int  (*diag_log_burst)(void *user_ctx, uint32_t count);

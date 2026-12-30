@@ -2078,7 +2078,7 @@ static inline volatile t3_usb_dbg_t *t3_dbg_ptr(void)
 static inline void t3_dbg_zero_hdr(volatile t3_usb_dbg_t *d)
 {
     volatile u32 *p = (volatile u32 *)d;
-    for (u32 i = 0; i < 8U; i++) {
+    for (u32 i = 0; i < 10U; i++) {
         p[i] = 0U;
     }
 }
@@ -2147,6 +2147,8 @@ void t3_usb_dbg_clear(void)
     d->stage = 0;
     d->ota_status = 0;
     d->ota_detail = 0;
+    d->ota_heap_floor = 0;
+    d->ota_port_min = 0;
     d->magic = T3_DBG_MAGIC;
 }
 
@@ -2536,6 +2538,17 @@ static int ota_commit_ram_enter(const void *plan_ptr)
     return rc;
 }
 
+void t3_bsp_ota_set_precommit_heap(u32 floor_b, u32 port_min_b)
+{
+    volatile t3_usb_dbg_t *d = t3_dbg_ptr();
+    if (d->magic != T3_DBG_MAGIC) {
+        t3_dbg_zero_hdr(d);
+        d->magic = T3_DBG_MAGIC;
+    }
+    d->ota_heap_floor = floor_b;
+    d->ota_port_min   = port_min_b;
+}
+
 int t3_bsp_ota_commit_enter(const void *plan_ptr)
 {
     t3_ble_scpi_quiesce_disconnect(300U);
@@ -2563,15 +2576,20 @@ int t3_bsp_ota_last_status(char *buf, u32 cap)
     u32 stage = 0U;
     int rc = 0;
     u32 detail = 0U;
+    u32 hfloor = 0U;
+    u32 pmin = 0U;
     if ((raw & 0xFFFF0000U) == T3_DBG_OTA_MAGIC) {
         magic16 = (raw >> 16) & 0xFFFFU;
         stage = (raw >> 8) & 0xFFU;
         rc = (int)(s8)(raw & 0xFFU);
         detail = d->ota_detail;
+        hfloor = d->ota_heap_floor;
+        pmin = d->ota_port_min;
     }
-    snprintf(buf, cap, "MAGIC=0x%04X,STAGE=%u,RC=%d,DETAIL=0x%08X,BOOTS=%lu",
+    snprintf(buf, cap,
+             "MAGIC=0x%04X,STAGE=%u,RC=%d,DETAIL=0x%08X,BOOTS=%lu,HEAP_FLOOR=%lu,PORT_MIN=%lu",
              (unsigned)magic16, (unsigned)stage, rc, (unsigned)detail,
-             (unsigned long)d->boot_count);
+             (unsigned long)d->boot_count, (unsigned long)hfloor, (unsigned long)pmin);
     return 0;
 }
 
@@ -2582,24 +2600,73 @@ int t3_bsp_diag_crash_status(char *buf, u32 cap)
     }
     volatile t3_usb_dbg_t *d = t3_dbg_ptr();
     u8 valid = (d->magic == T3_DBG_MAGIC && d->crash_magic == T3_DBG_CRASH_MAGIC) ? 1U : 0U;
-    char excpt_snip[84];
+    char excpt_snip[144];
     if (valid) {
         u16 elen = d->excpt_len;
         if (elen > T3_DBG_EXCPT_CAP) {
             elen = T3_DBG_EXCPT_CAP;
         }
+        /* Prefer showing RETI + emu err / EMU_MSG so hardware fault reason is always visible. */
+        u16 pos_reti = elen, pos_emu = elen, pos_usp = elen;
+        for (u16 i = 0U; i < elen; i++) {
+            if (pos_usp == elen && i + 5U <= elen &&
+                d->excpt[i] == 'U' && d->excpt[i + 1U] == 'S' &&
+                d->excpt[i + 2U] == 'P' && d->excpt[i + 3U] == ' ' &&
+                d->excpt[i + 4U] == ':') {
+                pos_usp = i;
+            }
+            if (pos_reti == elen && i + 6U <= elen &&
+                d->excpt[i] == 'R' && d->excpt[i + 1U] == 'E' &&
+                d->excpt[i + 2U] == 'T' && d->excpt[i + 3U] == 'I' &&
+                d->excpt[i + 4U] == ' ' && d->excpt[i + 5U] == ':') {
+                pos_reti = i;
+            }
+            if (pos_emu == elen && i + 7U <= elen &&
+                d->excpt[i] == 'e' && d->excpt[i + 1U] == 'm' &&
+                d->excpt[i + 2U] == 'u' && d->excpt[i + 3U] == ' ' &&
+                d->excpt[i + 4U] == 'e' && d->excpt[i + 5U] == 'r' &&
+                d->excpt[i + 6U] == 'r') {
+                pos_emu = (i >= 8U) ? (u16)(i - 8U) : i;
+            }
+        }
+        if (pos_emu == elen) {
+            for (u16 i = 0U; i + 7U <= elen; i++) {
+                if (d->excpt[i] == 'E' && d->excpt[i + 1U] == 'M' &&
+                    d->excpt[i + 2U] == 'U' && d->excpt[i + 3U] == '_' &&
+                    d->excpt[i + 4U] == 'M' && d->excpt[i + 5U] == 'S' &&
+                    d->excpt[i + 6U] == 'G') {
+                    pos_emu = i;
+                    break;
+                }
+            }
+        }
         u32 out = 0U;
-        for (u16 i = 0U; i < elen && out < 80U; i++) {
+        char prev = 0;
+        u16 s1 = (pos_reti < elen) ? pos_reti : ((pos_usp < elen) ? pos_usp : 0U);
+        u32 lim1 = (pos_emu < elen) ? 36U : 140U;
+        for (u16 i = s1; i < elen && out < lim1; i++) {
             char c = d->excpt[i];
-            if (c == '\r' || c == '\n' || c == '\t') {
-                c = ' ';
-            } else if ((u8)c < 0x20U || (u8)c > 0x7EU) {
-                continue;
-            }
-            if (c == '"') {
-                c = '\'';
-            }
+            if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+            else if ((u8)c < 0x20U || (u8)c > 0x7EU) continue;
+            if (c == '"') c = '\'';
+            if (c == ' ' && prev == ' ') continue;
             excpt_snip[out++] = c;
+            prev = c;
+        }
+        if (pos_emu < elen && out + 3U < 140U) {
+            excpt_snip[out++] = ' ';
+            excpt_snip[out++] = '|';
+            excpt_snip[out++] = ' ';
+            prev = ' ';
+            for (u16 i = pos_emu; i < elen && out < 140U; i++) {
+                char c = d->excpt[i];
+                if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+                else if ((u8)c < 0x20U || (u8)c > 0x7EU) continue;
+                if (c == '"') c = '\'';
+                if (c == ' ' && prev == ' ') continue;
+                excpt_snip[out++] = c;
+                prev = c;
+            }
         }
         excpt_snip[out] = '\0';
         if (out == 0U) {

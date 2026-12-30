@@ -26,6 +26,7 @@
 #include "t3_gfx_strip.h"
 #include "t3_popup.h"
 #include "t3_help.h"
+#include "t3_mem_diag.h"
 
 #include "dbi.h"
 extern unsigned long jiffies_msec(void);
@@ -839,6 +840,7 @@ static void draw_footer(const char *l, const char *m, const char *r)
 
 static void render_home(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble, int full_chrome)
 {
+    t3_stack_mark_sp(T3_TASK_UI);
     u16 bg_main = rgb565(0, 0, 0);
     u16 bg_card = rgb565(10, 18, 30);
 
@@ -1023,6 +1025,7 @@ static void draw_graph_canvas_ex(const graph_trace_t *traces, int n_traces,
                                  const graph_axes_t *axes,
                                  const graph_hline_t *hlines, int n_hlines)
 {
+    t3_stack_mark_sp(T3_TASK_UI);
     /* Full-width 240 x 160 plot area: y = 22..181 (66.7% of display height!) */
     const int PLOT_TOP = 22;
     const int PLOT_H   = 160;
@@ -2171,6 +2174,7 @@ static void fmt_freq_khz(char *out, size_t cap, uint32_t hz)
 
 static void draw_spec_bars(int plot_top, int plot_bot, const uint8_t bins64[64], int show_labels)
 {
+    t3_stack_mark_sp(T3_TASK_UI);
     const int plot_h = plot_bot - plot_top;
     const u16 bg = rgb565(4, 8, 16);
     const u16 grid = rgb565(24, 38, 56);
@@ -3930,7 +3934,7 @@ static void poll_inputs(void)
     }
 }
 
-static void ui_task(void *priv)
+static __attribute__((noinline)) void ui_task(void *priv)
 {
     (void)priv;
     s_lcd = lcd_get_hdl();
@@ -4220,11 +4224,19 @@ void t3_ui_init(void)
     s_ui_inited = 1;
 }
 
+static void ui_task_entry(void *priv)
+{
+    volatile uint32_t anchor = 0U;
+    t3_stack_task_register(T3_TASK_UI, (uintptr_t)&anchor);
+    __asm__ volatile("" ::: "memory");
+    ui_task(priv);
+}
+
 int t3_ui_start(void *lcd_cfg)
 {
     t3_ui_init();
     s_lcd_cfg = lcd_cfg;
-    return task_create(ui_task, NULL, "t3_ui");
+    return task_create(ui_task_entry, NULL, "t3_ui");
 }
 
 int t3_ui_set_rotation(int16_t deg)

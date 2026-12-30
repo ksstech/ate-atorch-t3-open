@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Peak Heap & Per-Task Stack High-Water-Mark Diagnostics (`firmware/core/t3_mem_diag.{h,c}`, `firmware/core/t3_sampler.c`, `firmware/core/t3_ota.c`, `firmware/core/t3_audio.c`, `firmware/transport/t3_ble_scpi.c`, `firmware/ui/t3_ui_minimal.c`, `firmware/proto/t3_scpi.c`, `vendor/open-atorch-t3/src/t3_bsp.c`):**
+  - Added read-only Release query `SYSTem:DIAGnostic:MEMory:PEAK?` (`FREE, FLOOR, PEAK_USED, TOTAL, PORT_FREE, PORT_MIN, PORT_PEAK, SAME, PROBES`) tracking a boot-lifetime heap floor (never reset by `*RST` or `SENS:ACC:RES`) via 1 Hz samples plus event probes (`t3_mem_probe()`) after OTA verify, OTA commit, and audio ONESHOT/STREAM allocations, alongside `xPortGetFreeHeapSize()` / `xPortGetMinimumEverFreeHeapSize()` back-to-back comparison (`SAME=1`). Existing `SYSTem:DIAGnostic:MEMory?` format is unchanged.
+  - Saved pre-commit `HEAP_FLOOR` and `PORT_MIN` into retained `RAM0` (`0x136600`) before `t3_bsp_ota_commit_enter()` and exposed them in `DIAGnostic:OTA:LAST?` so OTA commit peak heap survives the commit reboot.
+  - Added BR35 MMU-safe unified per-task stack HWM diagnostics (`32 B` static RAM on 32-bit target, zero heap, zero extra stack allocation) across all four tasks (`t3_sampler`, `t3_audio`, `t3_scpi`, `t3_ui`) combining kernel context-switch HWM (`task_info` max depth + TCB saved SP, avoiding cross-task reads of unmapped virtual stack pages under `OSCtxSw2`) with zero-allocation intra-task leaf `SP` watermarks, migrated `t3_audio` to the shared tracker while keeping `DIAG:MIC:BENCh?` `STK` compatible, and exposed read-only Release query `SYSTem:DIAGnostic:STACk?` (`SAMPLER=u/f/s/sat,AUDIO=...,SCPI=...,UI=...`).
+  - Improved `DIAGnostic:CRASh?` exception snippet extraction (`t3_bsp_diag_crash_status`, `224 B` SCPI buffer) to skip the leading `"Exception Info"` banner and surface `RETI` + `emu err`/`EMU_MSG` directly over BLE.
+
 ### Fixed
 - **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
 

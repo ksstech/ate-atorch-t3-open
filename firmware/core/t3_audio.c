@@ -11,6 +11,7 @@
 #include "t3_ui.h"
 #include "t3_ble_scpi.h"
 #include "t3_evlog.h"
+#include "t3_mem_diag.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -91,8 +92,6 @@ static uint16_t         s_tx_peek_len      = 0U;
 static uint8_t          s_tx_peek_is_trail = 0U;
 
 #define WAKE_RING_CAP    128U
-#define STACK_PAINT_WDS  384U
-#define STACK_PAINT_PAT  0xA5A5A5A5UL
 static volatile uint8_t   s_wake_probe_en   = 0;
 static volatile uint8_t   s_bench_req       = 0;
 static OS_SEM             s_bench_done_sem;
@@ -101,10 +100,6 @@ static uint32_t           s_wake_ring[WAKE_RING_CAP];
 static volatile uint32_t  s_wake_cnt        = 0;
 static volatile uint32_t  s_wake_max_us     = 0;
 static volatile uint32_t  s_irq_coalesced   = 0;
-static volatile uint32_t  s_stack_bytes_max = 0;
-static volatile uintptr_t s_sp_base         = 0;
-static volatile uintptr_t s_paint_lo        = 0;
-static volatile uintptr_t s_paint_hi        = 0;
 
 static volatile uint8_t       s_irq_pending = 0;
 static volatile unsigned long s_last_irq_us = 0UL;
@@ -129,45 +124,6 @@ static void audio_irq_hook(unsigned long irq_us, const s16 *pcm, u16 count, u32 
             os_sem_post(&s_audio_sem);
         } else {
             s_irq_coalesced++;
-        }
-    }
-}
-
-static __attribute__((noinline)) void audio_stack_paint(void)
-{
-    volatile uint32_t guard[STACK_PAINT_WDS];
-    for (uint32_t i = 0U; i < STACK_PAINT_WDS; i++) {
-        guard[i] = STACK_PAINT_PAT;
-    }
-    uintptr_t a = (uintptr_t)&guard[0];
-    uintptr_t b = (uintptr_t)&guard[STACK_PAINT_WDS - 1U];
-    s_paint_lo = (a < b) ? a : b;
-    s_paint_hi = (a < b) ? b : a;
-}
-
-static __attribute__((noinline)) void audio_stack_measure(void)
-{
-    volatile uint32_t top_marker = 0;
-    uintptr_t lo = s_paint_lo;
-    uintptr_t hi = (uintptr_t)&top_marker;
-    if (lo == 0U || hi <= lo + 32U) {
-        return;
-    }
-    uintptr_t limit = hi - 32U;
-    volatile const uint32_t *p = (volatile const uint32_t *)lo;
-    uintptr_t cur = lo;
-    while (cur < limit) {
-        if (*p != STACK_PAINT_PAT) {
-            break;
-        }
-        p++;
-        cur += sizeof(uint32_t);
-    }
-    uintptr_t top = s_sp_base + 96U;
-    if (top > cur) {
-        uint32_t used = (uint32_t)(top - cur);
-        if (used > s_stack_bytes_max) {
-            s_stack_bytes_max = used;
         }
     }
 }
@@ -355,6 +311,7 @@ static void drain_capture_ring_all(void)
 /* Compute one FFT frame inside t3_audio using current MIC config. */
 static int compute_fft_once(uint8_t allow_same_seq)
 {
+    t3_stack_mark_sp(T3_TASK_AUDIO);
     t3_mic_state_t mic;
     t3_sampler_mic_get_info(&mic);
     if (!mic.enabled) {
@@ -392,12 +349,9 @@ static int compute_fft_once(uint8_t allow_same_seq)
     return 0;
 }
 
-static void audio_task(void *priv)
+static __attribute__((noinline)) void audio_task(void *priv)
 {
     (void)priv;
-    volatile uint32_t stack_entry_anchor = 0;
-    s_sp_base = (uintptr_t)&stack_entry_anchor;
-    audio_stack_paint();
     uint32_t last_spec_ms = 0;
 
     for (;;) {
@@ -434,6 +388,7 @@ static void audio_task(void *priv)
         /* P3 capture consumer (always drains whole ring before any SPEC FFT!) */
         if (s_cap_state == (uint8_t)T3_AUD_STATE_REC) {
             drain_capture_ring_all();
+            t3_stack_mark_sp(T3_TASK_AUDIO);
 
             if (s_cap_state == (uint8_t)T3_AUD_STATE_REC) {
                 uint32_t now_ms = (uint32_t)jiffies_msec();
@@ -507,8 +462,8 @@ static void audio_task(void *priv)
                                      (uint8_t)T3_FFT_WIN_HANN, &s_fft_work, &bench_res);
                 int du = jiffies_usec2offset(t0, jiffies_usec());
                 s_bench_us[si] = (du >= 0) ? (uint32_t)du : 0U;
+                t3_stack_mark_sp(T3_TASK_AUDIO);
             }
-            audio_stack_measure();
             os_sem_post(&s_bench_done_sem);
         }
 
@@ -534,10 +489,17 @@ static void audio_task(void *priv)
             if ((uint32_t)(now_ms - last_spec_ms) >= spec_period) {
                 last_spec_ms = now_ms;
                 (void)compute_fft_once(0U);
-                audio_stack_measure();
             }
         }
     }
+}
+
+static void audio_task_entry(void *priv)
+{
+    volatile uint32_t anchor = 0U;
+    t3_stack_task_register(T3_TASK_AUDIO, (uintptr_t)&anchor);
+    __asm__ volatile("" ::: "memory");
+    audio_task(priv);
 }
 
 int t3_audio_start(void)
@@ -554,7 +516,7 @@ int t3_audio_start(void)
     t3_aud_txq_init(&s_stream_txq, NULL, 0U);
     s_inited = 1U;
     t3_bsp_audio_set_irq_hook(audio_irq_hook);
-    return task_create(audio_task, NULL, "t3_audio");
+    return task_create(audio_task_entry, NULL, "t3_audio");
 }
 
 void t3_audio_set_spec_active(uint8_t active)
@@ -749,6 +711,7 @@ int t3_audio_cap_start(void)
         s_oneshot_buf = buf;
         s_oneshot_cap = alloc_bytes;
         s_oneshot_len = 0U;
+        t3_mem_probe();
     } else {
         t3_aud_pkt_slot_t *slots = (t3_aud_pkt_slot_t *)malloc(alloc_bytes);
         if (!slots) {
@@ -764,6 +727,7 @@ int t3_audio_cap_start(void)
         }
         s_stream_slots = slots;
         t3_aud_txq_init(&s_stream_txq, s_stream_slots, T3_AUD_CAP_TX_Q_CAP);
+        t3_mem_probe();
     }
 
     s_cap_session = (s_cap_session >= 255U) ? 1U : (uint8_t)(s_cap_session + 1U);
@@ -1055,7 +1019,9 @@ static void t3_audio_diag_get_stats(t3_audio_diag_t *out)
     out->wake_p99_us     = compute_p99_wake();
     out->wake_max_us     = s_wake_max_us;
     out->wake_coalesced  = s_irq_coalesced;
-    out->stack_bytes_max = s_stack_bytes_max;
+    t3_stack_stat_t st;
+    t3_stack_scan_task(T3_TASK_AUDIO, &st);
+    out->stack_bytes_max = st.used_b;
     out->cap_ring_hwm    = s_cap_pp.hwm_samples;
     out->cap_overruns    = s_cap_pp.overruns;
     for (int i = 0; i < 4; i++) {

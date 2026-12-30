@@ -90,6 +90,7 @@ int  t3_bsp_ota_raw_read(u32 abs_addr, u8 *buf, u32 len);
 int  t3_bsp_ota_res_backup_erase(u32 abs_addr);
 int  t3_bsp_ota_res_backup_prog(u32 abs_addr, const u8 *buf, u32 len);
 int  t3_bsp_ota_commit_enter(const void *plan);
+void t3_bsp_ota_set_precommit_heap(u32 floor_b, u32 port_min_b);
 int  t3_bsp_ota_spiprobe(char *buf, u32 cap);
 void t3_bsp_soft_reboot(void);
 int  t3_bsp_ota_last_status(char *buf, u32 cap);
@@ -130,7 +131,7 @@ void t3_bsp_enter_uboot(void);
 #define T3_DBG_MAGIC        0x54334442UL /* "T3DB" */
 #define T3_DBG_CRASH_MAGIC  0x43525348UL /* "CRSH" */
 #define T3_DBG_OTA_MAGIC    0x4F540000UL /* "OT" in upper 16 bits */
-#define T3_DBG_LOG_CAP      992U
+#define T3_DBG_LOG_CAP      984U
 #define T3_DBG_EXCPT_CAP    1024U
 
 /* T3_DIAG_CANDIDATE: USB crash/log RAM layout served by upstream user_setup.c (0xC0-0xDF/0xF9) and debug_uart_config.c */
@@ -145,6 +146,8 @@ typedef struct __attribute__((packed)) {
     u32 stage;       /* (stage<<24)|(sub<<16)|progress */
     u32 ota_status;  /* T3_DBG_OTA_MAGIC | (stage<<8) | (rc & 0xFF) */
     u32 ota_detail;  /* pre-erase JEDEC | (probe_ok<<24) or error detail */
+    u32 ota_heap_floor; /* pre-commit boot-lifetime heap floor (bytes) */
+    u32 ota_port_min;   /* pre-commit xPortGetMinimumEverFreeHeapSize() (bytes) */
     char log[T3_DBG_LOG_CAP];
     char excpt[T3_DBG_EXCPT_CAP];
 } t3_usb_dbg_t;
