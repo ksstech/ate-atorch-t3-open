@@ -1400,6 +1400,13 @@ int t3_ota_abort(t3_ota_t *ota)
     return 0;
 }
 
+void t3_ota_remove_leftover(t3_fs_engine_t *fs)
+{
+    /* The staging state is not kept over a restart, so the file cannot be used any more. It takes
+     * up most of the partition, and clients that check the free space refuse the next update. */
+    if (fs && fs->mounted) (void)t3_fs_delete(fs, T3_OTA_STAGE_PATH);
+}
+
 int t3_ota_status(const t3_ota_t *ota, uint8_t armed, char *buf, size_t cap)
 {
     if (!ota || !buf || cap == 0U) return -1;

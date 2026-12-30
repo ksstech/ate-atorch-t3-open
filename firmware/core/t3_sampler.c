@@ -1664,6 +1664,7 @@ void t3_sampler_fs_boot_init(void)
     if (!s_fs_ready) return;
     os_mutex_pend(&s_fs_mutex, 0);
     (void)t3_fs_boot_mount(&s_fs);
+    t3_ota_remove_leftover(&s_fs);
     os_mutex_post(&s_fs_mutex);
     if (s_acl_ready && s_fs.mounted) {
         (void)t3_ble_acl_load(&s_ble_acl);
