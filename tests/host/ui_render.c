@@ -1,0 +1,353 @@
+/*
+ * ATORCH T3 Open Firmware — draw the real UI pages on a PC
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Runs ui_task() from firmware/ui/t3_ui_minimal.c with sample readings and a fake LCD.
+ *   ui_render OUT_DIR   writes OUT_DIR/<theme>_<font>_<page>.ppm for every combination
+ */
+#include <math.h>
+#include <setjmp.h>
+#include <stdlib.h>
+#include "../../firmware/ui/t3_ui_minimal.c"
+
+static u16     s_fb[DISP_W * DISP_H];
+static int     s_ax, s_ay, s_aw;
+static jmp_buf s_stop;
+static int     s_ticks;
+static uint8_t s_red_badges;
+static const char *s_popup_text, *s_adv_text;
+
+struct ui_stub_dbi    dbi_var;
+struct ui_stub_vdocom ui_stub_vdocom;
+
+static void fake_area(u16 x0, u16 x1, u16 y0, u16 y1)
+{
+    (void)y1;
+    s_ax = x0; s_ay = y0; s_aw = x1 - x0 + 1;
+}
+static void fake_draw(u8 *buf, u16 x0, u16 x1, u16 y0, u16 y1)
+{
+    const u16 *p = (const u16 *)(void *)buf;
+    (void)x0; (void)x1;
+    for (int y = y0; y <= y1; y++) {
+        memcpy(&s_fb[y * DISP_W + s_ax], p, (size_t)s_aw * 2U);
+        p += s_aw;
+    }
+}
+static struct lcd_interface s_fake_lcd = { NULL, fake_area, fake_draw };
+struct lcd_interface *lcd_get_hdl(void) { return &s_fake_lcd; }
+void lcd_wait_busy(void) {}
+void lcd_write_cmd(u32 cmd, u8 *buf, u32 len) { (void)cmd; (void)buf; (void)len; }
+void os_time_dly(int ticks) { (void)ticks; if (--s_ticks <= 0) longjmp(s_stop, 1); }
+void udelay(u32 us) { (void)us; }
+unsigned long jiffies_msec(void) { return 120000UL; }
+unsigned long jiffies_usec(void) { return 120000000UL; }
+int  jiffies_usec2offset(unsigned long a, unsigned long b) { return (int)(b - a); }
+void t3_app_get_task_rcs(int out4[4]) { memset(out4, 0, 4U * sizeof(int)); }
+
+static int s_extreme; /* widest readings: 1 = most negative, 2 = most positive */
+
+static void sample_snapshot(t3_meas_snapshot_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->vbus_uv = 20123400; s->ibus_ua = -1234500; s->power_uw = 24842337;
+    s->vbus_min_uv = 4987000; s->vbus_max_uv = 20310000;
+    s->ibus_min_ua = -3021000; s->ibus_smax_ua = 12000; s->ibus_max_ua = 3021000;
+    s->power_min_uw = 0; s->power_max_uw = 60789000;
+    s->charge_uas = 5432100000ULL; s->energy_uws = 98765400000ULL;
+    s->session_time_ms = 7384000U; s->active_time_ms = 7000000U; s->timestamp_ms = 7390000U;
+    s->dp_uv = 2380000; s->dm_uv = 2350000;
+    s->pressure_pa = 101325U; s->sea_level_pa = 101725U; s->altitude_dm = 334;
+    s->ripple_vpp_uv = 48000U; s->ripple_freq_hz = 1200U;
+    s->heap_total_b = 200000U; s->heap_free_b = 90000U; s->heap_min_free_sampled = 80000U;
+    s->ina_avg_count = 4U; s->temp_deci_c = 274; s->baro_temp_cc = 2912;
+    s->accel_z = 1000; s->seq = 73900U; s->max_loop_ms = 9U;
+    s->ina_valid = s->temp_valid = s->baro_valid = s->ripple_valid = 1U;
+    s->accel_valid = s->minmax_valid = 1U;
+    if (s_extreme) {
+        int32_t sg = (s_extreme == 1) ? -1 : 1;
+        s->vbus_uv = 85312600; s->ibus_ua = sg * 54680000; s->power_uw = (int64_t)sg * 4664892968LL;
+        s->vbus_min_uv = -85312600; s->vbus_max_uv = 85312600;
+        s->ibus_min_ua = -54680000; s->ibus_smax_ua = 54680000; s->ibus_max_ua = 54680000;
+        s->power_min_uw = -4664892968LL; s->power_max_uw = 4664892968LL;
+    }
+}
+int t3_sampler_get_snapshot(t3_meas_snapshot_t *out) { sample_snapshot(out); return 0; }
+int t3_ble_scpi_get_link_info(t3_ble_link_info_t *o) { o->connected = 1U; o->mtu = 247U; o->notify_en = 1U; return 0; }
+uint32_t t3_ble_scpi_get_rx_bytes(void) { return 1234U; }
+uint32_t t3_ble_scpi_get_tx_bytes(void) { return 56789U; }
+
+static t3_stat_i32_t stat_of(int32_t mn, int32_t av, int32_t mx)
+{
+    t3_stat_i32_t s;
+    memset(&s, 0, sizeof(s));
+    s.min = mn; s.avg = av; s.max = mx;
+    return s;
+}
+void t3_sampler_get_history_masked(t3_hist_snapshot_t *h, uint16_t win, uint16_t mask)
+{
+    (void)win; (void)mask;
+    memset(h, 0, sizeof(*h));
+    h->count = T3_HIST_LEN;
+    h->temp_stat_valid = 1U;
+    for (int i = 0; i < (int)T3_HIST_LEN; i++) {
+        double a = i * 0.05;
+        h->v_mv[i] = 20000 + (int32_t)(300 * sin(a));
+        h->i_ma[i] = 1500 + (int32_t)(900 * sin(a * 1.7));
+        h->p_mw[i] = (int32_t)((int64_t)h->v_mv[i] * h->i_ma[i] / 1000);
+        h->dp_mv[i] = (int16_t)(2380 + 40 * sin(a));
+        h->dm_mv[i] = (int16_t)(2100 + 40 * cos(a));
+        h->temp_dc[i] = (int16_t)(270 + i / 20);
+        h->vib_rms[i] = (uint16_t)(20 + 10 * (1 + sin(a * 3)));
+        h->vib_peak[i] = (uint16_t)(60 + 40 * (1 + sin(a * 2)));
+        h->mic_db[i] = (uint16_t)(40 + 25 * (1 + sin(a)));
+    }
+    h->v_stat = stat_of(19700, 20000, 20300);
+    h->i_stat = stat_of(600, 1500, 2400);
+    h->p_stat = stat_of(11800, 30000, 48000);
+    h->dp_stat = stat_of(2340, 2380, 2420);
+    h->dm_stat = stat_of(2060, 2100, 2140);
+    h->temp_stat = stat_of(270, 274, 281);
+    h->vib_peak_stat = stat_of(60, 100, 140);
+}
+int t3_sampler_get_ripple_wave(uint16_t out[256], uint32_t *vpp, uint32_t *hz)
+{
+    for (int i = 0; i < 256; i++) out[i] = (uint16_t)(1650 + 24 * sin(i * 0.15));
+    if (vpp) *vpp = 48000U;
+    if (hz)  *hz = 1200U;
+    return 0;
+}
+
+void t3_sampler_vib_get_info(t3_vib_state_t *o, uint64_t *up)
+{
+    memset(o, 0, sizeof(*o));
+    o->enabled = 1U; o->active = s_red_badges; o->range_g = 4U; o->threshold_mg = 120U;
+    o->last_rms_mg = 24U; o->last_peak_mg = 88U;
+    if (up) *up = 0U;
+}
+void t3_sampler_mic_get_info(t3_mic_state_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->enabled = 1U; o->seeded = 1U; o->zone = 1U; o->last_dbrel = 62U; o->gain = 3U; o->dcc = 8U;
+    o->fft_window = 1U; o->sample_rate = 48000U; o->fft_size = 512U;
+    o->low_dbrel = 45; o->high_dbrel = 80; o->hyst_dbrel = 2; o->dwell_ms = 300U; o->transitions = 7U;
+}
+uint32_t t3_audio_peek_fft_seq(void) { return (uint32_t)(1000 - s_ticks); }
+int t3_audio_peek_fft(t3_fft_result_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->seq = t3_audio_peek_fft_seq(); o->peak_hz_deci = 44000U; o->fft_size = 512U;
+    o->sample_rate = 48000U; o->window = 1U; o->valid = 1U;
+    for (int b = 0; b < (int)T3_FFT_BINS_DISPLAY; b++) {
+        o->bins64[b] = (uint8_t)(20 + 60 * exp(-(b - 12) * (b - 12) / 30.0) + 8 * sin(b + o->seq * 0.5) + 8);
+    }
+    return 0;
+}
+void    t3_audio_set_spec_active(uint8_t a) { (void)a; }
+uint8_t t3_audio_cap_get_state(void) { return s_red_badges ? (uint8_t)T3_AUD_STATE_REC : (uint8_t)T3_AUD_STATE_IDLE; }
+void    t3_audio_diag_get_ring_stats(uint32_t *h, uint32_t *o) { *h = 3U; *o = 0U; }
+
+int t3_sampler_att_get(t3_att_state_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->fx = 120.0f; o->fy = -200.0f; o->fz = 970.0f;
+    o->pitch_d10 = -114; o->roll_d10 = 70; o->tilt_d10 = 134; o->g_mag_mg = 998U;
+    o->flags = s_red_badges ? 0U : T3_ATT_F_VALID;
+    return 0;
+}
+void t3_sampler_att_set_view(uint8_t a, uint16_t r) { (void)a; (void)r; }
+int  t3_sampler_att_zero(void) { return 0; }
+void t3_sampler_att_zero_clear(void) {}
+
+int t3_sampler_popup_get_ui(t3_popup_state_t *o, uint32_t *seq, uint16_t *rem, uint16_t *vib)
+{
+    t3_popup_init(o);
+    if (s_popup_text) (void)t3_popup_show(o, s_popup_text, 42, 0, 0U);
+    *seq = 1U; *rem = 42U; *vib = 0U;
+    return 0;
+}
+int t3_sampler_adv_get_ui(t3_adv_state_t *o, uint32_t *seq)
+{
+    memset(o, 0, sizeof(*o));
+    if (s_adv_text) (void)t3_adv_show(o, NULL, s_adv_text, 5000U, 1U, 0U);
+    *seq = 1U;
+    return 0;
+}
+int  t3_sampler_popup_ack(void) { return 0; }
+int  t3_sampler_adv_dismiss(void) { return 0; }
+int  t3_sampler_adv_show(const char *t, uint32_t d, uint8_t a) { (void)t; (void)d; (void)a; return 0; }
+
+uint8_t t3_sampler_get_lock_mask(void) { return s_red_badges ? T3_LOCK_REMOTE : T3_LOCK_NONE; }
+uint8_t t3_sampler_diag_is_unlocked(void) { return s_red_badges; }
+uint8_t t3_sampler_is_time_synced(void) { return 1U; }
+void    t3_sampler_get_ui_diag(uint32_t *a, uint16_t *b) { *a = 0U; *b = 0U; }
+uint8_t t3_sampler_ble_acl_is_enabled(void) { return 0U; }
+void    t3_sampler_ble_acl_clear_local(void) {}
+uint8_t t3_sampler_get_curr_reverse(void) { return 1U; }
+uint8_t t3_sampler_get_curr_rev_mode(void) { return T3_I_REV_AUTO; }
+uint8_t t3_sampler_get_board(void) { return T3_BOARD_UNKNOWN + 1U; }
+void    t3_sampler_cycle_curr_reverse_local(void) {}
+uint16_t t3_sampler_get_avg_count(void) { return 4U; }
+int  t3_sampler_set_avg_count(uint16_t a, uint8_t s) { (void)a; (void)s; return 0; }
+int  t3_sampler_set_rotation(int16_t d) { return t3_ui_set_rotation(d); }
+int  t3_sampler_popup_get_status(uint8_t *active, uint16_t *rem, uint8_t *ack)
+{
+    if (active) *active = s_popup_text ? 1U : 0U;
+    if (ack) *ack = 0U;
+    if (rem) *rem = 0U;
+    return 0;
+}
+void t3_sampler_zero_current(void) {}
+void t3_sampler_zero_altitude(void) {}
+void t3_sampler_reset_accumulators(void) {}
+void t3_sampler_trigger_ripple(void) {}
+int  t3_sampler_lock_on_hold_3s(void) { return 0; }
+void t3_sampler_lock_on_blocked_input(void) {}
+void t3_sampler_ui_cfg_changed(void) {}
+void t3_sampler_log_event(uint8_t s, uint8_t r, const char *t, int32_t a, int32_t b) { (void)s; (void)r; (void)t; (void)a; (void)b; }
+#define NOP_SET(name) int name(int32_t v, uint8_t s) { (void)v; (void)s; return 0; }
+NOP_SET(t3_sampler_vib_set_range)
+NOP_SET(t3_sampler_vib_set_threshold)
+NOP_SET(t3_sampler_mic_set_gain)
+NOP_SET(t3_sampler_mic_set_srate)
+NOP_SET(t3_sampler_mic_set_dcc)
+NOP_SET(t3_sampler_mic_set_fft_size)
+NOP_SET(t3_sampler_mic_set_low)
+NOP_SET(t3_sampler_mic_set_high)
+NOP_SET(t3_sampler_mic_set_hyst)
+NOP_SET(t3_sampler_mic_set_dwell)
+int t3_sampler_vib_set_state(uint8_t v, uint8_t s) { (void)v; (void)s; return 0; }
+int t3_sampler_mic_set_state(uint8_t v, uint8_t s) { (void)v; (void)s; return 0; }
+int t3_sampler_mic_set_fft_window(uint8_t v, uint8_t s) { (void)v; (void)s; return 0; }
+
+static const t3_sensor_inventory_t s_inv = { 1U, 0x2260U, 1U, 1U, 0U };
+const t3_sensor_inventory_t *t3_bsp_get_inventory(void) { return &s_inv; }
+void t3_bsp_backlight_set(u8 p) { (void)p; }
+void t3_bsp_enter_uboot(void) {}
+void t3_bsp_motor_buzz_ex(u16 ms, u8 d, u8 f) { (void)ms; (void)d; (void)f; }
+void t3_bsp_get_touch(s16 *x, s16 *y, u8 *p) { *x = 0; *y = 0; *p = 0U; }
+u32  t3_bsp_scan_keys(void) { return 0U; }
+
+static uint8_t help_diag(void *c) { (void)c; return 1U; }
+
+static void run_ui(int ticks)
+{
+    s_ticks = ticks;
+    if (setjmp(s_stop) == 0) ui_task(NULL);
+}
+
+static void shot(const char *dir, uint8_t theme, uint8_t font, const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s_%s_%s.ppm", dir, t3_theme_name(theme),
+             font == T3_FONT_SMOOTH ? "SMOOTH" : "PIXEL", name);
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        perror(path);
+        exit(1);
+    }
+    fprintf(f, "P6\n%d %d\n255\n", DISP_W, DISP_H);
+    for (int i = 0; i < DISP_W * DISP_H; i++) {
+        u16 c = s_fb[i];
+        fputc(((c >> 11) & 31) * 255 / 31, f);
+        fputc(((c >> 5) & 63) * 255 / 63, f);
+        fputc((c & 31) * 255 / 31, f);
+    }
+    fclose(f);
+}
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "[ui_render] %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+
+/* Every HOME layout with and without unit letters: the outer 3 pixel columns of the V / A / W cards
+ * stay empty and, on BIG and HERO, so does the gap beside the letter. */
+static void check_home(const char *dir, uint8_t theme, uint8_t font)
+{
+    static const char *const name[T3_HOME_COUNT] = { "HOME_MINMAX", "HOME_HERO", "HOME_BIG" };
+    static const char *const kind[3] = { "", "_NEG", "_POS" };
+    set_page(PAGE_HOME);
+    for (uint8_t l = 0U; l < T3_HOME_COUNT; l++) {
+        for (uint8_t u = 0U; u < 2U; u++) {
+            (void)t3_ui_set_home_layout(l, 1U);
+            (void)t3_ui_set_units(u, 1U);
+            for (s_extreme = 0; s_extreme < 3; s_extreme++) {
+                char nm[40];
+                memset(s_fb, 0xA5, sizeof(s_fb));
+                s_need_full_clear = 1;
+                run_ui(20);
+                snprintf(nm, sizeof(nm), "%s%s%s", name[l], u ? "" : "_NOUNITS", kind[s_extreme]);
+                shot(dir, theme, font, nm);
+                int gap = !u ? -1 : (l == T3_HOME_BIG) ? 199 : (l == T3_HOME_HERO) ? 161 : -1;
+                int y1  = (l == T3_HOME_BIG) ? 217 : (l == T3_HOME_HERO) ? 138 : 116;
+                for (int y = 24; y < y1; y++) {
+                    const u16 *row = &s_fb[y * DISP_W];
+                    for (int x = 1; x < 3; x++) CHECK(row[x] == row[0] && row[DISP_W - 1 - x] == row[0]);
+                    CHECK(row[DISP_W - 1] == row[0] && (gap < 0 || row[gap] == row[0]));
+                }
+            }
+            s_extreme = 0;
+        }
+    }
+    /* Tapping HOME steps through all three */
+    static const uint8_t order[4] = { T3_HOME_HERO, T3_HOME_MINMAX, T3_HOME_BIG, T3_HOME_HERO };
+    (void)t3_ui_set_home_layout(T3_HOME_HERO, 1U);
+    for (int i = 1; i < 4; i++) {
+        handle_tap(120, 100);
+        CHECK(s_home_layout == order[i] && s_page == PAGE_HOME);
+    }
+    set_page(PAGE_CFG_DISP);
+    handle_tap(120, 158);
+    CHECK(s_units == 0U);
+    handle_tap(120, 158);
+    CHECK(s_units == 1U && s_home_layout == T3_HOME_HERO);
+    set_page(PAGE_HOME);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s OUT_DIR\n", argv[0]);
+        return 2;
+    }
+    const char *dir = argv[1];
+    (void)t3_help_init(help_diag, NULL, NULL, NULL);
+    t3_ui_init();
+    s_lcd_cfg = &s_fake_lcd;
+    for (uint8_t theme = 0U; theme < T3_THEME_COUNT; theme++) {
+        for (uint8_t font = 0U; font <= T3_FONT_SMOOTH; font++) {
+            (void)t3_ui_set_theme(theme, 1U);
+            (void)t3_ui_set_font(font, 1U);
+            for (int p = 0; p < PAGE_COUNT; p++) {
+                memset(s_fb, 0xA5, sizeof(s_fb));
+                set_page((p == 0) ? PAGE_MENU : PAGE_HOME);
+                set_page((ui_page_t)p);
+                run_ui(60);
+                shot(dir, theme, font, s_page_names[p]);
+            }
+            set_page(PAGE_ATT);
+            s_att_ui.mode_3d = 1U;
+            s_att_ui.reticle_drawn = 0U;
+            s_need_full_clear = 1;
+            run_ui(20);
+            shot(dir, theme, font, "ATT_3D");
+            s_att_ui.mode_3d = 0U;
+            s_red_badges = 1U;
+            s_att_ui.reticle_drawn = 0U;
+            s_need_full_clear = 1;
+            run_ui(20);
+            shot(dir, theme, font, "ATT_NOIMU");
+            set_page(PAGE_HOME);
+            s_red_badges = 0U;
+            check_home(dir, theme, font);
+            s_popup_text = "CONNECT LOAD|THEN TAP";
+            run_ui(20);
+            shot(dir, theme, font, "POPUP");
+            s_popup_text = NULL;
+            s_adv_text = "AVG LOCKED BY RATE|LOWER RATE TO <=100HZ|OR SEND *RST";
+            run_ui(20);
+            shot(dir, theme, font, "ADVISORY");
+            s_adv_text = NULL;
+            run_ui(20);
+        }
+    }
+    return 0;
+}

@@ -56,7 +56,10 @@ SCPI_SRCS = \
 	../../firmware/ui/t3_ui_style.c \
 	../../firmware/ui/t3_font_smooth.c
 
-.PHONY: all test test-c test-asan test-py test-all clean
+# Draws every page in every theme and font with the real UI code (needs no hardware)
+UI_SRCS = $(filter-out ../../third_party/% %/t3_scpi.c %/t3_rx_ring.c,$(SCPI_SRCS))
+
+.PHONY: all test test-c test-asan test-py test-ui test-all clean
 
 all: $(OUT_DIR)/test_scpi $(OUT_DIR)/scpi_tcp_server
 
@@ -88,9 +91,18 @@ test-py:
 	$(PYTHON) -I test_cal_race.py
 	$(PYTHON) -I test_web_console.py
 
+$(OUT_DIR)/ui_render: ui_render.c ../../firmware/ui/t3_ui_minimal.c $(UI_SRCS) $(SHIP_INC)/scpi.h | $(OUT_DIR)
+	$(CC) -Iui_stub -I../../vendor/open-atorch-t3/include $(CPPFLAGS) $(CFLAGS) -std=gnu99 -Wno-format-truncation \
+		$(ASAN_FLAGS) -o $@ ui_render.c $(UI_SRCS) $(ASAN_FLAGS) $(LDFLAGS)
+
+# Pictures end up in $(OUT_DIR)/ui/<theme>_<font>_<page>.ppm
+test-ui: $(OUT_DIR)/ui_render
+	mkdir -p $(OUT_DIR)/ui
+	$(OUT_DIR)/ui_render $(OUT_DIR)/ui
+
 test: test-c test-py
 
-test-all: test-c test-asan test-py
+test-all: test-c test-asan test-py test-ui
 
 clean:
 	rm -rf $(OUT_DIR)
