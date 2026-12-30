@@ -1,0 +1,1400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<link rel="manifest" href="./manifest.json">
+<title>ATORCH T3-Open — SCPI &amp; ZGraph Console</title>
+<style>
+:root{
+  --bg:#0b0f14;--card:#141b24;--card2:#0f151d;--bd:#2c394b;--bdhi:#475569;
+  --tx:#f1f5f9;--tx2:#cbd5e1;--mu:#94a3b8;
+  --cy:#38bdf8;--yl:#facc15;--gn:#22c55e;--am:#f59e0b;--rd:#ef4444;--mg:#e879f9;--or:#fb923c;
+  --rbg:#450a0a;--abg:#451a03;--gbg:#052e16;--bbg:#0c4a6e;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.wrap{max-width:1160px;margin:0 auto;padding:12px;display:grid;gap:12px}
+.bar,.card{background:var(--card);border:2px solid var(--bd);border-radius:12px;padding:12px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.col{display:grid;gap:10px}
+button,select,input{
+  min-height:48px;padding:8px 14px;border-radius:10px;border:2px solid var(--bd);
+  background:#1c2532;color:var(--tx);font:600 16px/1.2 inherit
+}
+input[type=number],input[type=text]{min-width:96px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+button{cursor:pointer;min-width:48px;transition:background .1s,border-color .1s,opacity .1s}
+button:hover,button:focus-visible{border-color:var(--cy);outline:none}
+button.pri{background:#1d4ed8;border-color:#60a5fa;color:#fff}
+button.ok{background:#15803d;border-color:#86efac;color:#fff}
+button.warn{background:#92400e;border-color:#fcd34d;color:#fff}
+button.danger{background:#991b1b;border-color:#fca5a5;color:#fff}
+button.act{background:var(--bbg);border-color:var(--cy);color:#fff}
+button.tab{background:var(--card2);flex:1 1 140px;font-size:17px}
+button.tab.act{background:var(--bbg);border-color:var(--cy);color:#fff}
+button.chbtn{display:inline-flex;align-items:center;gap:8px;padding:8px 12px}
+button.chbtn.off{opacity:.42;background:#0f151d}
+.swatch{width:14px;height:14px;border-radius:4px;display:inline-block;flex:none}
+button:disabled{opacity:.45;cursor:not-allowed}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;
+  font:700 14px/1.1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  border:2px solid var(--bd);background:#1e293b;color:var(--tx)
+}
+.pill.on{background:var(--gn);color:#04120a;border-color:#86efac}
+.pill.warn{background:var(--am);color:#111;border-color:#fde68a}
+.pill.bad{background:var(--rd);color:#fff;border-color:#fecaca}
+.pill.info{background:var(--bbg);color:#e0f2fe;border-color:var(--cy)}
+.banner{display:none;padding:12px 14px;border-radius:10px;border:2px solid;font-weight:700;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.banner.show{display:flex}
+.banner.warn{background:var(--abg);border-color:var(--am);color:#fef3c7}
+.banner.info{background:#0f172a;border-color:var(--cy);color:#e0f2fe}
+.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+.kpi{background:var(--card2);border:2px solid var(--bd);border-radius:10px;padding:12px 14px}
+.kpi .l{display:flex;justify-content:space-between;align-items:center;color:var(--mu);font-size:14px;font-weight:700;letter-spacing:.5px;text-transform:uppercase}
+.kpi .v{font-size:36px;font-weight:800;margin-top:4px;letter-spacing:-.5px;line-height:1.1}
+.kpi.kv .v{color:var(--yl)}.kpi.ki .v{color:var(--cy)}.kpi.kp .v{color:var(--gn)}
+.flow{font-size:14px;font-weight:800;padding:3px 9px;border-radius:999px;border:1px solid var(--bd)}
+.flow.fwd{background:var(--gbg);color:#86efac;border-color:var(--gn)}
+.flow.rev{background:var(--abg);color:#fde68a;border-color:var(--am)}
+.flow.zero{background:#1e293b;color:var(--tx2);border-color:var(--bdhi)}
+.subm{display:flex;flex-wrap:wrap;gap:16px;font-size:17px;color:var(--tx2);padding-top:10px;border-top:2px solid var(--bd);margin-top:10px}
+.subm b{color:var(--tx)}
+.pane{display:none}.pane.act{display:grid;gap:12px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px}
+.subcard{background:var(--card2);border:2px solid var(--bd);border-radius:10px;padding:12px;display:grid;gap:10px;align-content:start}
+.subcard h3{margin:0;font-size:17px;color:var(--tx)}
+label{display:inline-flex;flex-direction:column;gap:5px;font-size:14px;font-weight:700;color:var(--tx2)}
+.chart-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
+.chart-title{font-size:16px;font-weight:800;color:var(--tx)}
+canvas.zg{width:100%;height:260px;background:#070a0e;border:2px solid var(--bd);border-radius:10px;display:block;touch-action:none}
+.curbar{
+  background:#070a0e;border:2px solid var(--bd);border-radius:10px;padding:8px 12px;
+  font-size:15px;color:var(--tx2);display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between
+}
+.logbox{
+  height:240px;overflow-y:auto;background:#070a0e;border:2px solid var(--bd);
+  border-radius:10px;padding:10px;font-size:14px;white-space:pre-wrap;color:#93c5fd
+}
+#evLog{color:#cbd5e1}
+progress{width:100%;height:16px;accent-color:var(--cy)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;align-items:center;justify-content:center;padding:16px;z-index:99}
+.modal.show{display:flex}
+.mbox{max-width:500px;width:100%;background:var(--card);border:3px solid var(--am);border-radius:14px;padding:20px;display:grid;gap:14px}
+.mbox h2{margin:0;font-size:22px;color:#fde68a}
+.mbox p{margin:0;font-size:17px;color:var(--tx);line-height:1.5}
+.holdbtn{position:relative;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:none;min-height:54px;font-size:17px;font-weight:800}
+.holdbar{position:absolute;left:0;top:0;bottom:0;width:0;background:rgba(255,255,255,.28);pointer-events:none;transition:none}
+.holdlbl{position:relative;z-index:1}
+a{color:var(--cy)}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar" id="topBar">
+    <div>
+      <div style="font-size:20px;font-weight:800">ATORCH T3-OPEN · SCPI &amp; ZGraph Console</div>
+      <div class="mono" style="color:var(--tx2);font-size:15px" id="idn">Disconnected</div>
+    </div>
+    <div class="row">
+      <span class="pill" id="pConn">OFFLINE</span>
+      <span class="pill" id="pBoard">BOARD:?</span>
+      <span class="pill" id="pRev">REV:?</span>
+      <span class="pill" id="pLog">LOG:OFF</span>
+      <span class="pill" id="pErr">ERR:0</span>
+      <button class="warn" id="bZeroTop" disabled>ZERO I</button>
+    </div>
+  </div>
+
+  <div class="bar" id="connBar">
+    <div class="row" style="flex:1">
+      <select id="tSel" aria-label="Transport">
+        <option value="ble">WebBLE (T3 / NUS)</option>
+        <option value="ble-all">WebBLE (All BLE devices)</option>
+        <option value="ws">WebSocket (ws_bridge.py)</option>
+      </select>
+      <input id="wsUrl" type="text" value="ws://127.0.0.1:8080" style="width:240px" class="hide" aria-label="WebSocket URL">
+      <button class="pri" id="bConn">Connect</button>
+      <button id="bDisc" disabled>Disconnect</button>
+      <label style="flex-direction:row;align-items:center;gap:8px">
+        <span>Poll</span>
+        <select id="pollMs" aria-label="Poll cadence">
+          <option value="200">200 ms</option>
+          <option value="500" selected>500 ms</option>
+          <option value="1000">1000 ms</option>
+        </select>
+      </label>
+    </div>
+    <div id="bleHint" class="hide" style="font-size:15px;color:#fde68a">
+      Web Bluetooth unavailable in this browser. Use Chrome/Edge, iOS Bluefy, or select <b>WebSocket (ws_bridge.py)</b>.
+    </div>
+  </div>
+
+  <div id="traceBanner" class="banner info">
+    <span id="traceBannerTxt">Viewing Flash Log Trace (paused from live telemetry)</span>
+    <button class="ok" id="bRetLiveTop">Return to Live</button>
+  </div>
+
+  <div class="card">
+    <div class="hero mono">
+      <div class="kpi kv">
+        <div class="l"><span>Bus Voltage</span><span id="mBuild" style="font-size:12px"></span></div>
+        <div class="v" id="mV">0.0000 V</div>
+      </div>
+      <div class="kpi ki">
+        <div class="l"><span>Current</span><span class="flow zero" id="mFlow">● ZERO</span></div>
+        <div class="v" id="mI">0.0000 A</div>
+      </div>
+      <div class="kpi kp">
+        <div class="l"><span>Power</span><span id="mRtt" style="font-size:12px">RTT -- ms</span></div>
+        <div class="v" id="mP">0.000 W</div>
+      </div>
+    </div>
+    <div class="subm mono">
+      <span>Ah: <b id="mAh">0.0000</b></span>
+      <span>Wh: <b id="mWh">0.0000</b></span>
+      <span>Session: <b id="mSess">0h00m00</b></span>
+      <span>D+: <b id="mDp">0.000 V</b></span>
+      <span>D−: <b id="mDm">0.000 V</b></span>
+      <span>Temp: <b id="mTc">--.- °C</b></span>
+      <span>Baro: <b id="mPres">-- hPa</b> (<b id="mAlt">-- m</b>)</span>
+      <span>RAM0: <b id="mMem">--</b></span>
+    </div>
+  </div>
+
+  <div class="row" role="tablist">
+    <button class="tab act" data-tab="graphs">Live Graphs</button>
+    <button class="tab" data-tab="logger">Flash Logger</button>
+    <button class="tab" data-tab="ctrl">Controls &amp; Display</button>
+    <button class="tab" data-tab="scpi">Events &amp; SCPI</button>
+  </div>
+
+  <div class="pane act card" id="pane-graphs">
+    <div class="row" style="justify-content:space-between">
+      <div class="row" id="winBtns" aria-label="Time window">
+        <button data-win="1">1s</button>
+        <button data-win="6">6s</button>
+        <button data-win="12">12s</button>
+        <button data-win="30" class="act">30s</button>
+        <button data-win="60">60s</button>
+        <button data-win="240">240s</button>
+      </div>
+      <div class="row">
+        <button id="bHold">HOLD</button>
+        <button id="bStepL10" title="Step cursor -10">◀◀</button>
+        <button id="bStepL1" title="Step cursor -1">◀</button>
+        <button id="bStepR1" title="Step cursor +1">▶</button>
+        <button id="bStepR10" title="Step cursor +10">▶▶</button>
+        <button id="bUnpin">UNPIN</button>
+        <button id="bCsv">CSV</button>
+        <button id="bClrLive">Clear</button>
+      </div>
+    </div>
+
+    <div class="row" style="justify-content:space-between">
+      <div class="row" id="chBtns" aria-label="Channel visibility">
+        <button class="chbtn" data-ch="v"><span class="swatch" style="background:#facc15"></span>V</button>
+        <button class="chbtn" data-ch="i"><span class="swatch" style="background:#38bdf8"></span>I</button>
+        <button class="chbtn" data-ch="p"><span class="swatch" style="background:#22c55e"></span>P</button>
+        <button class="chbtn" data-ch="dp"><span class="swatch" style="background:#fde047"></span>D+</button>
+        <button class="chbtn" data-ch="dm"><span class="swatch" style="background:#e879f9"></span>D−</button>
+        <button class="chbtn" data-ch="tc"><span class="swatch" style="background:#fb923c"></span>Temp</button>
+      </div>
+      <div class="row">
+        <button class="pri" id="bLoadLogG" disabled>Load Flash Log</button>
+        <button class="ok hide" id="bRetLiveG">Return to Live</button>
+      </div>
+    </div>
+
+    <div id="logProgWrap" class="hide col">
+      <div class="mono" id="logProgTxt" style="font-size:15px;color:var(--cy)">Loading flash log…</div>
+      <progress id="logProgBar" value="0" max="100"></progress>
+    </div>
+
+    <div class="curbar mono" id="curBar">
+      <span id="curTxt">Cursor: live (tap or step ◀ / ▶ to inspect both charts)</span>
+      <span id="gStat">Live: 0 pts · Window 30 s</span>
+    </div>
+
+    <div>
+      <div class="chart-hdr">
+        <span class="chart-title">Power — V (left) · I (right) · P (far right)</span>
+        <span class="mono" style="color:var(--mu);font-size:14px">Crosshair synchronized with USB &amp; Thermal</span>
+      </div>
+      <canvas id="cvPwr" class="zg" width="960" height="260"></canvas>
+    </div>
+
+    <div>
+      <div class="chart-hdr">
+        <span class="chart-title">USB &amp; Thermal — D+ / D− (left, shared scale) · Temp °C (right)</span>
+        <span class="mono" style="color:var(--mu);font-size:14px">SCPI NaN (9.91E37) breaks cleanly</span>
+      </div>
+      <canvas id="cvAux" class="zg" width="960" height="260"></canvas>
+    </div>
+  </div>
+
+  <div class="pane card" id="pane-logger">
+    <div class="grid2">
+      <div class="subcard">
+        <h3>Standalone Flash Logger Status (`DATA:LOG:STAT?`)</h3>
+        <div class="mono" id="dlogStatTxt" style="font-size:15px;color:var(--tx2)">Not queried</div>
+        <div class="mono" id="mmemStatTxt" style="font-size:15px;color:var(--mu)">LittleFS: --</div>
+        <div class="row">
+          <button id="bLogRef" disabled>Refresh Status</button>
+          <button class="pri" id="bLoadLogL" disabled>Load Flash Log</button>
+          <button class="ok hide" id="bRetLiveL">Return to Live</button>
+        </div>
+      </div>
+
+      <div class="subcard">
+        <h3>Flash Logger Configuration &amp; Actions</h3>
+        <div class="row">
+          <label>Interval (ms)
+            <input id="lgInt" type="number" min="100" max="60000" step="100" value="1000" style="width:130px">
+          </label>
+          <label>Mode
+            <select id="lgMode">
+              <option value="CIRC">CIRC (ring rotate)</option>
+              <option value="STOP">STOP (at max size)</option>
+            </select>
+          </label>
+          <label>Max Size (bytes)
+            <input id="lgMax" type="number" min="16384" max="655360" step="4096" value="524288" style="width:140px">
+          </label>
+          <label>Mirror Events
+            <select id="lgEvt">
+              <option value="0">OFF</option>
+              <option value="1">ON (/log/events.csv)</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <button class="pri" id="bLogCfg" disabled>Apply Logger Config</button>
+          <button class="ok" id="bLogStart" disabled>Start Flash Log</button>
+          <button class="warn" id="bLogStop" disabled>Stop Flash Log</button>
+          <button class="danger" id="bLogClear" disabled>Clear Flash Log</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="pane card" id="pane-ctrl">
+    <div class="grid2">
+      <div class="subcard">
+        <h3>Measurement &amp; Accumulator Safety Actions</h3>
+        <div class="row">
+          <button class="warn" id="bZeroI" disabled>ZERO I (SENSe:CURRent:ZERO)</button>
+          <button class="danger" id="bRstStats" disabled>RESET STATS (Ah / Wh / MinMax)</button>
+        </div>
+        <div style="color:var(--tx2);font-size:15px">
+          Both actions require confirmation (1-second hold) so a stray tap cannot corrupt zero offset under load or wipe session accumulators.
+        </div>
+      </div>
+
+      <div class="subcard">
+        <h3>INA226 Acquisition &amp; Polarity</h3>
+        <div class="row">
+          <label>INA226 AVG
+            <select id="cAvg">
+              <option value="1">1</option>
+              <option value="4" selected>4</option>
+              <option value="16">16</option>
+              <option value="64">64</option>
+              <option value="128">128</option>
+            </select>
+          </label>
+          <label>SAMPling:RATE (Hz)
+            <select id="cRate">
+              <option value="10">10</option>
+              <option value="20">20</option>
+              <option value="25">25</option>
+              <option value="50">50</option>
+              <option value="100" selected>100</option>
+              <option value="125">125</option>
+              <option value="200">200</option>
+              <option value="250">250</option>
+              <option value="333">333</option>
+              <option value="500">500</option>
+            </select>
+          </label>
+          <label>DEADband (mA)
+            <input id="cDead" type="number" min="0" max="10" step="0.25" value="1.00" style="width:120px">
+          </label>
+        </div>
+        <div class="row">
+          <button class="pri" id="bAcqApply" disabled>Apply AVG / Rate / Deadband</button>
+        </div>
+        <div class="row">
+          <label>CURRent:REVerse
+            <select id="cRev">
+              <option value="AUTO">AUTO (from board)</option>
+              <option value="ON">ON (fixed reversed)</option>
+              <option value="OFF">OFF (fixed normal)</option>
+            </select>
+          </label>
+          <button class="pri" id="bRevApply" style="margin-top:22px" disabled>Apply Polarity</button>
+        </div>
+        <div class="mono" id="boardInfo" style="font-size:15px;color:var(--tx2)">Board: --</div>
+      </div>
+
+      <div class="subcard">
+        <h3>On-Device Display</h3>
+        <div class="row">
+          <label>DISPlay:ROTation
+            <select id="cRot">
+              <option value="AUTO">AUTO</option>
+              <option value="0">0°</option>
+              <option value="90">90°</option>
+              <option value="180">180°</option>
+              <option value="270">270°</option>
+            </select>
+          </label>
+          <label>DISPlay:HOME
+            <select id="cHome">
+              <option value="HERO">HERO</option>
+              <option value="MINMAX">MINMAX</option>
+            </select>
+          </label>
+          <button class="pri" id="bDispApply" style="margin-top:22px" disabled>Apply Display</button>
+          <button id="bSyncAll" style="margin-top:22px" disabled>Sync All From Device</button>
+        </div>
+      </div>
+
+      <div class="subcard">
+        <h3>Operator Popup (`DISPlay:TEXT`)</h3>
+        <div class="row">
+          <label style="flex:1;min-width:200px">Popup Text (use | for up to 4 lines, max 24 chars/line)
+            <input id="pText" type="text" value="CHECK SETUP|TAP TO ACK" maxlength="99">
+          </label>
+        </div>
+        <div class="row">
+          <label>Seconds (0–600)
+            <input id="pSec" type="number" min="0" max="600" value="5" style="width:120px">
+          </label>
+          <label>Vibrate ms (0–500)
+            <input id="pVib" type="number" min="0" max="500" value="0" style="width:130px">
+          </label>
+          <button class="pri" id="bPopShow" style="margin-top:22px" disabled>Show Popup</button>
+          <button id="bPopClr" style="margin-top:22px" disabled>Clear Popup</button>
+        </div>
+        <div class="mono" id="popStat" style="font-size:15px;color:var(--mu)">Popup status: --</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="pane card" id="pane-scpi">
+    <div class="grid2">
+      <div class="subcard">
+        <div class="row" style="justify-content:space-between">
+          <h3>Live Event Log</h3>
+          <span class="pill" id="evSrc">IDLE</span>
+        </div>
+        <div class="row">
+          <button id="bEvPoll" disabled>Poll SYST:LOG:POP?</button>
+          <button id="bEvAuto">Auto-Poll: OFF</button>
+          <button id="bEvClr">Clear View</button>
+        </div>
+        <div id="evLog" class="logbox mono"></div>
+      </div>
+
+      <div class="subcard">
+        <h3>Raw SCPI Console</h3>
+        <div class="row">
+          <input id="rawCmd" type="text" placeholder="SCPI command (e.g. *IDN?, SYST:DIAG:MEM:PEAK?)" style="flex:1">
+          <button class="pri" id="bRawSend" disabled>Send</button>
+          <button id="bLogClr">Clear</button>
+        </div>
+        <div class="row">
+          <button data-scpi="*IDN?">*IDN?</button>
+          <button data-scpi="SYST:ERR?">SYST:ERR?</button>
+          <button data-scpi="SYST:DIAG:MEM:PEAK?">MEM:PEAK?</button>
+          <button data-scpi="SYST:DIAG:STACk?">STACk?</button>
+          <button data-scpi="DATA:LOG:STAT?">LOG:STAT?</button>
+          <button data-scpi="DIAG:OTA:LAST?">OTA:LAST?</button>
+        </div>
+        <div id="scpiLog" class="logbox mono"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="cfmModal" role="dialog" aria-modal="true" aria-labelledby="cfmTitle">
+  <div class="mbox">
+    <h2 id="cfmTitle">⚠ Confirm Action</h2>
+    <p id="cfmBody"></p>
+    <div class="mono" id="cfmHint" style="font-size:14px;color:var(--tx2)"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="bCfmCancel">Cancel</button>
+      <button id="bCfmHold" class="warn holdbtn">
+        <span class="holdbar" id="holdBar"></span>
+        <span class="holdlbl" id="holdLbl">Hold 1 s to Confirm</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<script src="./graph_canvas.min.js"></script>
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+
+const NUS_SVC = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_RX  = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_TX  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_EVT = '6e400004-b5a3-f393-e0a9-e50e24dcca9e';
+
+const WINDOWS_S = [1, 6, 12, 30, 60, 240];
+const SCPI_NAN_THRESH = 9e36;
+
+let trKind = 'none', connected = false, bleChunk = 180;
+let bleDev = null, bleRx = null, bleTx = null, bleEvt = null, ws = null;
+let rxBuf = '', q = [], busy = false, curJob = null;
+let pollTimer = null, pollInFlight = false, slowTick = 0;
+let t0Epoch = 0, lastLivePt = null, traceActive = false, evAutoPoll = false;
+let boardHasBaro = true, lastLogIntMs = 1000;
+
+function scpiNum(s) {
+  const v = parseFloat(s);
+  if (!Number.isFinite(v) || Math.abs(v) >= SCPI_NAN_THRESH) return null;
+  return v;
+}
+function fmtV(v) { return v == null ? '--.---- V' : ((Math.abs(v) < 10 ? v.toFixed(4) : v.toFixed(3)) + ' V'); }
+function fmtI(a) { return a == null ? '--.---- A' : ((Math.abs(a) < 10 ? a.toFixed(4) : a.toFixed(3)) + ' A'); }
+function fmtP(w) { return w == null ? '-.--- W' : (w.toFixed(3) + ' W'); }
+function fmtSess(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '0h00m00';
+  const n = Math.floor(sec);
+  const h = Math.floor(n / 3600);
+  const m = String(Math.floor((n % 3600) / 60)).padStart(2, '0');
+  const s = String(n % 60).padStart(2, '0');
+  return `${h}h${m}m${s}`;
+}
+function appendLog(elId, line) {
+  const el = $(elId);
+  el.textContent += line + '\n';
+  if (el.textContent.length > 24000) el.textContent = el.textContent.slice(-18000);
+  el.scrollTop = el.scrollHeight;
+}
+function logScpi(line) { appendLog('scpiLog', line); }
+function logEvent(line) { appendLog('evLog', line); }
+
+function parseKv(reply) {
+  const out = {};
+  for (const part of String(reply || '').split(',')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) out[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+// --- Dual Crosshair-Synchronized ZGraph Instances ---
+const chVis = { v: true, i: true, p: true, dp: true, dm: true, tc: true };
+let gPwr = null, gAux = null;
+
+function updateCursorReadout(pt, pinned) {
+  const el = $('curTxt');
+  if (!pt) {
+    el.textContent = traceActive
+      ? 'Flash log trace (click canvas or step ◀ / ▶ to inspect)'
+      : 'Cursor: live (tap or step ◀ / ▶ to inspect both charts)';
+    return;
+  }
+  const tag = pinned ? 'PIN' : (gPwr && gPwr.paused ? 'HOLD' : 'CUR');
+  const tStr = Number.isFinite(pt.t) ? `${pt.t.toFixed(2)}s` : '--';
+  const f = (v, d, u) => (v != null && Number.isFinite(v)) ? `${v.toFixed(d)}${u}` : `--${u}`;
+  el.textContent = `${tag} ${tStr} · V=${f(pt.v, 4, 'V')} · I=${f(pt.i, 4, 'A')} · P=${f(pt.p, 3, 'W')} · D+=${f(pt.dp, 3, 'V')} · D-=${f(pt.dm, 3, 'V')} · T=${f(pt.tc, 1, '°C')}`;
+}
+
+function initGraphs() {
+  if (typeof window.ZGraph !== 'function') {
+    logScpi('ERR: ZGraph (graph_canvas.min.js) failed to load');
+    return;
+  }
+  gPwr = new window.ZGraph($('cvPwr'), {
+    windows_s: WINDOWS_S,
+    defaultWindow_s: 30,
+    maxLivePts: 15000,
+    axes: true,
+    gapThreshold_s: 2.5,
+    channels: [
+      { key: 'v', label: 'V', unit: 'V', color: '#facc15', dec: 4, scale: 'pad', minSpan: 0.05, axis: 'left' },
+      { key: 'i', label: 'I', unit: 'A', color: '#38bdf8', dec: 4, scale: 'pad', minSpan: 0.02, axis: 'right' },
+      { key: 'p', label: 'P', unit: 'W', color: '#22c55e', dec: 3, scale: 'zero', minSpan: 0.1, axis: 'right2' }
+    ],
+    onCursor: (pt, idx, pinned) => {
+      if (gAux) gAux.setExternalCursor(pt ? { t: pt.t, pinned } : null);
+      updateCursorReadout(pt, pinned);
+    }
+  });
+  gAux = new window.ZGraph($('cvAux'), {
+    windows_s: WINDOWS_S,
+    defaultWindow_s: 30,
+    maxLivePts: 15000,
+    axes: true,
+    gapThreshold_s: 2.5,
+    channels: [
+      { key: 'dp', label: 'D+', unit: 'V', color: '#fde047', dec: 3, scale: 'zero', minSpan: 0.5, axis: 'left', rangeGroup: 'usb' },
+      { key: 'dm', label: 'D-', unit: 'V', color: '#e879f9', dec: 3, scale: 'zero', minSpan: 0.5, axis: 'left', rangeGroup: 'usb' },
+      { key: 'tc', label: 'Temp', unit: '°C', color: '#fb923c', dec: 1, scale: 'pad', minSpan: 1.0, axis: 'right' }
+    ],
+    onCursor: (pt, idx, pinned) => {
+      if (gPwr) gPwr.setExternalCursor(pt ? { t: pt.t, pinned } : null);
+      updateCursorReadout(pt, pinned);
+    }
+  });
+  gPwr.render();
+  gAux.render();
+  window.addEventListener('resize', () => { gPwr.render(); gAux.render(); });
+}
+
+function updateGraphStat() {
+  if (!gPwr) return;
+  if (traceActive) {
+    const n = gPwr.tracePts ? gPwr.tracePts.length : 0;
+    $('gStat').textContent = `Flash Trace: ${n} pts · gap ${(gPwr.gapThreshold_s || 2.5).toFixed(1)} s`;
+  } else {
+    $('gStat').textContent = `Live: ${gPwr.livePts.length} pts · Window ${gPwr.win_s} s${gPwr.paused ? ' (HOLD)' : ''}`;
+  }
+}
+
+function setTraceUi(on, label) {
+  traceActive = !!on;
+  $('traceBanner').classList.toggle('show', traceActive);
+  if (label) $('traceBannerTxt').textContent = label;
+  $('bRetLiveG').classList.toggle('hide', !traceActive);
+  $('bRetLiveL').classList.toggle('hide', !traceActive);
+  updateCursorReadout(null, false);
+  updateGraphStat();
+}
+
+function returnToLive() {
+  if (!gPwr || !gAux) return;
+  gPwr.gapThreshold_s = 2.5;
+  gAux.gapThreshold_s = 2.5;
+  gPwr.setTrace(null);
+  gAux.setTrace(null);
+  setTraceUi(false);
+}
+
+// --- Serialized SCPI Queue ---
+function abortQueue(reason) {
+  if (curJob) { clearTimeout(curJob.t); curJob.rej(new Error(reason)); curJob = null; }
+  while (q.length) q.shift().rej(new Error(reason));
+  busy = false;
+}
+function onRxText(txt) {
+  rxBuf += txt;
+  let nl;
+  while ((nl = rxBuf.indexOf('\n')) >= 0) {
+    const line = rxBuf.slice(0, nl).replace(/\r$/, '');
+    rxBuf = rxBuf.slice(nl + 1);
+    if (!line) continue;
+    logScpi('← ' + line);
+    if (curJob && curJob.expect) {
+      const j = curJob; curJob = null; clearTimeout(j.t);
+      busy = false;
+      j.res(line);
+      pump();
+    }
+  }
+}
+async function bleWriteChunked(bytes) {
+  const useResp = !bleRx.properties.writeWithoutResponse;
+  for (let i = 0; i < bytes.length; i += bleChunk) {
+    const sl = bytes.subarray(i, i + bleChunk);
+    try {
+      if (useResp) await bleRx.writeValueWithResponse(sl);
+      else await bleRx.writeValueWithoutResponse(sl);
+    } catch (e) {
+      if (bleChunk > 20) {
+        bleChunk = 20;
+        for (let k = i; k < bytes.length; k += 20) {
+          const s2 = bytes.subarray(k, k + 20);
+          if (useResp) await bleRx.writeValueWithResponse(s2);
+          else await bleRx.writeValueWithoutResponse(s2);
+        }
+        return;
+      }
+      throw e;
+    }
+  }
+}
+async function rawWrite(cmd) {
+  const bytes = new TextEncoder().encode(cmd + '\n');
+  if (trKind === 'ble' && bleRx) {
+    await bleWriteChunked(bytes);
+  } else if (trKind === 'ws' && ws && ws.readyState === 1) {
+    ws.send(cmd);
+  } else {
+    throw new Error('Not connected');
+  }
+}
+async function pump() {
+  if (busy || !q.length) return;
+  if (!connected) { abortQueue('Disconnected'); return; }
+  const job = q.shift();
+  busy = true;
+  logScpi('→ ' + job.cmd);
+  curJob = job;
+  try {
+    await rawWrite(job.cmd);
+    if (!job.expect) {
+      curJob = null; busy = false; job.res(''); setTimeout(pump, 5);
+    } else {
+      job.t = setTimeout(() => {
+        if (curJob === job) { curJob = null; busy = false; job.rej(new Error('Timeout')); pump(); }
+      }, job.ms);
+    }
+  } catch (e) {
+    if (curJob === job) curJob = null;
+    busy = false; job.rej(e); pump();
+  }
+}
+function execScpi(cmd, expect, ms = 3000) {
+  return new Promise((res, rej) => {
+    q.push({ cmd, expect, ms, res, rej, t: null });
+    pump();
+  });
+}
+const send = cmd => execScpi(cmd, false, 3000);
+const query = (cmd, ms = 3000) => execScpi(cmd, true, ms);
+
+// --- Connection State UI ---
+const CONN_BTNS = [
+  'bDisc', 'bZeroTop', 'bLoadLogG', 'bLogRef', 'bLoadLogL', 'bLogCfg',
+  'bLogStart', 'bLogStop', 'bLogClear', 'bZeroI', 'bRstStats', 'bAcqApply',
+  'bRevApply', 'bDispApply', 'bSyncAll', 'bPopShow', 'bPopClr', 'bEvPoll', 'bRawSend'
+];
+function setConnUI(ok, info) {
+  connected = ok;
+  $('bConn').disabled = ok;
+  for (const id of CONN_BTNS) $(id).disabled = !ok;
+  $('pConn').textContent = ok ? (trKind === 'ble' ? 'BLE' : 'WS') : 'OFFLINE';
+  $('pConn').className = ok ? 'pill on' : 'pill';
+  if (info) $('idn').textContent = info;
+  if (!ok) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    pollInFlight = false;
+    $('evSrc').textContent = 'IDLE';
+    $('evSrc').className = 'pill';
+  }
+}
+
+// --- Transports (WebBLE + WebSocket) ---
+function onBleTxNotify(ev) {
+  onRxText(new TextDecoder().decode(ev.target.value));
+}
+function onBleEvtNotify(ev) {
+  const txt = new TextDecoder().decode(ev.target.value).replace(/\r?\n$/, '');
+  if (txt) logEvent('[6E400004] ' + txt);
+}
+
+// CRITICAL for Bluefy / Safari-Beacio: requestDevice MUST be the first call inside click handler (zero prior await).
+function connectBleSync(allDevices) {
+  if (!navigator.bluetooth) {
+    $('bleHint').classList.remove('hide');
+    logScpi('ERR: Web Bluetooth unavailable in this browser');
+    return;
+  }
+  const opts = allDevices
+    ? { acceptAllDevices: true, optionalServices: [NUS_SVC] }
+    : {
+        filters: [
+          { services: [NUS_SVC] },
+          { namePrefix: 'T3' },
+          { namePrefix: 'XT' }
+        ],
+        optionalServices: [NUS_SVC]
+      };
+  const devPromise = navigator.bluetooth.requestDevice(opts);
+  (async () => {
+    try {
+      bleDev = await devPromise;
+      bleDev.addEventListener('gattserverdisconnected', () => disconnect('BLE disconnected'));
+      const srv = await bleDev.gatt.connect();
+      const svc = await srv.getPrimaryService(NUS_SVC);
+      bleRx = await svc.getCharacteristic(NUS_RX);
+      bleTx = await svc.getCharacteristic(NUS_TX);
+      bleChunk = 180;
+      // Attach listener BEFORE startNotifications()
+      bleTx.addEventListener('characteristicvaluechanged', onBleTxNotify);
+      await bleTx.startNotifications();
+      try {
+        bleEvt = await svc.getCharacteristic(NUS_EVT);
+        bleEvt.addEventListener('characteristicvaluechanged', onBleEvtNotify);
+        await bleEvt.startNotifications();
+        $('evSrc').textContent = 'BLE 6E400004';
+        $('evSrc').className = 'pill on';
+      } catch (_) {
+        bleEvt = null;
+        $('evSrc').textContent = 'SYST:LOG:POP?';
+        $('evSrc').className = 'pill info';
+      }
+      trKind = 'ble';
+      $('bleHint').classList.add('hide');
+      setConnUI(true, 'Connected BLE: ' + (bleDev.name || 'T3_MTR'));
+      await postConnect();
+    } catch (e) {
+      const msg = (e && (e.message || e.name)) || 'Error';
+      logScpi('BLE err: ' + msg);
+      disconnect('BLE: ' + msg);
+    }
+  })();
+}
+
+function connectWs() {
+  const url = $('wsUrl').value.trim() || 'ws://127.0.0.1:8080';
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    logScpi('WS err: ' + e.message);
+    return;
+  }
+  ws.onopen = async () => {
+    trKind = 'ws';
+    $('evSrc').textContent = 'SYST:LOG:POP?';
+    $('evSrc').className = 'pill info';
+    setConnUI(true, 'Connected ' + url);
+    await postConnect();
+  };
+  ws.onmessage = ev => {
+    const s = String(ev.data);
+    onRxText(s.endsWith('\n') ? s : (s + '\n'));
+  };
+  ws.onerror = () => logScpi('WS error');
+  ws.onclose = () => { if (trKind === 'ws') disconnect('WebSocket closed'); };
+}
+
+async function disconnect(why) {
+  abortQueue(why || 'Disconnected');
+  try {
+    if (bleTx) {
+      bleTx.removeEventListener('characteristicvaluechanged', onBleTxNotify);
+      await bleTx.stopNotifications().catch(() => {});
+    }
+  } catch (_) {}
+  try {
+    if (bleEvt) {
+      bleEvt.removeEventListener('characteristicvaluechanged', onBleEvtNotify);
+      await bleEvt.stopNotifications().catch(() => {});
+    }
+  } catch (_) {}
+  try { if (bleDev && bleDev.gatt && bleDev.gatt.connected) bleDev.gatt.disconnect(); } catch (_) {}
+  try { if (ws) ws.close(); } catch (_) {}
+  bleDev = bleRx = bleTx = bleEvt = ws = null;
+  trKind = 'none'; rxBuf = '';
+  setConnUI(false, why || 'Disconnected');
+}
+
+// --- Post-Connect Sync & Telemetry ---
+async function syncUtcIfNeeded() {
+  try {
+    const synced = (await query('SYST:TIME:SYNC?')).trim();
+    if (synced === '0') {
+      const now = new Date();
+      const y = now.getUTCFullYear(), mo = now.getUTCMonth() + 1, d = now.getUTCDate();
+      const h = now.getUTCHours(), mi = now.getUTCMinutes(), s = now.getUTCSeconds();
+      await send(`SYST:DATE ${y},${mo},${d}`);
+      await send(`SYST:TIME ${h},${mi},${s}`);
+      logScpi(`UTC clock synced (${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')} ${String(h).padStart(2, '0')}:${String(mi).padStart(2, '0')}:${String(s).padStart(2, '0')}Z)`);
+    }
+  } catch (e) {
+    logScpi('UTC sync skipped: ' + e.message);
+  }
+}
+
+async function refreshLoggerStatus() {
+  const st = await query('DATA:LOG:STAT?');
+  const kv = parseKv(st);
+  const act = kv.ACTIVE === '1';
+  lastLogIntMs = parseInt(kv.INT_MS, 10) || 1000;
+  $('pLog').textContent = act ? `LOG:${kv.RECS || 0}` : 'LOG:OFF';
+  $('pLog').className = act ? 'pill on' : 'pill';
+  $('dlogStatTxt').textContent = st;
+  if (kv.INT_MS) $('lgInt').value = kv.INT_MS;
+  if (kv.MODE === 'CIRC' || kv.MODE === 'STOP') $('lgMode').value = kv.MODE;
+  if (kv.EVENTS === '0' || kv.EVENTS === '1') $('lgEvt').value = kv.EVENTS;
+
+  const mm = await query('MMEM:STAT?');
+  const mkv = parseKv(mm);
+  $('mmemStatTxt').textContent = `LittleFS: mounted=${mkv.MOUNTED || '?'} · used ${mkv.USED_BLK || '?'}/${mkv.TOTAL_BLK || '176'} blk · free ${mkv.FREE_B || '?'} / ${mkv.TOTAL_B || '720896'} B`;
+  return kv;
+}
+
+async function syncConfig() {
+  try {
+    const idn = (await query('*IDN?')).trim();
+    $('idn').textContent = idn;
+    const bld = (await query('SYST:INF:BUILD?')).trim();
+    $('mBuild').textContent = bld;
+
+    await syncUtcIfNeeded();
+
+    const avg = (await query('SENS:AVER:COUN?')).trim();
+    if ([...$('cAvg').options].some(o => o.value === avg)) $('cAvg').value = avg;
+    const rate = (await query('SENS:SAMP:RATE?')).trim();
+    if ([...$('cRate').options].some(o => o.value === rate)) $('cRate').value = rate;
+    const db = (await query('SENS:CURR:DEAD?')).trim();
+    if (Number.isFinite(parseFloat(db))) $('cDead').value = parseFloat(db).toFixed(2);
+
+    const revAuto = (await query('SENS:CURR:REV:AUTO?')).trim();
+    const revEff = (await query('SENS:CURR:REV?')).trim();
+    const board = (await query('SENS:CURR:REV:BOARD?')).trim();
+    boardHasBaro = !board.startsWith('UNKNOWN');
+    $('cRev').value = revAuto === '1' ? 'AUTO' : (revEff === '1' ? 'ON' : 'OFF');
+    $('pBoard').textContent = 'BOARD:' + board;
+    $('pRev').textContent = `REV:${revAuto === '1' ? 'AUTO' : 'FIX'}(${revEff === '1' ? 'ON' : 'OFF'})`;
+    $('boardInfo').textContent = `Board: ${board} · AUTO=${revAuto} · Effective REV=${revEff}`;
+
+    const rot = (await query('DISP:ROT?')).trim();
+    const rotCfg = rot.split(',')[0] || 'AUTO';
+    if ([...$('cRot').options].some(o => o.value === rotCfg)) $('cRot').value = rotCfg;
+    const home = (await query('DISP:HOME?')).trim();
+    if (home === 'HERO' || home === 'MINMAX') $('cHome').value = home;
+
+    await refreshLoggerStatus();
+    try {
+      const msz = (await query('DATA:LOG:MAXS?')).trim();
+      if (parseInt(msz, 10) >= 16384) $('lgMax').value = msz;
+    } catch (_) {}
+    await pollSlowTelemetry();
+  } catch (e) {
+    logScpi('Sync err: ' + e.message);
+  }
+}
+
+async function pollSlowTelemetry() {
+  if (!connected) return;
+  try {
+    const sess = parseFloat(await query('SENS:TIME:SESS?'));
+    if (Number.isFinite(sess)) $('mSess').textContent = fmtSess(sess);
+    if (boardHasBaro) {
+      const pr = scpiNum(await query('MEAS:PRES?'));
+      const al = scpiNum(await query('MEAS:ALT?'));
+      $('mPres').textContent = pr != null ? `${pr.toFixed(2)} hPa` : '-- hPa';
+      $('mAlt').textContent = al != null ? `${al.toFixed(1)} m` : '-- m';
+    }
+    const mem = (await query('SYST:DIAG:MEM?')).trim().split(',');
+    if (mem.length >= 3) {
+      $('mMem').textContent = `${mem[0]} / ${mem[2]} B`;
+    }
+    await refreshLoggerStatus();
+    if (evAutoPoll && !bleEvt) {
+      for (let k = 0; k < 4; k++) {
+        const ev = (await query('SYST:LOG:POP?')).trim();
+        if (!ev || ev === 'EMPTY') break;
+        logEvent('[POP] ' + ev);
+      }
+    }
+    const err = (await query('SYST:ERR?')).trim();
+    const ec = parseInt(err, 10) || 0;
+    $('pErr').textContent = ec ? ('ERR:' + ec) : 'ERR:0';
+    $('pErr').className = ec ? 'pill bad' : 'pill';
+  } catch (_) {}
+}
+
+function scheduleNextPoll(delayMs) {
+  if (pollTimer) clearTimeout(pollTimer);
+  if (!connected) return;
+  pollTimer = setTimeout(pollLoop, Math.max(50, delayMs));
+}
+
+async function pollLoop() {
+  if (!connected || pollInFlight) return;
+  const cadence = parseInt($('pollMs').value, 10) || 500;
+  if (q.length > 2) { scheduleNextPoll(cadence); return; }
+  pollInFlight = true;
+  const tStart = performance.now();
+  try {
+    const line = (await query('FETCh?', 2500)).trim();
+    const rtt = Math.round(performance.now() - tStart);
+    $('mRtt').textContent = `RTT ${rtt} ms`;
+    const f = line.split(',');
+    if (f.length >= 8) {
+      const v = scpiNum(f[0]), i = scpiNum(f[1]), p = scpiNum(f[2]);
+      const ah = scpiNum(f[3]), wh = scpiNum(f[4]);
+      const dp = scpiNum(f[5]), dm = scpiNum(f[6]), tc = scpiNum(f[7]);
+
+      $('mV').textContent = fmtV(v);
+      $('mI').textContent = fmtI(i);
+      $('mP').textContent = fmtP(p);
+      $('mAh').textContent = ah != null ? ah.toFixed(4) : '--';
+      $('mWh').textContent = wh != null ? wh.toFixed(4) : '--';
+      $('mDp').textContent = dp != null ? `${dp.toFixed(3)} V` : '-- V';
+      $('mDm').textContent = dm != null ? `${dm.toFixed(3)} V` : '-- V';
+      $('mTc').textContent = tc != null ? `${tc.toFixed(1)} °C` : '--.- °C';
+
+      const fl = $('mFlow');
+      if (i == null || Math.abs(i) < 1e-6) {
+        fl.textContent = '● ZERO'; fl.className = 'flow zero';
+      } else if (i > 0) {
+        fl.textContent = '▲ IN→OUT'; fl.className = 'flow fwd';
+      } else {
+        fl.textContent = '▼ OUT→IN'; fl.className = 'flow rev';
+      }
+
+      const nowS = Date.now() / 1000;
+      if (!t0Epoch) t0Epoch = nowS;
+      const pt = { t: nowS - t0Epoch, v, i, p, dp, dm, tc };
+      lastLivePt = pt;
+      if (gPwr && gAux) {
+        gPwr.push(pt);
+        gAux.push(pt);
+        updateGraphStat();
+      }
+    }
+    slowTick++;
+    const slowEvery = Math.max(4, Math.round(4000 / cadence));
+    if (slowTick >= slowEvery) {
+      slowTick = 0;
+      await pollSlowTelemetry();
+    }
+  } catch (_) {}
+  const elapsed = performance.now() - tStart;
+  pollInFlight = false;
+  // Auto-backoff cleanly if RTT exceeds target cadence
+  scheduleNextPoll(Math.max(cadence - elapsed, elapsed > cadence ? Math.min(elapsed * 0.25, 400) : 50));
+}
+
+async function postConnect() {
+  t0Epoch = 0;
+  slowTick = 0;
+  await syncConfig();
+  scheduleNextPoll(50);
+}
+
+// --- Flash Log Backfill (`DATA:LOG:READ?`) ---
+async function loadFlashLog() {
+  if (!connected || !gPwr || !gAux) return;
+  const wrap = $('logProgWrap'), txt = $('logProgTxt'), bar = $('logProgBar');
+  wrap.classList.remove('hide');
+  bar.value = 0;
+  txt.textContent = 'Querying DATA:LOG:STAT?…';
+  try {
+    const st = await refreshLoggerStatus();
+    const totalHint = parseInt(st.RECS, 10) || 0;
+    const intS = Math.max(0.1, (parseInt(st.INT_MS, 10) || 1000) / 1000);
+    if (totalHint <= 0) {
+      txt.textContent = 'Flash log is empty (0 records).';
+      setTimeout(() => wrap.classList.add('hide'), 2500);
+      return;
+    }
+    const pts = [];
+    let start = 0, total = totalHint, firstTs = null;
+    while (start < total) {
+      const rep = (await query(`DATA:LOG:READ? ${start},3`, 4000)).trim();
+      const segs = rep.split(';');
+      const hdr = (segs[0] || '').split(',');
+      const retN = parseInt(hdr[0], 10) || 0;
+      total = parseInt(hdr[1], 10) || total;
+      if (retN <= 0) break;
+      for (let k = 1; k < segs.length; k++) {
+        const f = segs[k].split(',');
+        if (f.length < 7) continue;
+        const tsMs = Number(f[1]);
+        if (firstTs == null && Number.isFinite(tsMs)) firstTs = tsMs;
+        const tRel = (Number.isFinite(tsMs) && firstTs != null) ? (tsMs - firstTs) / 1000 : pts.length * intS;
+        pts.push({
+          t: tRel,
+          v: scpiNum(f[3]),
+          i: scpiNum(f[4]),
+          p: scpiNum(f[5]),
+          dp: null,
+          dm: null,
+          tc: scpiNum(f[6])
+        });
+      }
+      start += retN;
+      const pct = total > 0 ? Math.min(100, Math.round((start * 100) / total)) : 100;
+      bar.value = pct;
+      txt.textContent = `Loading flash log: ${pts.length} / ${total} records (${pct}%)`;
+    }
+    if (!pts.length) {
+      txt.textContent = 'No valid flash log records returned.';
+      setTimeout(() => wrap.classList.add('hide'), 2500);
+      return;
+    }
+    const gapS = Math.max(2.5, 2.5 * intS);
+    gPwr.gapThreshold_s = gapS;
+    gAux.gapThreshold_s = gapS;
+    gPwr.setTrace(pts);
+    gAux.setTrace(pts);
+    setTraceUi(true, `Viewing Flash Log Trace (${pts.length} records · interval ${intS.toFixed(1)} s)`);
+    switchTab('graphs');
+    wrap.classList.add('hide');
+  } catch (e) {
+    txt.textContent = 'Flash log load error: ' + e.message;
+  }
+}
+
+// --- Safe Confirmation Modal (with 1-second hold-to-confirm) ---
+let holdRaf = 0, holdStart = 0, holdAction = null, holdMs = 1000;
+
+function cancelHoldAnim() {
+  if (holdRaf) { cancelAnimationFrame(holdRaf); holdRaf = 0; }
+  holdStart = 0;
+  $('holdBar').style.width = '0%';
+}
+function closeModal() {
+  cancelHoldAnim();
+  holdAction = null;
+  $('cfmModal').classList.remove('show');
+}
+function openConfirmModal({ title, body, btnLabel, danger, requireHoldMs = 1000, onConfirm }) {
+  cancelHoldAnim();
+  holdAction = onConfirm;
+  holdMs = requireHoldMs;
+  $('cfmTitle').textContent = title;
+  $('cfmBody').textContent = body;
+  $('cfmHint').textContent = requireHoldMs > 0
+    ? `Press and hold the button for ${(requireHoldMs / 1000).toFixed(1)} s to execute. Tap Cancel to abort safely.`
+    : 'Tap Confirm to execute, or Cancel to abort.';
+  $('holdLbl').textContent = btnLabel;
+  $('bCfmHold').className = (danger ? 'danger' : 'warn') + ' holdbtn';
+  $('cfmModal').classList.add('show');
+}
+function startHold(ev) {
+  if (!holdAction) return;
+  if (ev && ev.type === 'mousedown' && ev.button !== 0) return;
+  if (holdMs <= 0) {
+    const fn = holdAction;
+    closeModal();
+    fn();
+    return;
+  }
+  cancelHoldAnim();
+  holdStart = performance.now();
+  const step = now => {
+    if (!holdStart || !holdAction) return;
+    const pct = Math.min(100, ((now - holdStart) * 100) / holdMs);
+    $('holdBar').style.width = pct.toFixed(1) + '%';
+    if (pct >= 100) {
+      const fn = holdAction;
+      closeModal();
+      fn();
+      return;
+    }
+    holdRaf = requestAnimationFrame(step);
+  };
+  holdRaf = requestAnimationFrame(step);
+}
+
+$('bCfmCancel').onclick = closeModal;
+$('bCfmHold').addEventListener('pointerdown', startHold);
+$('bCfmHold').addEventListener('pointerup', cancelHoldAnim);
+$('bCfmHold').addEventListener('pointerleave', cancelHoldAnim);
+$('bCfmHold').addEventListener('pointercancel', cancelHoldAnim);
+$('cfmModal').addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+
+// --- Tab & Graph Control Wiring ---
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('act', x.dataset.tab === name));
+  document.querySelectorAll('.pane').forEach(x => x.classList.toggle('act', x.id === 'pane-' + name));
+  if (name === 'graphs' && gPwr && gAux) {
+    gPwr.render(); gAux.render();
+  }
+}
+document.querySelectorAll('.tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+
+$('tSel').onchange = () => {
+  const v = $('tSel').value;
+  $('wsUrl').classList.toggle('hide', v !== 'ws');
+  $('bleHint').classList.toggle('hide', (v !== 'ble' && v !== 'ble-all') || !!navigator.bluetooth);
+};
+$('bConn').onclick = () => {
+  const v = $('tSel').value;
+  if (v === 'ble' || v === 'ble-all') connectBleSync(v === 'ble-all');
+  else connectWs();
+};
+$('bDisc').onclick = () => disconnect('Disconnected');
+
+document.querySelectorAll('#winBtns button').forEach(b => {
+  b.onclick = () => {
+    const s = parseInt(b.dataset.win, 10);
+    if (!gPwr || !gAux || !s) return;
+    document.querySelectorAll('#winBtns button').forEach(x => x.classList.toggle('act', x === b));
+    gPwr.setZoom(s);
+    gAux.setZoom(s);
+    updateGraphStat();
+  };
+});
+
+function setHoldState(paused) {
+  if (!gPwr || !gAux) return;
+  gPwr.setPaused(paused);
+  gAux.setPaused(paused);
+  $('bHold').textContent = paused ? 'LIVE' : 'HOLD';
+  $('bHold').classList.toggle('act', paused);
+  if (paused && gPwr._l && gPwr.cursorIdx >= 0) {
+    const pt = gPwr._l[gPwr.cursorIdx];
+    if (pt) {
+      gAux.setExternalCursor({ t: pt.t, pinned: gPwr.pinned });
+      updateCursorReadout(pt, gPwr.pinned);
+    }
+  } else if (!paused) {
+    gAux.setExternalCursor(null);
+    updateCursorReadout(null, false);
+  }
+  updateGraphStat();
+}
+$('bHold').onclick = () => { if (gPwr) setHoldState(!gPwr.paused); };
+
+function stepBoth(delta) {
+  if (!gPwr || !gAux) return;
+  if (!gPwr.paused && !gPwr.pinned) setHoldState(true);
+  gPwr.stepCursor(delta);
+  $('bHold').textContent = gPwr.paused ? 'LIVE' : 'HOLD';
+  $('bHold').classList.toggle('act', gPwr.paused);
+  updateGraphStat();
+}
+$('bStepL10').onclick = () => stepBoth(-10);
+$('bStepL1').onclick = () => stepBoth(-1);
+$('bStepR1').onclick = () => stepBoth(1);
+$('bStepR10').onclick = () => stepBoth(10);
+$('bUnpin').onclick = () => {
+  if (!gPwr || !gAux) return;
+  gPwr.clearPin();
+  gAux.clearPin();
+  updateCursorReadout(null, false);
+};
+$('bClrLive').onclick = () => {
+  if (!gPwr || !gAux) return;
+  returnToLive();
+  gPwr.clear();
+  gAux.clear();
+  t0Epoch = 0;
+  $('bHold').textContent = 'HOLD';
+  $('bHold').classList.remove('act');
+  updateGraphStat();
+};
+
+function generateCombinedCsv() {
+  if (!gPwr || !gAux) return '';
+  const pts = gPwr._activePts();
+  const chs = [...gPwr.channels, ...gAux.channels];
+  return window.ZGraph.formatCsv(pts, chs);
+}
+$('bCsv').onclick = () => {
+  const csv = generateCombinedCsv();
+  if (!csv) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = traceActive ? 't3_flash_log.csv' : 't3_live_trace.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+document.querySelectorAll('#chBtns button').forEach(b => {
+  b.onclick = () => {
+    const ch = b.dataset.ch;
+    chVis[ch] = !chVis[ch];
+    b.classList.toggle('off', !chVis[ch]);
+    if (gPwr && (ch === 'v' || ch === 'i' || ch === 'p')) gPwr.setChannelVisible(ch, chVis[ch]);
+    if (gAux && (ch === 'dp' || ch === 'dm' || ch === 'tc')) gAux.setChannelVisible(ch, chVis[ch]);
+  };
+});
+
+$('bLoadLogG').onclick = loadFlashLog;
+$('bLoadLogL').onclick = loadFlashLog;
+$('bRetLiveTop').onclick = returnToLive;
+$('bRetLiveG').onclick = returnToLive;
+$('bRetLiveL').onclick = returnToLive;
+$('bLogRef').onclick = () => refreshLoggerStatus().catch(e => logScpi('LOG err: ' + e.message));
+
+// --- State-Changing Instrument & Logger Actions ---
+function openZeroModal() {
+  openConfirmModal({
+    title: '⚠ ZERO CURRENT?',
+    body: 'Remove the load first. Running SENSe:CURRent:ZERO with a load connected will corrupt the current zero offset.',
+    btnLabel: 'Hold 1 s to ZERO I',
+    danger: false,
+    requireHoldMs: 1000,
+    onConfirm: async () => {
+      try { await send('SENS:CURR:ZERO'); }
+      catch (e) { logScpi('ZERO I err: ' + e.message); }
+    }
+  });
+}
+$('bZeroTop').onclick = openZeroModal;
+$('bZeroI').onclick = openZeroModal;
+
+$('bRstStats').onclick = () => {
+  openConfirmModal({
+    title: '⚠ RESET SESSION STATS?',
+    body: 'This will reset Ah, Wh, load runtime, session timer, and session min/max values on the T3.',
+    btnLabel: 'Hold 1 s to RESET STATS',
+    danger: true,
+    requireHoldMs: 1000,
+    onConfirm: async () => {
+      try { await send('SENS:ACC:RES'); await pollSlowTelemetry(); }
+      catch (e) { logScpi('RESET err: ' + e.message); }
+    }
+  });
+};
+
+$('bLogCfg').onclick = async () => {
+  try {
+    await send('DATA:LOG:INT ' + (parseInt($('lgInt').value, 10) || 1000));
+    await send('DATA:LOG:MODE ' + $('lgMode').value);
+    await send('DATA:LOG:MAXS ' + (parseInt($('lgMax').value, 10) || 524288));
+    await send('DATA:LOG:EVEN ' + ($('lgEvt').value === '1' ? 'ON' : 'OFF'));
+    await refreshLoggerStatus();
+  } catch (e) { logScpi('LOG cfg err: ' + e.message); }
+};
+$('bLogStart').onclick = () => {
+  openConfirmModal({
+    title: 'Start Standalone Flash Log?',
+    body: `Start writing records to /log/meas.bin on LittleFS (interval ${$('lgInt').value} ms, mode ${$('lgMode').value}).`,
+    btnLabel: 'Hold 1 s to START LOG',
+    danger: false,
+    requireHoldMs: 1000,
+    onConfirm: async () => {
+      try { await send('DATA:LOG:STAR'); await refreshLoggerStatus(); }
+      catch (e) { logScpi('LOG start err: ' + e.message); }
+    }
+  });
+};
+$('bLogStop').onclick = () => {
+  openConfirmModal({
+    title: 'Stop Standalone Flash Log?',
+    body: 'Flush staged records and stop standalone measurement logging to LittleFS.',
+    btnLabel: 'Hold 1 s to STOP LOG',
+    danger: false,
+    requireHoldMs: 1000,
+    onConfirm: async () => {
+      try { await send('DATA:LOG:STOP'); await refreshLoggerStatus(); }
+      catch (e) { logScpi('LOG stop err: ' + e.message); }
+    }
+  });
+};
+$('bLogClear').onclick = () => {
+  openConfirmModal({
+    title: '⚠ CLEAR ALL FLASH LOGS?',
+    body: 'Delete /log/meas.bin, /log/meas.old, /log/events.csv, and /log/events.old from LittleFS. This cannot be undone.',
+    btnLabel: 'Hold 1 s to CLEAR LOGS',
+    danger: true,
+    requireHoldMs: 1000,
+    onConfirm: async () => {
+      try { await send('DATA:LOG:CLE'); await refreshLoggerStatus(); }
+      catch (e) { logScpi('LOG clear err: ' + e.message); }
+    }
+  });
+};
+
+$('bAcqApply').onclick = async () => {
+  try {
+    await send('SENS:AVER:COUN ' + $('cAvg').value);
+    await send('SENS:SAMP:RATE ' + $('cRate').value);
+    await send('SENS:CURR:DEAD ' + parseFloat($('cDead').value || '1').toFixed(2));
+    await syncConfig();
+  } catch (e) { logScpi('Acq err: ' + e.message); }
+};
+$('bRevApply').onclick = async () => {
+  try {
+    const v = $('cRev').value;
+    if (v === 'AUTO') await send('SENS:CURR:REV:AUTO ON');
+    else await send('SENS:CURR:REV ' + v);
+    await syncConfig();
+  } catch (e) { logScpi('Rev err: ' + e.message); }
+};
+$('bDispApply').onclick = async () => {
+  try {
+    await send('DISP:ROT ' + $('cRot').value);
+    await send('DISP:HOME ' + $('cHome').value);
+    await syncConfig();
+  } catch (e) { logScpi('Disp err: ' + e.message); }
+};
+$('bSyncAll').onclick = () => syncConfig();
+
+$('bPopShow').onclick = async () => {
+  try {
+    const txt = $('pText').value.replace(/["\r\n]/g, '').trim() || 'PING';
+    const sec = Math.max(0, Math.min(600, parseInt($('pSec').value, 10) || 0));
+    const vib = Math.max(0, Math.min(500, parseInt($('pVib').value, 10) || 0));
+    await send(`DISP:TEXT "${txt}",${sec},${vib}`);
+    $('popStat').textContent = 'Popup status: ' + await query('DISP:TEXT?');
+  } catch (e) { logScpi('Popup err: ' + e.message); }
+};
+$('bPopClr').onclick = async () => {
+  try {
+    await send('DISP:TEXT:CLE');
+    $('popStat').textContent = 'Popup status: ' + await query('DISP:TEXT?');
+  } catch (e) { logScpi('Popup clr err: ' + e.message); }
+};
+
+// --- Events & Raw SCPI ---
+$('bEvPoll').onclick = async () => {
+  try {
+    for (let k = 0; k < 8; k++) {
+      const ev = (await query('SYST:LOG:POP?')).trim();
+      if (!ev || ev === 'EMPTY') {
+        if (k === 0) logEvent('[POP] EMPTY');
+        break;
+      }
+      logEvent('[POP] ' + ev);
+    }
+  } catch (e) { logEvent('ERR: ' + e.message); }
+};
+$('bEvAuto').onclick = () => {
+  evAutoPoll = !evAutoPoll;
+  $('bEvAuto').textContent = evAutoPoll ? 'Auto-Poll: ON' : 'Auto-Poll: OFF';
+  $('bEvAuto').classList.toggle('act', evAutoPoll);
+};
+$('bEvClr').onclick = () => { $('evLog').textContent = ''; };
+
+function sendRawCmd(c) {
+  c = c.trim(); if (!c) return;
+  execScpi(c, c.includes('?'), 4000).catch(e => logScpi('ERR: ' + e.message));
+}
+$('bRawSend').onclick = () => { sendRawCmd($('rawCmd').value); $('rawCmd').value = ''; };
+$('rawCmd').addEventListener('keydown', e => { if (e.key === 'Enter') $('bRawSend').click(); });
+$('bLogClr').onclick = () => { $('scpiLog').textContent = ''; };
+document.querySelectorAll('[data-scpi]').forEach(b => b.onclick = () => sendRawCmd(b.dataset.scpi));
+
+// --- Initial Transport Selection & Read-Only Debug Surface ---
+initGraphs();
+const params = new URLSearchParams(location.search);
+if (params.get('ws')) {
+  $('wsUrl').value = params.get('ws');
+  $('tSel').value = 'ws';
+  $('wsUrl').classList.remove('hide');
+} else {
+  if (location.hostname && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+    $('wsUrl').value = `ws://${location.hostname}:8080`;
+  }
+  if (!navigator.bluetooth) {
+    $('tSel').value = 'ws';
+    $('wsUrl').classList.remove('hide');
+    $('bleHint').classList.remove('hide');
+  }
+}
+
+window.T3Console = {
+  getState: () => ({
+    connected,
+    trKind,
+    traceActive,
+    winPwr: gPwr ? gPwr.win_s : 0,
+    winAux: gAux ? gAux.win_s : 0,
+    pausedPwr: gPwr ? gPwr.paused : false,
+    pausedAux: gAux ? gAux.paused : false,
+    livePtsPwr: gPwr ? gPwr.livePts.length : 0,
+    livePtsAux: gAux ? gAux.livePts.length : 0,
+    tracePtsPwr: gPwr && gPwr.tracePts ? gPwr.tracePts.length : 0,
+    tracePtsAux: gAux && gAux.tracePts ? gAux.tracePts.length : 0,
+    cursorIdxPwr: gPwr ? gPwr.cursorIdx : -1,
+    extCursorAux: gAux ? gAux._e : null,
+    chVis: { ...chVis },
+    lastLivePt
+  }),
+  getCsv: generateCombinedCsv
+};
+})();
+</script>
+</body>
+</html>

@@ -80,6 +80,7 @@ test-py:
 	$(PYTHON) -I test_uboot_scripts.py
 	$(PYTHON) -I test_ota.py
 	$(PYTHON) -I test_cal_race.py
+	$(PYTHON) -I test_web_console.py
 
 test: test-c test-py
 

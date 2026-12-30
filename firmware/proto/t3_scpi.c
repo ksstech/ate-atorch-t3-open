@@ -2453,7 +2453,7 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:DIAGnostic:LOOP",        0, NULL, 0, NULL,            NULL, 0, fn_syst_diag_loop_q,  "worst-case sampler loop duration in ms" },
     { "SYSTem:DIAGnostic:MEMory",      0, NULL, 0, NULL,            NULL, 0, fn_syst_diag_mem_q,   "heap free, 1 Hz min_free_sampled, heap total (bytes)" },
     { "SYSTem:DIAGnostic:MEMory:PEAK", 0, NULL, 0, NULL,            NULL, 0, fn_syst_diag_mem_peak_q, "boot-lifetime peak heap & allocator floor (bytes)" },
-    { "SYSTem:DIAGnostic:STACk",       0, NULL, 0, NULL,            NULL, 0, fn_syst_diag_stack_q, "per-task painted stack HWM: used/free/size/sat (bytes)" },
+    { "SYSTem:DIAGnostic:STACk",       0, NULL, 0, NULL,            NULL, 0, fn_syst_diag_stack_q, "per-task BR35 MMU-safe stack HWM: used/free/size/sat (bytes)" },
     { "SYSTem:DEBug:LEVel",            0, pMicStr,    1, fn_syst_dbg_level,  NULL, 0, fn_syst_dbg_level_q,  "serial debug log level 0..3|OFF|ERR|INFO|VERB (resets to 0 on *RST)" },
     { "SYSTem:LOCK[:STATe]",           0, pOnOff,     1, fn_syst_lock_state, NULL, 0, fn_syst_lock_state_q, "local touch lockout ON|OFF|1|0 (? returns effective lock incl. busy ops)" },
     { "SYSTem:LOCK:REASon",            0, NULL,       0, NULL,               NULL, 0, fn_syst_lock_reason_q,"NONE or active lock reasons: REMOTE,I2C_STRESS,AUD_CAP,AUD_BENCH" },

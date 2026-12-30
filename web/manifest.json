@@ -1,0 +1,10 @@
+{
+  "name": "ATORCH T3-Open SCPI Console",
+  "short_name": "T3-Open",
+  "description": "Zero-build WebBLE and WebSocket SCPI console with synchronized ZGraph oscilloscope for the ATORCH T3 USB-C power meter.",
+  "start_url": "./console.html",
+  "display": "standalone",
+  "background_color": "#0b0f14",
+  "theme_color": "#0b0f14",
+  "icons": []
+}
