@@ -454,11 +454,32 @@ static void strip_draw_str_med(int x, int y, int strip_h, const char *s, u16 fg)
     strip_draw_str_med_w(x, y, DISP_W, strip_h, s, fg);
 }
 
+/* Areas painted since heal_begin(), so heal_gaps() can repaint only the background around them.
+ * Allocated on stack inside ui_render_bg_healed() during safety_refresh (0 B permanent .bss). */
+#define HEAL_MAX_RECTS 48U
+typedef struct {
+    struct { uint8_t x, y, w, h; } r[HEAL_MAX_RECTS];
+    uint8_t n;
+    uint8_t on;
+} heal_ctx_t;
+static heal_ctx_t *s_heal = NULL;
+
 static void flush_rect_packed(int x, int y, int w, int h)
 {
     if (!s_lcd || w <= 0 || h <= 0 || x < 0 || y < 0 || x >= DISP_W || y >= DISP_H) return;
     if (x + w > DISP_W) w = DISP_W - x;
     if (y + h > DISP_H) h = DISP_H - y;
+    if (s_heal && s_heal->on) {
+        if (s_heal->n < HEAL_MAX_RECTS) {
+            s_heal->r[s_heal->n].x = (uint8_t)x;
+            s_heal->r[s_heal->n].y = (uint8_t)y;
+            s_heal->r[s_heal->n].w = (uint8_t)w;
+            s_heal->r[s_heal->n].h = (uint8_t)h;
+            s_heal->n++;
+        } else {
+            s_heal->on = 0U; /* list incomplete: heal_gaps() must not paint over the page */
+        }
+    }
     int dst_x = x, dst_y = y;
     if (s_flip_180) {
         int n = w * h;
@@ -491,6 +512,53 @@ static void flush_strip(int y, int h)
 {
     if (h > STRIP_H) h = STRIP_H;
     flush_rect_packed(0, y, DISP_W, h);
+}
+
+static void heal_begin(heal_ctx_t *ctx)
+{
+    ctx->n  = 0U;
+    ctx->on = 1U;
+    s_heal  = ctx;
+}
+
+/* Paint the background wherever the page drawn since heal_begin() did not. Blanking the whole
+ * screen before drawing the page would do the same, but shows as a blink. */
+static void heal_gaps(void)
+{
+    heal_ctx_t *hc = s_heal;
+    if (!hc) return;
+    const u16 bg = rgb565(0, 0, 0);
+    for (int y = 0; y < DISP_H && hc->on; y++) {
+        int x = 0;
+        while (x < DISP_W && hc->on) {
+            int x1 = DISP_W, h = DISP_H - y, covered = 0;
+            for (int i = 0; i < hc->n; i++) { /* painted here? else where does the gap end? */
+                if (y < hc->r[i].y || y >= hc->r[i].y + hc->r[i].h) continue;
+                if (x >= hc->r[i].x && x < hc->r[i].x + hc->r[i].w) {
+                    x = hc->r[i].x + hc->r[i].w;
+                    covered = 1;
+                    break;
+                }
+                if (hc->r[i].x > x && hc->r[i].x < x1) x1 = hc->r[i].x;
+            }
+            if (covered) continue;
+            for (int i = 0; i < hc->n; i++) { /* how far down is it free? */
+                if (hc->r[i].y > y && hc->r[i].y - y < h &&
+                    hc->r[i].x < x1 && hc->r[i].x + hc->r[i].w > x) {
+                    h = hc->r[i].y - y;
+                }
+            }
+            int gw = x1 - x;
+            int max_h = (DISP_W * STRIP_H) / gw; /* what the strip buffer holds */
+            if (h > max_h) h = max_h;
+            int npx = gw * h;
+            for (int i = 0; i < npx; i++) s_strip[i] = bg;
+            flush_rect_packed(x, y, gw, h); /* also records it as painted */
+            x = x1;
+        }
+    }
+    hc->on = 0U;
+    s_heal = NULL;
 }
 
 /* --- Hardware ST7789V MADCTL (0x36) + 180-deg strip-flip rotation --- */
@@ -4498,6 +4566,49 @@ static __attribute__((noinline)) void ui_run_lcd_probe(void)
     s_need_full_clear = 1;
 }
 
+static void ui_render_page_bg(const t3_meas_snapshot_t *snap, const t3_ble_link_info_t *ble,
+                              int home_chrome, int static_chrome, int full_chrome, int att_readouts)
+{
+    switch (s_page) {
+    case PAGE_HOME:       render_home(snap, ble, home_chrome);          break;
+    case PAGE_MENU:       render_menu(snap, ble, static_chrome);        break;
+    case PAGE_GRAPHS:     render_graphs_menu(snap, ble, static_chrome); break;
+    case PAGE_VIBMENU:    render_vibmenu(snap, ble, static_chrome);     break;
+    case PAGE_GRAPH_VI:   render_graph_pair(0, snap, ble);              break;
+    case PAGE_GRAPH_VP:   render_graph_pair(1, snap, ble);              break;
+    case PAGE_GRAPH_IP:   render_graph_pair(2, snap, ble);              break;
+    case PAGE_GRAPH_USB:  render_graph_usb(snap, ble);                  break;
+    case PAGE_GRAPH_RIPP: render_graph_ripp(snap, ble);                 break;
+    case PAGE_GRAPH_VIB:  render_graph_vib(snap, ble);                  break;
+    case PAGE_ATT:        render_att(snap, ble, full_chrome, att_readouts); break;
+    case PAGE_GRAPH_MIC:  render_graph_mic(snap, ble);                  break;
+    case PAGE_SPEC:       render_spec(snap, ble, full_chrome);          break;
+    case PAGE_CFG_VIB:    render_cfg_vib(snap, ble, static_chrome);     break;
+    case PAGE_CFG_MIC:    render_cfg_mic(snap, ble, static_chrome);     break;
+    case PAGE_CFG_AUD:    render_cfg_aud(snap, ble, static_chrome);     break;
+    case PAGE_CFG_DISP:   render_cfg_disp(snap, ble, static_chrome);    break;
+    case PAGE_BARO:       render_baro(snap, ble);                       break;
+    case PAGE_ABOUT:      render_about(snap, ble, static_chrome);       break;
+    case PAGE_HELP:       render_help(snap, ble, static_chrome);        break;
+    case PAGE_HELP_TOPIC: render_help_topic(snap, ble, static_chrome);  break;
+    case PAGE_SETTINGS:   render_settings(snap, ble, static_chrome);    break;
+    case PAGE_DIAG:       render_diag(snap, ble);                       break;
+    default:              render_home(snap, ble, home_chrome);          break;
+    }
+}
+
+/* Stack-local heal context only lives on cached static pages (never during cascade graphs). */
+static __attribute__((noinline)) void ui_render_bg_healed(const t3_meas_snapshot_t *snap,
+                                                          const t3_ble_link_info_t *ble,
+                                                          int home_chrome, int static_chrome,
+                                                          int full_chrome, int att_readouts)
+{
+    heal_ctx_t heal_ctx;
+    heal_begin(&heal_ctx);
+    ui_render_page_bg(snap, ble, home_chrome, static_chrome, full_chrome, att_readouts);
+    heal_gaps();
+}
+
 static __attribute__((noinline)) void ui_task(void *priv)
 {
     (void)priv;
@@ -4640,7 +4751,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
 
 /* F4: periodic full-chrome safety refresh for cached static/config pages.
  * 160 ticks @ 30 ms = 4.8 s (aligned to 20 x 8-tick 5 Hz draws; ~1.1% avg LCD duty).
- * M-4: triggers full-screen clear on cached static pages so unpainted margins also self-heal. */
+ * M-4: heal_gaps() repaints the margins too. No blanking here: that made these pages blink. */
 #define T3_UI_CACHE_SAFETY_TICKS 160U
 
         if (do_draw) {
@@ -4654,7 +4765,6 @@ static __attribute__((noinline)) void ui_task(void *priv)
             int safety_refresh = (tick != 0U && (tick % T3_UI_CACHE_SAFETY_TICKS) == 0U &&
                                   is_cached_pg && !pop.active && !adv_vis && !zdlg_vis) ? 1 : 0;
             if (safety_refresh) {
-                s_need_full_clear = 1;
                 t3_ui_cache_invalidate(&s_ui_cache);
             }
             int draw_bg = ((!pop.active && !adv_vis && !zdlg_vis) || s_need_full_clear) ? 1 : 0;
@@ -4672,31 +4782,10 @@ static __attribute__((noinline)) void ui_task(void *priv)
                 }
             }
             if (draw_bg) {
-                switch (s_page) {
-                case PAGE_HOME:       render_home(&snap, &ble, home_chrome);          break;
-                case PAGE_MENU:       render_menu(&snap, &ble, static_chrome);        break;
-                case PAGE_GRAPHS:     render_graphs_menu(&snap, &ble, static_chrome); break;
-                case PAGE_VIBMENU:    render_vibmenu(&snap, &ble, static_chrome);     break;
-                case PAGE_GRAPH_VI:   render_graph_pair(0, &snap, &ble);              break;
-                case PAGE_GRAPH_VP:   render_graph_pair(1, &snap, &ble);              break;
-                case PAGE_GRAPH_IP:   render_graph_pair(2, &snap, &ble);              break;
-                case PAGE_GRAPH_USB:  render_graph_usb(&snap, &ble);                  break;
-                case PAGE_GRAPH_RIPP: render_graph_ripp(&snap, &ble);                 break;
-                case PAGE_GRAPH_VIB:  render_graph_vib(&snap, &ble);                  break;
-                case PAGE_ATT:        render_att(&snap, &ble, full_chrome, att_readouts); break;
-                case PAGE_GRAPH_MIC:  render_graph_mic(&snap, &ble);                  break;
-                case PAGE_SPEC:       render_spec(&snap, &ble, full_chrome);          break;
-                case PAGE_CFG_VIB:    render_cfg_vib(&snap, &ble, static_chrome);     break;
-                case PAGE_CFG_MIC:    render_cfg_mic(&snap, &ble, static_chrome);     break;
-                case PAGE_CFG_AUD:    render_cfg_aud(&snap, &ble, static_chrome);     break;
-                case PAGE_CFG_DISP:   render_cfg_disp(&snap, &ble, static_chrome);    break;
-                case PAGE_BARO:       render_baro(&snap, &ble);                       break;
-                case PAGE_ABOUT:      render_about(&snap, &ble, static_chrome);       break;
-                case PAGE_HELP:       render_help(&snap, &ble, static_chrome);        break;
-                case PAGE_HELP_TOPIC: render_help_topic(&snap, &ble, static_chrome);  break;
-                case PAGE_SETTINGS:   render_settings(&snap, &ble, static_chrome);    break;
-                case PAGE_DIAG:       render_diag(&snap, &ble);                     break;
-                default:              render_home(&snap, &ble, home_chrome);        break;
+                if (safety_refresh) {
+                    ui_render_bg_healed(&snap, &ble, home_chrome, static_chrome, full_chrome, att_readouts);
+                } else {
+                    ui_render_page_bg(&snap, &ble, home_chrome, static_chrome, full_chrome, att_readouts);
                 }
             }
             if (pop.active) {
