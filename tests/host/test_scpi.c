@@ -303,7 +303,7 @@ typedef struct {
 } mock_state_t;
 
 typedef struct {
-    char   buf[4096];
+    char   buf[8192];
     size_t len;
 } tx_capture_t;
 
