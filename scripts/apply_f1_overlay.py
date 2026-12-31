@@ -307,7 +307,8 @@ def main() -> int:
         '    {"t3_sampler",          2 + TASK_PRIO_BASE,     0,   1024,  64  },\n'
         '    {"t3_audio",            1 + TASK_PRIO_BASE,     0,   512,   64  },\n'
         '    {"t3_scpi",             0 + TASK_PRIO_BASE,     0,   1536,  64  },\n'
-        '    {"t3_ui",               TASK_PRIO_BASE - 1,     0,   1024,  64  },',
+        '    {"t3_ui",               TASK_PRIO_BASE - 1,     0,   1024,  64  },\n'
+        '    {"t3_ota",              TASK_PRIO_BASE - 2,     0,   640,   0   },',
         "app_main.c (task_info_table F1)",
     )
     txt = replace_once(

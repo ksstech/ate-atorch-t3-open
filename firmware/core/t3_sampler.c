@@ -1962,6 +1962,9 @@ static void sampler_diag_restore_side_effects(void)
     }
 }
 
+static volatile uint8_t s_ota_vfy_run = 0U;
+static void ota_verify_task_kill(void);
+
 void t3_sampler_reset_defaults(void)
 {
     s_req_reset_acc = 1;
@@ -1970,6 +1973,9 @@ void t3_sampler_reset_defaults(void)
     t3_audio_cap_hard_abort();
     t3_ui_disarm_rec_reason((uint8_t)T3_REC_ARM_REASON_RST);
     t3_ui_disarm_ota();
+    s_ota.cancel = 1U;
+    while (s_ota_vfy_run) os_time_dly(1);
+    ota_verify_task_kill();
     os_mutex_pend(&s_ota_mutex, 0);
     (void)t3_ota_abort(&s_ota);
     os_mutex_post(&s_ota_mutex);
@@ -2235,6 +2241,7 @@ int t3_sampler_set_remote_lock(uint8_t locked, uint8_t src)
 void t3_sampler_on_ble_disconnect(void)
 {
     /* Fast, non-blocking path called from btstack disconnect callback (no mutex) */
+    s_ota.cancel = 1U; /* unblock any running SYST:OTA:VERify? within <= 20 ms */
     if (s_rem_locked) {
         s_rem_locked = 0U;
         t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "REM_LOCK",
@@ -4264,12 +4271,90 @@ static void ota_ensure_init(void)
     }
 }
 
+/* Verify takes seconds of computing, so it runs in its own low-priority task ("t3_ota") below
+ * t3_ui so the screen, touch, and Bluetooth stay responsive. Only t3_scpi starts/kills it; killed
+ * before COMMit and on ABORt/*RST so 0 B of t3_ota stack/TCB remains during RAM0-tight commit. */
+static volatile uint8_t     s_ota_task_idle = 1U;
+static uint8_t              s_ota_sem_ok    = 0U;
+static uint8_t              s_ota_task_ok   = 0U;
+static OS_SEM               s_ota_vfy_sem;
+static int                  s_ota_vfy_rc;
+static t3_ota_verify_info_t s_ota_vfy_info;
+static char                 s_ota_vfy_detail[64];
+
+static void ota_verify_job(void)
+{
+    os_mutex_pend(&s_ota_mutex, 0);
+    memset(&s_ota_vfy_info, 0, sizeof(s_ota_vfy_info));
+    s_ota_vfy_detail[0] = '\0';
+    uint8_t was_cancel = s_ota.cancel;
+    if (was_cancel) {
+        snprintf(s_ota_vfy_detail, sizeof(s_ota_vfy_detail), "cancelled");
+        s_ota_vfy_rc = -1;
+    } else {
+        s_ota_vfy_rc = t3_ota_verify(&s_ota, &s_ota_vfy_info, s_ota_vfy_detail, sizeof(s_ota_vfy_detail));
+        was_cancel = s_ota.cancel;
+    }
+    int rc = s_ota_vfy_rc;
+    s_ota_vfy_run = 0U; /* MUST clear inside s_ota_mutex before preempting to t3_scpi! */
+    os_mutex_post(&s_ota_mutex);
+    if (rc != 0 && !was_cancel) {
+        t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "OTA_ERR", 1, (int32_t)rc);
+    }
+}
+
+static void ota_verify_task(void *priv)
+{
+    (void)priv;
+    for (;;) {
+        s_ota_task_idle = 1U;
+        os_sem_pend(&s_ota_vfy_sem, 0);
+        ota_verify_job();
+    }
+}
+
+static void ota_verify_task_kill(void)
+{
+    if (!s_ota_task_ok) return;
+    while (s_ota_vfy_run || !s_ota_task_idle) {
+        os_time_dly(1);
+    }
+    os_time_dly(1); /* let t3_ota park cleanly on os_sem_pend() with zero locks held */
+    if (task_kill("t3_ota") == 0) {
+        s_ota_task_ok = 0U;
+    }
+}
+
+static void ota_verify_start(void)
+{
+    if (s_ota_vfy_run) return; /* caller gets the result of the running one */
+    ota_ensure_init();
+    s_ota.cancel  = 0U;
+    s_ota_vfy_run = 1U;
+    if (!s_ota_sem_ok) {
+        os_sem_create(&s_ota_vfy_sem, 0);
+        s_ota_sem_ok = 1U;
+    }
+    if (!s_ota_task_ok) {
+        os_sem_set(&s_ota_vfy_sem, 0);
+        s_ota_task_idle = 1U;
+        s_ota_task_ok = (task_create(ota_verify_task, NULL, "t3_ota") == 0) ? 1U : 0U;
+    }
+    if (s_ota_task_ok) {
+        s_ota_task_idle = 0U;
+        os_sem_post(&s_ota_vfy_sem);
+    } else {
+        ota_verify_job(); /* fallback when RAM0 is too low for task stack */
+    }
+}
+
 static int ops_ota_begin(void *ctx, uint32_t total_len, uint32_t file_crc32, uint8_t clear_logs)
 {
     (void)ctx;
     if (!t3_sampler_diag_is_unlocked() && !t3_ui_is_ota_armed(NULL)) {
         return -221;
     }
+    if (s_ota_vfy_run) return -200;
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_begin(&s_ota, total_len, file_crc32, clear_logs);
@@ -4280,6 +4365,7 @@ static int ops_ota_begin(void *ctx, uint32_t total_len, uint32_t file_crc32, uin
 static int ops_ota_data(void *ctx, uint32_t offset, const char *b64_str, size_t b64_len)
 {
     (void)ctx;
+    if (s_ota_vfy_run) return -200;
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int seq_mm = 0;
@@ -4291,6 +4377,7 @@ static int ops_ota_data(void *ctx, uint32_t offset, const char *b64_str, size_t 
 static int ops_ota_pos(void *ctx, char *buf, size_t cap)
 {
     (void)ctx;
+    if (s_ota_vfy_run) return t3_ota_pos(&s_ota, buf, cap);
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_pos(&s_ota, buf, cap);
@@ -4301,14 +4388,11 @@ static int ops_ota_pos(void *ctx, char *buf, size_t cap)
 static int ops_ota_verify(void *ctx, char *buf, size_t cap)
 {
     (void)ctx;
-    os_mutex_pend(&s_ota_mutex, 0);
-    ota_ensure_init();
-    t3_ota_verify_info_t info;
-    char detail[64];
-    memset(&info, 0, sizeof(info));
-    detail[0] = '\0';
-    int rc = t3_ota_verify(&s_ota, &info, detail, sizeof(detail));
-    os_mutex_post(&s_ota_mutex);
+    ota_verify_start();
+    while (s_ota_vfy_run) os_time_dly(2);
+    const t3_ota_verify_info_t info = s_ota_vfy_info;
+    const char *detail = s_ota_vfy_detail;
+    int rc = s_ota_vfy_rc;
     if (rc == 0) {
         snprintf(buf, cap, "1,%lu,0x%08X,0x%04X,%lu,\"%s\"",
                  (unsigned long)info.app_len,
@@ -4325,6 +4409,8 @@ static int ops_ota_verify(void *ctx, char *buf, size_t cap)
 static int ops_ota_commit(void *ctx)
 {
     (void)ctx;
+    if (s_ota_vfy_run) return -200;
+    ota_verify_task_kill();
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_commit(&s_ota);
@@ -4336,6 +4422,9 @@ static int ops_ota_abort(void *ctx)
 {
     (void)ctx;
     t3_ui_disarm_ota();
+    s_ota.cancel = 1U;
+    while (s_ota_vfy_run) os_time_dly(1);
+    ota_verify_task_kill();
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_abort(&s_ota);
@@ -4347,6 +4436,7 @@ static int ops_ota_status(void *ctx, char *buf, size_t cap)
 {
     (void)ctx;
     uint8_t armed = (t3_sampler_diag_is_unlocked() || t3_ui_is_ota_armed(NULL)) ? 1U : 0U;
+    if (s_ota_vfy_run) return t3_ota_status(&s_ota, armed, buf, cap);
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_status(&s_ota, armed, buf, cap);

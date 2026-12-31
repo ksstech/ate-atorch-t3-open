@@ -148,9 +148,10 @@ Two retail PCB revisions of the ATORCH T3 (`AC707N / BR35`, `0x8D07`) have been 
 | `t3_sampler` | `TASK_PRIO_BASE + 2` *(highest app task; below `btstack` `3+base`)* | `4,096 B` (`1024`) | `64` | Exclusive owner of Bus 1 (`INA226`, `SC7A20`, `ENS220`/`BMP280`), 100 Hz sampling, 400 Hz IMU FIFO drain, 25 Hz attitude engine, min/max settle & popup state |
 | `t3_audio` | `TASK_PRIO_BASE + 1` | `2,048 B` (`512`) | `64` | BR35 mic ADC IRQ wake, 64–512 Radix-2 FFT, 3-zone acoustic sentinel, `ONESHOT`/`STREAM` encoder |
 | `t3_scpi` | `TASK_PRIO_BASE + 0` | `6,144 B` (`1536`) | `64` | SCPI command parser/dispatch, BLE NUS TX (`6E400003`/`0004`/`0005`), sole consumer of `t3_evlog` |
-| `t3_ui` | `TASK_PRIO_BASE - 1` *(lowest)* | `4,096 B` (`1024`) | `64` | ST7789V strip renderer (`240×24` single `11,520 B` buffer), Bus 0 `CST816D` touch, keys, unlocked haptic motor pulses |
+| `t3_ui` | `TASK_PRIO_BASE - 1` | `4,096 B` (`1024`) | `64` | ST7789V strip renderer (`240×24` single `11,520 B` buffer), Bus 0 `CST816D` touch, keys, unlocked haptic motor pulses |
+| `t3_ota` | `TASK_PRIO_BASE - 2` *(lowest; created on first `SYST:OTA:VERify?`, killed via `task_kill` before `COMMit` and on `ABORt`/`*RST`)* | `2,560 B` (`640`) | `0` | Background OTA package verification (`LZMA1` dry run and nibble-table CRCs) below `t3_ui` so screen and touch stay responsive; `0 B` heap occupied during `COMMit` |
 
-*Total firmware task stacks:* `16,384 B` (`16 KiB`), allocated out of `RAM0` heap at startup.
+*Total firmware task stacks:* `16,384 B` (`16 KiB`) allocated out of `RAM0` heap at startup; `t3_ota` temporarily adds `2,560 B` only while verifying and is killed before `SYSTem:OTA:COMMit`.
 
 ### 3.3 Mask-ROM µC/OS Kernel, `10 ms` Tick & Sub-ms Wakeups
 

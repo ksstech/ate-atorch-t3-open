@@ -2109,7 +2109,20 @@ static int ota_sim_enter_commit(void *ctx, const t3_ota_commit_plan_t *plan) {
 }
 static void ota_sim_stop_periph(void *ctx) { (void)ctx; }
 static void ota_sim_paint_comm(void *ctx) { (void)ctx; s_osim.paints++; }
-static void ota_sim_delay_ms(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+static int ota_sim_storage_is_protected(void)
+{
+    return t3_fs_delete(&s_osim.fs, "/ota/stage.bin") == -221 &&
+           t3_fs_delete(&s_osim.fs, "ota//stage.bin") == -221 &&
+           t3_fs_format(&s_osim.fs) == -221;
+}
+static uint32_t s_ota_pauses, s_ota_cancel_in; /* cancel a verify at the n-th pause */
+static void ota_sim_delay_ms(void *ctx, uint32_t ms)
+{
+    (void)ctx; (void)ms;
+    s_ota_pauses++;
+    assert(ota_sim_storage_is_protected()); /* what SCPI could try while a verify or install runs */
+    if (s_ota_cancel_in && --s_ota_cancel_in == 0U) s_osim.ota.cancel = 1U;
+}
 static int ota_scpi_begin(void *ctx, uint32_t tl, uint32_t crc, uint8_t cl) {
     ota_sim_t *s = (ota_sim_t *)ctx;
     if (!s->diag_unlocked && !s->ota_armed) return -221;
@@ -8001,6 +8014,7 @@ int main(int argc, char **argv)
         cap_clear(&ocap);
         t3_scpi_chan_feed(&och, (const uint8_t *)"SYST:OTA:VER?\n", 14);
         assert(strncmp(ocap.buf, "0,", 2) == 0);
+        assert(ota_sim_storage_is_protected());
         send_and_expect(&och, &ocap, "SYST:OTA:ABOR\n", "");
         assert(s_osim.ota.state == T3_OTA_IDLE && s_osim.ota_armed == 0U);
         g_pass++;
@@ -8041,6 +8055,58 @@ int main(int argc, char **argv)
         assert(s_osim.ota.extent_cnt >= 16U);
         assert(s_osim.ota.dcrc0_valid == 1U);
 
+        /* 4b. A package that fails a repeated verify cannot be committed; cancel works in raw + LZMA phases */
+        char vdet[64];
+        uint8_t *sick = &s_osim.mem[s_osim.ota.extents[0].flash_addr + 100U];
+        *sick ^= 0x10U;
+        assert(t3_ota_verify(&s_osim.ota, NULL, vdet, sizeof(vdet)) != 0);
+        assert(s_osim.ota.state == T3_OTA_STAGING && s_osim.ota.dcrc0_valid == 0U);
+        assert(strcmp(vdet, "comp_crc_mismatch") == 0);
+        assert(t3_ota_commit(&s_osim.ota) == -200 && s_osim.paints == 0U && s_osim.reboots == 0U);
+        *sick ^= 0x10U;
+        assert(t3_ota_verify(&s_osim.ota, NULL, vdet, sizeof(vdet)) == 0);
+        /* Cancelled during raw NOR check and during LZMA decompression, then verified again */
+        s_ota_pauses = 0U;
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) == 0 && s_ota_pauses > 2U);
+        const uint32_t cancel_at[2] = { 1U, s_ota_pauses };
+        for (uint32_t i = 0U; i < 2U; i++) {
+            s_ota_cancel_in = cancel_at[i];
+            assert(t3_ota_verify(&s_osim.ota, NULL, vdet, sizeof(vdet)) != 0 && s_ota_cancel_in == 0U);
+            assert(s_osim.ota.state == T3_OTA_STAGING && s_osim.ota.dcrc0_valid == 0U);
+            assert(strcmp(vdet, "cancelled") == 0);
+            s_osim.ota.cancel = 0U;
+        }
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) == 0);
+        /* A commit that cannot start leaves old firmware untouched */
+        uint8_t head_byte = s_osim.mem[T3_OTA_SLOT_BASE];
+        uint8_t head_copy[32];
+        memcpy(head_copy, s_osim.mem + T3_OTA_SLOT_BASE, sizeof(head_copy));
+        memset(s_osim.mem + T3_OTA_SLOT_BASE, 0, sizeof(head_copy));
+        assert(t3_ota_commit(&s_osim.ota) != 0 && s_osim.paints == 0U);
+        memcpy(s_osim.mem + T3_OTA_SLOT_BASE, head_copy, sizeof(head_copy));
+        assert(s_osim.mem[T3_OTA_SLOT_BASE] == head_byte);
+        g_pass++;
+
+        /* 4c. Package changes after verify: pre-erase check aborts with 0 erases */
+        const uint32_t slot_used = T3_OTA_RES_BACKUP_BASE - T3_OTA_SLOT_BASE; /* above: temporary space */
+        uint8_t *slot_before = (uint8_t *)malloc(slot_used);
+        assert(slot_before != NULL);
+        memcpy(slot_before, s_osim.mem + T3_OTA_SLOT_BASE, slot_used);
+        const uint32_t erases = s_osim.erase_calls;
+        sick = &s_osim.mem[s_osim.ota.extents[s_osim.ota.extent_cnt - 1U].flash_addr];
+        *sick ^= 0x01U;
+        assert(ota_sim_storage_is_protected());
+        assert(t3_ota_commit(&s_osim.ota) == -200 && s_osim.erase_calls == erases && s_osim.reboots == 0U);
+        assert(memcmp(slot_before, s_osim.mem + T3_OTA_SLOT_BASE, slot_used) == 0);
+        assert(strcmp(s_osim.ota.last_detail, "package_changed") == 0);
+        assert(t3_ota_commit(&s_osim.ota) == -200 && s_osim.ota.state == T3_OTA_ERROR);
+        free(slot_before);
+        *sick ^= 0x01U;
+        s_osim.ota.state = T3_OTA_STAGING; /* instead of another upload */
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) == 0);
+        s_osim.paints = 0U;
+        g_pass++;
+
         send_and_expect(&och, &ocap, "SYST:OTA:COMM\n", "");
         send_and_expect(&och, &ocap, "SYST:ERR?\n", "0,\"No error\"\n");
         assert(s_osim.paints == 1U && s_osim.reboots == 1U && s_osim.wdt_pets > 0U);
@@ -8070,6 +8136,13 @@ int main(int argc, char **argv)
         free(t3o1);
         free(new_app);
         free(oem_res);
+
+        /* 7. A new BEGin that does not fit must invalidate any previously verified package & unlock storage */
+        s_osim.ota.state = T3_OTA_VERIFIED;
+        assert(t3_ota_begin(&s_osim.ota, T3_FS_SIZE_BYTES - 16384U, 0U, 0U) == -257);
+        assert(s_osim.ota.state == T3_OTA_IDLE && t3_ota_commit(&s_osim.ota) == -200 && s_osim.reboots == 1U);
+        assert(t3_fs_format(&s_osim.fs) == 0); /* protection ended with the package */
+        g_pass++;
         free(old_app);
         g_pass += 4;
     }
