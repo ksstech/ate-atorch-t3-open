@@ -1228,6 +1228,7 @@ typedef struct {
 
     /* P4 / D12 local touch/button lockout hooks */
     int  (*lock_set_remote)(void *user_ctx, uint8_t locked, uint8_t src);
+    int  (*lock_set_screen)(void *user_ctx, uint8_t locked, uint8_t src);
     int  (*lock_get_mask)(void *user_ctx, uint8_t *mask);
 
     /* Read-only and runtime-unlocked diagnostic hooks */

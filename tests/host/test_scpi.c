@@ -273,6 +273,7 @@ typedef struct {
     uint8_t            diag_unlocked;
     uint8_t            dbg_level;
     uint8_t            rem_locked;
+    uint8_t            scr_locked;
     uint8_t            aud_bench_active;
     int                diag_locked_calls;
     int32_t            diag_last_locked_cmd;
@@ -945,7 +946,8 @@ static int mock_dbg_get_level(void *ctx, uint8_t *level)
 static uint8_t mock_lock_mask(const mock_state_t *m)
 {
     uint8_t aud_cap = (m->aud_state != T3_AUD_STATE_IDLE) ? 1U : 0U;
-    return t3_lock_eval(m->rem_locked, m->i2c_running, aud_cap, m->aud_bench_active);
+    return (uint8_t)(t3_lock_eval(m->rem_locked, m->i2c_running, aud_cap, m->aud_bench_active) |
+                     (m->scr_locked ? T3_LOCK_LOCAL : 0U));
 }
 
 static int mock_lock_set_remote(void *ctx, uint8_t locked, uint8_t src)
@@ -958,6 +960,15 @@ static int mock_lock_set_remote(void *ctx, uint8_t locked, uint8_t src)
         t3_evlog_push(&m->evlog, t3_time_uptime_ms(&m->time_st, m->now_raw_ms), 0,
                       T3_EVSEV_NOTICE, T3_EVSRC_SYS, "REM_LOCK", (int32_t)want, (int32_t)src);
     }
+    return 0;
+}
+
+static int mock_lock_set_screen(void *ctx, uint8_t locked, uint8_t src)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    assert(src == T3_LOCK_SRC_SCPI);
+    if (locked && !m->scr_locked && mock_lock_mask(m)) return -221;
+    m->scr_locked = locked;
     return 0;
 }
 
@@ -1631,6 +1642,7 @@ static const t3_meas_ops_t s_mock_ops = {
     .dbg_set_level      = mock_dbg_set_level,
     .dbg_get_level      = mock_dbg_get_level,
     .lock_set_remote    = mock_lock_set_remote,
+    .lock_set_screen    = mock_lock_set_screen,
     .lock_get_mask      = mock_lock_get_mask,
     .diag_touch_tap     = mock_diag_tap,
     .diag_touch_swipe   = mock_diag_swipe,
@@ -6415,6 +6427,21 @@ int main(int argc, char **argv)
             assert(t3_lock_ui_on_hold_3s(T3_LOCK_I2C_STRESS, &rem_flag, &adv, &op, 26000U) == 1);
             assert(adv.active == 1U && strcmp(adv.text, T3_LOCK_ADV_TEXT_BUSY_3S) == 0);
 
+            /* Screen lock set on the meter: own reason and hint, never cleared by a touch hold */
+            assert(t3_lock_format_reason(m_all | T3_LOCK_LOCAL, rbuf, sizeof(rbuf)) == 0 &&
+                   strcmp(rbuf, "REMOTE,I2C_STRESS,AUD_CAP,AUD_BENCH,LOCAL") == 0);
+            t3_adv_clear(&adv);
+            t3_lock_ui_init(&lu);
+            assert(t3_lock_ui_on_blocked(&lu, T3_LOCK_LOCAL, &adv, &op, 30000U) == 0 && !adv.active);
+            assert(t3_lock_ui_on_blocked(&lu, T3_LOCK_LOCAL | T3_LOCK_REMOTE, &adv, &op, 30000U) == 1);
+            assert(strcmp(adv.text, T3_LOCK_ADV_TEXT_REMOTE) == 0);
+            t3_adv_clear(&adv);
+            assert(t3_lock_ui_on_hold_3s(T3_LOCK_LOCAL, &rem_flag, &adv, &op, 34000U) == 1);
+            assert(strcmp(adv.text, T3_LOCK_ADV_TEXT_LOCAL) == 0);
+            rem_flag = 1U;
+            assert(t3_lock_ui_on_hold_3s(T3_LOCK_LOCAL | T3_LOCK_REMOTE, &rem_flag, &adv, &op, 38000U) == 2);
+            assert(rem_flag == 0U);
+
             /* 47c. top_sig bit 16 triggers top-bar repaint on cached static pages without body redraw */
             t3_ui_cache_t cache;
             t3_ui_cache_invalidate(&cache);
@@ -6438,6 +6465,24 @@ int main(int argc, char **argv)
             /* Invalid token -> -224 */
             send_and_expect(&ch, &cap, "SYST:LOCK MAYBE\n", "");
             send_and_expect(&ch, &cap, "SYST:ERR?\n", "-224,\"Illegal parameter value\"\n");
+            /* Screen lock: separate from REMOTE, refused while another lock is active, always clears */
+            send_and_expect(&ch, &cap, "SYST:LOCK:SCR?\n", "0\n");
+            send_and_expect(&ch, &cap, "SYST:LOCK:SCR ON\n", "");
+            send_and_expect(&ch, &cap, "SYST:LOCK:SCR?\n", "1\n");
+            send_and_expect(&ch, &cap, "SYST:LOCK:REAS?\n", "LOCAL\n");
+            send_and_expect(&ch, &cap, "SYST:LOCK OFF\n", "");
+            send_and_expect(&ch, &cap, "SYST:LOCK?\n", "1\n");
+            send_and_expect(&ch, &cap, "SYST:LOCK ON\n", "");
+            send_and_expect(&ch, &cap, "SYSTem:LOCK:SCReen 0\n", "");
+            send_and_expect(&ch, &cap, "SYST:LOCK:REAS?\n", "REMOTE\n");
+            send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+            send_and_expect(&ch, &cap, "SYST:LOCK:SCR 1\n", "");
+            send_and_expect(&ch, &cap, "SYST:ERR?\n", "-221,\"Settings conflict\"\n");
+            send_and_expect(&ch, &cap, "SYST:LOCK:SCR MAYBE\n", "");
+            send_and_expect(&ch, &cap, "SYST:ERR?\n", "-224,\"Illegal parameter value\"\n");
+            send_and_expect(&ch, &cap, "SYST:LOCK OFF\n", "");
+            send_and_expect(&ch, &cap, "SYST:LOCK:SCR?\n", "0\n");
+            send_and_expect(&ch, &cap, "SYST:LOG:CLE\n", "");
             /* Explicit REMOTE lock ON -> 1, REMOTE, DIAG:UI:STAT? LOCK=1, REM_LOCK(1,0) logged */
             send_and_expect(&ch, &cap, "SYST:LOCK ON\n", "");
             send_and_expect(&ch, &cap, "SYST:LOCK?\n", "1\n");

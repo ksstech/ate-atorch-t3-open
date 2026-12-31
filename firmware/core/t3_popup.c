@@ -312,6 +312,7 @@ int t3_lock_format_reason(uint8_t mask, char *buf, size_t cap)
     if ((mask & T3_LOCK_I2C_STRESS) && lock_append_tok(buf, cap, &pos, "I2C_STRESS") != 0) return -200;
     if ((mask & T3_LOCK_AUD_CAP) && lock_append_tok(buf, cap, &pos, "AUD_CAP") != 0) return -200;
     if ((mask & T3_LOCK_AUD_BENCH) && lock_append_tok(buf, cap, &pos, "AUD_BENCH") != 0) return -200;
+    if ((mask & T3_LOCK_LOCAL) && lock_append_tok(buf, cap, &pos, "LOCAL") != 0) return -200;
     if (pos == 0U) {
         return (lock_append_tok(buf, cap, &pos, "NONE") == 0) ? 0 : -200;
     }
@@ -329,6 +330,7 @@ int t3_lock_ui_on_blocked(t3_lock_ui_t *lu, uint8_t lock_mask,
                           uint32_t now_ms)
 {
     if (!lu || !adv || lock_mask == T3_LOCK_NONE) return 0;
+    if ((lock_mask & T3_LOCK_LOCAL) && !(lock_mask & T3_LOCK_REMOTE)) return 0;
     if (op_pop && op_pop->active) return 0;
     if (lu->has_blocked_adv &&
         (uint32_t)(now_ms - lu->last_blocked_adv_ms) < T3_LOCK_ADV_COOLDOWN_MS) {
@@ -356,7 +358,9 @@ int t3_lock_ui_on_hold_3s(uint8_t lock_mask, uint8_t *io_remote_locked,
         (void)t3_adv_show(adv, op_pop, T3_LOCK_ADV_TEXT_CLEARED, T3_LOCK_ADV_AUTO_MS, 0U, now_ms);
         return 2;
     }
-    (void)t3_adv_show(adv, op_pop, T3_LOCK_ADV_TEXT_BUSY_3S, T3_LOCK_ADV_AUTO_MS, 1U, now_ms);
+    (void)t3_adv_show(adv, op_pop,
+                      (lock_mask & T3_LOCK_LOCAL) ? T3_LOCK_ADV_TEXT_LOCAL : T3_LOCK_ADV_TEXT_BUSY_3S,
+                      T3_LOCK_ADV_AUTO_MS, 1U, now_ms);
     return 1;
 }
 

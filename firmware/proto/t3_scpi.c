@@ -747,6 +747,26 @@ static int fn_syst_lock_state_q(scpi_t *x, const scpi_val_t *v, int n)
     return 0;
 }
 
+static int fn_syst_lock_scr(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)x; (void)n;
+    uint8_t en = 0U;
+    int err = parse_on_off(v[0].s, &en);
+    if (err != 0) return err;
+    if (!SCPI_OP(lock_set_screen)) return -200;
+    return scpi_norm_rc(s_ops->lock_set_screen(s_ops_ctx, en, (uint8_t)T3_LOCK_SRC_SCPI));
+}
+
+static int fn_syst_lock_scr_q(scpi_t *x, const scpi_val_t *v, int n)
+{
+    (void)v; (void)n;
+    if (!SCPI_OP(lock_get_mask)) return -200;
+    uint8_t mask = 0U;
+    if (s_ops->lock_get_mask(s_ops_ctx, &mask) != 0) return -200;
+    vScpiReply(x, "%u", (unsigned)((mask & T3_LOCK_LOCAL) ? 1U : 0U));
+    return 0;
+}
+
 static int fn_syst_lock_reason_q(scpi_t *x, const scpi_val_t *v, int n)
 {
     (void)v; (void)n;
@@ -2456,7 +2476,8 @@ static const scpi_cmd_t s_t3_cmds[] = {
     { "SYSTem:DIAGnostic:STACk",       0, NULL, 0, NULL,            NULL, 0, fn_syst_diag_stack_q, "per-task BR35 MMU-safe stack HWM: used/free/size/sat (bytes)" },
     { "SYSTem:DEBug:LEVel",            0, pMicStr,    1, fn_syst_dbg_level,  NULL, 0, fn_syst_dbg_level_q,  "serial debug log level 0..3|OFF|ERR|INFO|VERB (resets to 0 on *RST)" },
     { "SYSTem:LOCK[:STATe]",           0, pOnOff,     1, fn_syst_lock_state, NULL, 0, fn_syst_lock_state_q, "local touch lockout ON|OFF|1|0 (? returns effective lock incl. busy ops)" },
-    { "SYSTem:LOCK:REASon",            0, NULL,       0, NULL,               NULL, 0, fn_syst_lock_reason_q,"NONE or active lock reasons: REMOTE,I2C_STRESS,AUD_CAP,AUD_BENCH" },
+    { "SYSTem:LOCK:SCReen",            0, pOnOff,     1, fn_syst_lock_scr,   NULL, 0, fn_syst_lock_scr_q,   "screen lock ON|OFF|1|0, the same one as holding the left button" },
+    { "SYSTem:LOCK:REASon",            0, NULL,       0, NULL,               NULL, 0, fn_syst_lock_reason_q,"NONE or active lock reasons: REMOTE,I2C_STRESS,AUD_CAP,AUD_BENCH,LOCAL" },
     { "SYSTem:LOG:COUNt",              0, NULL, 0, NULL,            NULL, 0, fn_syst_log_count_q,  "buffered event count and total dropped count" },
     { "SYSTem:LOG:POP",                0, NULL, 0, NULL,            NULL, 0, fn_syst_log_pop_q,    "pop oldest event log line or EMPTY" },
     { "SYSTem:LOG:CLEar",              0, NULL, 0, fn_syst_log_clear, NULL, 0, NULL,               "clear buffered event log and drop counters" },

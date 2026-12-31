@@ -105,12 +105,15 @@ int  t3_sampler_adv_show(const char *text, uint32_t dur_ms, uint8_t accent);
 int  t3_sampler_adv_get_ui(t3_adv_state_t *out, uint32_t *out_seq);
 int  t3_sampler_adv_dismiss(void);
 
-/* P4 / D12 top-bar red dot & local touch/button lockout API */
+/* P4 / D12 top-bar red padlock & local touch/button lockout API */
 uint8_t t3_sampler_get_lock_mask(void);
 int     t3_sampler_set_remote_lock(uint8_t locked, uint8_t src);
 void    t3_sampler_on_ble_disconnect(void);
 void    t3_sampler_lock_on_blocked_input(void);
 int     t3_sampler_lock_on_hold_3s(void);
+/* Screen lock set on the meter. Returns 1 = now locked, 2 = now unlocked, 0 = refused (other lock active). */
+int     t3_sampler_toggle_local_lock(void);
+int     t3_sampler_set_local_lock(uint8_t locked, uint8_t src); /* -221 while another lock is active */
 
 /* P3 thread-safe event log producers (spinlock-protected; never called from ISR)
  * and single-consumer helpers for t3_ble_scpi ("t3_scpi" task). */

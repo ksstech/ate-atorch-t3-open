@@ -395,6 +395,12 @@ static uint8_t   s_zdlg_was_active = 0U;
 static uint8_t   s_tp_in_zdlg      = 0U; /* current touch began while the dialog was open */
 static uint8_t   s_tp_zero_hold    = 0U; /* current touch started a hold on the ZERO button */
 static uint16_t  s_zdlg_fill       = 0U; /* progress on screen, px */
+static uint32_t  s_lock_hold_ms    = 0U; /* how long the screen lock key is held, 0 = it is not */
+static uint8_t   s_lock_was_vis    = 0U;
+static uint16_t  s_lock_fill       = 0U; /* progress on screen, px */
+static uint8_t   s_lock_blinking   = 0U; /* a blocked tap or press makes the padlock blink */
+static uint32_t  s_lock_blink_ms   = 0U;
+static uint8_t   s_lock_flash      = 0U; /* padlock shown inverted right now */
 
 /* Gated DIAGS synthetic event queue */
 typedef enum {
@@ -723,6 +729,36 @@ static void draw_current_arrow_4way(int cx, int cy, int strip_h, int dir_deg, u1
     }
 }
 
+#define LOCK_ICO_X       127
+#define LOCK_ICO_Y       1
+#define LOCK_ICO_W       17
+#define LOCK_ICO_H       19
+#define LOCK_BLINK_MS    150U
+#define LOCK_BLINK_STEPS 6U    /* inverted, normal, ... */
+
+/* Padlock in the top bar, inverted (white on a red box) while it blinks. ox = left edge of the strip. */
+static void draw_lock_icon(int ox, int strip_w, int sh)
+{
+    if (t3_sampler_get_lock_mask() == T3_LOCK_NONE) return;
+    const int x = LOCK_ICO_X - ox + 3;
+    const u16 bg  = s_lock_flash ? rgb565(220, 0, 0) : rgb565(12, 24, 42);
+    const u16 col = s_lock_flash ? rgb565(255, 255, 255) : rgb565(255, 0, 0);
+    if (s_lock_flash) strip_fill_rect_w(LOCK_ICO_X - ox, LOCK_ICO_Y, LOCK_ICO_W, LOCK_ICO_H, strip_w, sh, bg);
+    strip_fill_rect_w(x + 3, 3, 5, 2, strip_w, sh, col);   /* shackle */
+    strip_fill_rect_w(x + 2, 4, 2, 5, strip_w, sh, col);
+    strip_fill_rect_w(x + 7, 4, 2, 5, strip_w, sh, col);
+    strip_fill_rect_w(x, 9, 11, 8, strip_w, sh, col);      /* body with keyhole */
+    strip_fill_rect_w(x + 5, 11, 1, 4, strip_w, sh, bg);
+}
+
+/* Blink step: repaints only the padlock */
+static void render_lock_icon(void)
+{
+    for (int i = 0; i < LOCK_ICO_W * (LOCK_ICO_Y + LOCK_ICO_H); i++) s_strip[i] = rgb565(12, 24, 42);
+    draw_lock_icon(LOCK_ICO_X, LOCK_ICO_W, LOCK_ICO_Y + LOCK_ICO_H);
+    flush_rect_packed(LOCK_ICO_X, 0, LOCK_ICO_W, LOCK_ICO_Y + LOCK_ICO_H);
+}
+
 static void draw_top_bar_col(const char *title, const char *badge,
                              u16 badge_fg, u16 badge_bg,
                              const t3_meas_snapshot_t *snap,
@@ -751,22 +787,8 @@ static void draw_top_bar_col(const char *title, const char *badge,
                              : rgb565(90, 108, 128));
     draw_current_arrow_4way(118, 10, H, dir_deg, arr_col);
 
-    /* P4 / D12: compact filled red lock dot (r=4 px, 1 px dark border) at (135, 10)
-     * when local touch lockout is active (5 px clear of arrow, 8 px clear of DG pill). */
-    if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
-        static const int8_t outer_dx[11] = { 2, 3, 4, 4, 5, 5, 5, 4, 4, 3, 2 };
-        static const int8_t inner_dx[9]  = { 2, 3, 3, 4, 4, 4, 3, 3, 2 };
-        u16 ring_col = rgb565(90, 0, 0);
-        u16 dot_col  = rgb565(255, 0, 0); /* 0xF800 bright red */
-        for (int dy = -5; dy <= 5; dy++) {
-            int dx = outer_dx[dy + 5];
-            strip_fill_rect(135 - dx, 10 + dy, dx * 2 + 1, 1, H, ring_col);
-        }
-        for (int dy = -4; dy <= 4; dy++) {
-            int dx = inner_dx[dy + 4];
-            strip_fill_rect(135 - dx, 10 + dy, dx * 2 + 1, 1, H, dot_col);
-        }
-    }
+    /* P4 / D12: red padlock while local touch lockout is active (clear of arrow and DG pill) */
+    draw_lock_icon(0, DISP_W, H);
 
     /* P2b / D10: compact amber DG pill when disruptive diagnostics are unlocked */
     if (t3_sampler_diag_is_unlocked()) {
@@ -2161,6 +2183,68 @@ static void render_zero_overlay(void)
 
         draw_zero_button(T3_ZDLG_CANCEL_X, PX, sy, PW, sh, "CANCEL", "LEFT KEY", rgb565(210, 226, 244), 0);
         draw_zero_confirm(PX, sy, PW, sh);
+        flush_rect_packed(PX, sy, PW, sh);
+    }
+}
+
+/* --- Screen lock hold panel: same place and size as the advisory that follows it --- */
+#define LOCK_PNL_X      12
+#define LOCK_PNL_Y      52
+#define LOCK_PNL_W      216
+#define LOCK_PNL_H      136
+#define LOCK_BAR_X      28
+#define LOCK_BAR_Y      112
+#define LOCK_BAR_W      184
+#define LOCK_BAR_H      20
+#define LOCK_SHOW_MS    500U /* released before this: a short press, which changes the page */
+
+static uint16_t lock_fill_px(void)
+{
+    uint32_t held = (s_lock_hold_ms < T3_LOCK_KEY_HOLD_MS) ? s_lock_hold_ms : T3_LOCK_KEY_HOLD_MS;
+    if (held < LOCK_SHOW_MS) return 0U;
+    return (uint16_t)((held - LOCK_SHOW_MS) * (LOCK_BAR_W - 4) / (T3_LOCK_KEY_HOLD_MS - LOCK_SHOW_MS));
+}
+
+static void draw_lock_bar(int ox, int sy, int strip_w, int sh)
+{
+    const int bx = LOCK_BAR_X - ox, by = LOCK_BAR_Y - sy;
+    if (by >= sh || by + LOCK_BAR_H <= 0) return;
+    strip_fill_rect_w(bx, by, LOCK_BAR_W, LOCK_BAR_H, strip_w, sh, rgb565(46, 232, 255));
+    strip_fill_rect_w(bx + 2, by + 2, LOCK_BAR_W - 4, LOCK_BAR_H - 4, strip_w, sh, rgb565(18, 28, 44));
+    strip_fill_rect_w(bx + 2, by + 2, s_lock_fill, LOCK_BAR_H - 4, strip_w, sh, rgb565(56, 240, 120));
+}
+
+/* Progress update: repaints only the bar */
+static void render_lock_bar(void)
+{
+    for (int dy = 0; dy < LOCK_BAR_H; dy += STRIP_H) {
+        int sh = (dy + STRIP_H <= LOCK_BAR_H) ? STRIP_H : (LOCK_BAR_H - dy);
+        draw_lock_bar(LOCK_BAR_X, LOCK_BAR_Y + dy, LOCK_BAR_W, sh);
+        flush_rect_packed(LOCK_BAR_X, LOCK_BAR_Y + dy, LOCK_BAR_W, sh);
+    }
+}
+
+static void render_lock_overlay(void)
+{
+    static const char HINT[] = "RELEASE TO CANCEL";
+    const char *title = (t3_sampler_get_lock_mask() & T3_LOCK_LOCAL) ? "HOLD TO UNLOCK" : "HOLD TO LOCK";
+    const int PX = LOCK_PNL_X, PY = LOCK_PNL_Y, PW = LOCK_PNL_W, PH = LOCK_PNL_H;
+    const u16 FRM = rgb565(46, 232, 255);
+
+    for (int sy = PY; sy < PY + PH; sy += STRIP_H) {
+        int sh = (sy + STRIP_H <= PY + PH) ? STRIP_H : (PY + PH - sy);
+        for (int i = 0; i < PW * sh; i++) s_strip[i] = rgb565(8, 16, 28);
+
+        strip_fill_rect_w(0, PY - sy, PW, 2, PW, sh, FRM);
+        strip_fill_rect_w(0, PY + PH - 2 - sy, PW, 2, PW, sh, FRM);
+        strip_fill_rect_w(0, 0, 2, sh, PW, sh, FRM);
+        strip_fill_rect_w(PW - 2, 0, 2, sh, PW, sh, FRM);
+
+        strip_draw_str_w((PW - (int)strlen(title) * 12 + 2) / 2, PY + 26 - sy, PW, sh, title,
+                         rgb565(235, 244, 255), 2);
+        strip_draw_str_med_w((PW - (int)(sizeof(HINT) - 1U) * 8) / 2, PY + 102 - sy, PW, sh, HINT,
+                             rgb565(130, 155, 180));
+        draw_lock_bar(PX, sy, PW, sh);
         flush_rect_packed(PX, sy, PW, sh);
     }
 }
@@ -3967,6 +4051,15 @@ static void handle_key_event(uint8_t key_mask, uint8_t real)
     }
 }
 
+#define KEY_RELEASE_MS 60U /* the left key counts as released once it reads open this long */
+
+static void on_blocked_input(void)
+{
+    s_lock_blinking = 1U;
+    s_lock_blink_ms = (uint32_t)jiffies_msec();
+    t3_sampler_lock_on_blocked_input();
+}
+
 static void poll_inputs(void)
 {
     /* 1. Hardware CST816D touch (D12 local lockout gated; DISPlay:TEXT ACK, C2 advisory dismiss,
@@ -4025,8 +4118,17 @@ static void poll_inputs(void)
             zero_dlg_touch(s_tp_start_x, s_tp_start_y, s_tp_last_x, s_tp_last_y, s_att_ui.tp_down_ms);
         } else if (!s_pop_was_active && !s_adv_was_active &&
                    t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
-            /* D12: block page-level tap/swipe while locked and show rate-limited C2 advisory */
-            t3_sampler_lock_on_blocked_input();
+            /* D12: block page-level tap/swipe while locked; blink the padlock */
+            on_blocked_input();
+        } else if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
+            /* Locked with a popup or advisory on screen: close it, but never reach the page, not
+             * even when it timed out since the last frame */
+            if (t3_sampler_popup_ack() || t3_sampler_adv_dismiss()) {
+                s_need_full_clear       = 1;
+                s_att_ui.reticle_drawn  = 0U;
+                s_att_ui.prev_tag_valid = 0U;
+                t3_ui_cache_invalidate(&s_ui_cache);
+            }
         } else {
             int16_t dx = s_tp_last_x - s_tp_start_x;
             int16_t dy = s_tp_last_y - s_tp_start_y;
@@ -4041,22 +4143,59 @@ static void poll_inputs(void)
     }
 
     /* 2. Physical keys (PB07 right, PA11 left): L+R UBOOT chord is never locked out;
-     * single L/R keys are blocked while D12 lockout is active. */
+     * single L/R keys are blocked while D12 lockout is active. Holding the left key alone for
+     * T3_LOCK_KEY_HOLD_MS sets or clears the screen lock, so its short press acts on release. */
     static u32 s_prev_keys = 0;
+    static uint8_t   s_lkey_armed = 0U; /* left key went down alone and has not toggled the lock yet */
+    static uint32_t  s_lkey_ms;
+    static uint8_t   s_lkey_short = 0U; /* releasing it soon changes the page */
+    static uint8_t   s_lkey_open = 0U;  /* contact reads open since s_lkey_open_ms */
+    static uint32_t  s_lkey_open_ms;
     u32 keys = t3_bsp_scan_keys();
+    /* A short dropout of the contact is not a release. L+R below still sees the real keys. */
+    if (keys == 0U && s_prev_keys == (1U << 1)) {
+        uint32_t now_ms = (uint32_t)jiffies_msec();
+        if (!s_lkey_open) {
+            s_lkey_open    = 1U;
+            s_lkey_open_ms = now_ms;
+        }
+        if ((uint32_t)(now_ms - s_lkey_open_ms) < KEY_RELEASE_MS) keys = (1U << 1);
+    } else {
+        s_lkey_open = 0U;
+    }
     u32 rising = keys & ~s_prev_keys;
     if (keys & s_prev_keys & (1U << 0)) {
         t3_zdlg_key_down(&s_zdlg, (uint32_t)jiffies_msec());
     }
     s_prev_keys = keys;
+    if (keys != (1U << 1)) {
+        uint8_t is_short = (s_lkey_short && keys == 0U &&
+                            (uint32_t)(s_lkey_open_ms - s_lkey_ms) < LOCK_SHOW_MS) ? 1U : 0U;
+        s_lkey_armed = s_lkey_short = 0U;
+        if (is_short && !s_zdlg.active && t3_sampler_get_lock_mask() == T3_LOCK_NONE) {
+            handle_key_event(1U, 1U);
+        }
+    } else if (rising) {
+        s_lkey_armed  = 1U;
+        s_lkey_ms     = (uint32_t)jiffies_msec();
+    } else if (s_lkey_armed && (uint32_t)((uint32_t)jiffies_msec() - s_lkey_ms) >= T3_LOCK_KEY_HOLD_MS) {
+        s_lkey_armed = 0U;
+        (void)t3_sampler_toggle_local_lock();
+        s_need_redraw = 1;
+    }
+    /* No progress while another lock is active: the hold would be refused */
+    uint8_t lk = t3_sampler_get_lock_mask();
+    s_lock_hold_ms = (s_lkey_armed && (lk == T3_LOCK_NONE || (lk & T3_LOCK_LOCAL)))
+                         ? (uint32_t)((uint32_t)jiffies_msec() - s_lkey_ms) : 0U;
     if (rising) {
         u8 both = ((keys & (1U << 0)) && (keys & (1U << 1))) ? 1U : 0U;
         if (both) {
             handle_key_event(3U, 1U);
         } else if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
-            t3_sampler_lock_on_blocked_input();
+            on_blocked_input();
         } else if (rising & (1U << 1)) {
-            handle_key_event(1U, 1U);
+            if (s_zdlg.active) handle_key_event(1U, 1U); /* CANCEL */
+            else s_lkey_short = 1U;
         } else if (rising & (1U << 0)) {
             handle_key_event(2U, 1U);
         }
@@ -4146,8 +4285,14 @@ static __attribute__((noinline)) void ui_task(void *priv)
         t3_adv_state_t adv;
         uint32_t adv_seq = 0U;
         t3_sampler_adv_get_ui(&adv, &adv_seq);
-        uint8_t adv_vis = (!pop.active && !zdlg_vis && adv.active) ? 1U : 0U;
-        if (s_adv_was_active && !adv_vis) {
+        uint8_t lock_vis = (!pop.active && !zdlg_vis && s_lock_hold_ms >= LOCK_SHOW_MS) ? 1U : 0U;
+        uint16_t lock_fill = lock_vis ? lock_fill_px() : 0U;
+        int lock_fill_changed = (lock_vis && lock_fill != s_lock_fill) ? 1 : 0;
+        int lock_changed      = (lock_vis && !s_lock_was_vis) ? 1 : 0;
+        s_lock_fill = lock_fill;
+        uint8_t adv_vis   = (!pop.active && !zdlg_vis && !lock_vis && adv.active) ? 1U : 0U;
+        uint8_t panel_vis = (adv_vis || lock_vis) ? 1U : 0U;
+        if ((s_adv_was_active || s_lock_was_vis) && !panel_vis) {
             s_need_full_clear       = 1;
             s_att_ui.reticle_drawn  = 0U;
             s_att_ui.prev_tag_valid = 0U;
@@ -4155,6 +4300,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
         }
         int adv_changed = (adv_vis && (!s_adv_was_active || adv_seq != s_adv_last_seq)) ? 1 : 0;
         s_adv_was_active = adv_vis;
+        s_lock_was_vis   = lock_vis;
         s_adv_last_seq   = adv_seq;
 
         if (s_ota_committing_ui) {
@@ -4256,16 +4402,25 @@ static __attribute__((noinline)) void ui_task(void *priv)
             s_att_ui.reticle_drawn = 0U;
         }
 
+        uint8_t flash = 0U;
+        if (s_lock_blinking) {
+            uint32_t step = (uint32_t)((uint32_t)jiffies_msec() - s_lock_blink_ms) / LOCK_BLINK_MS;
+            if (step >= LOCK_BLINK_STEPS || t3_sampler_get_lock_mask() == T3_LOCK_NONE) s_lock_blinking = 0U;
+            else flash = (step & 1U) ? 0U : 1U;
+        }
+        int lock_icon_changed = (flash != s_lock_flash);
+        s_lock_flash = flash;
+
         /* Redraw cadence:
          * - PAGE_ATT: fast dirty-strip 2D pip (>=10 Hz) / 7-strip 3D (~5.3 Hz), readouts ~5 Hz
          * - PAGE_SPEC: immediate whenever a new FFT frame arrives (~5.6 Hz measured @ 48 kHz/512)
          * - Other pages: ~5 Hz (every 8th tick) or immediately on tap/page/rotation change */
-        int do_draw = (s_need_full_clear || s_need_redraw || pop_changed || adv_changed || (tick % 8U) == 0U) ? 1 : 0;
+        int do_draw = (s_need_full_clear || s_need_redraw || pop_changed || adv_changed || lock_changed || (tick % 8U) == 0U) ? 1 : 0;
         int full_chrome = do_draw;
         int att_readouts = 0;
-        if (pop.active || adv_vis || zdlg_vis) {
-            /* Keep background calm and overlay crisp while popup/advisory/zero dialog is displayed */
-            do_draw = (s_need_full_clear || s_need_redraw || pop_changed || adv_changed) ? 1 : 0;
+        if (pop.active || panel_vis || zdlg_vis) {
+            /* Keep background calm and overlay crisp while popup/advisory/lock hold/zero dialog is displayed */
+            do_draw = (s_need_full_clear || s_need_redraw || pop_changed || adv_changed || lock_changed) ? 1 : 0;
             full_chrome = do_draw;
             att_readouts = do_draw;
         } else if (s_page == PAGE_ATT) {
@@ -4298,12 +4453,12 @@ static __attribute__((noinline)) void ui_task(void *priv)
                                 s_page == PAGE_HELP_TOPIC || s_page == PAGE_CFG_VIB ||
                                 s_page == PAGE_CFG_MIC || s_page == PAGE_CFG_AUD) ? 1 : 0;
             int safety_refresh = (tick != 0U && (tick % T3_UI_CACHE_SAFETY_TICKS) == 0U &&
-                                  is_cached_pg && !pop.active && !adv_vis && !zdlg_vis) ? 1 : 0;
+                                  is_cached_pg && !pop.active && !panel_vis && !zdlg_vis) ? 1 : 0;
             if (safety_refresh) {
                 s_need_full_clear = 1;
                 t3_ui_cache_invalidate(&s_ui_cache);
             }
-            int draw_bg = ((!pop.active && !adv_vis && !zdlg_vis) || s_need_full_clear) ? 1 : 0;
+            int draw_bg = ((!pop.active && !panel_vis && !zdlg_vis) || s_need_full_clear) ? 1 : 0;
             int home_chrome = (s_need_full_clear || s_need_redraw) ? 1 : 0;
             int static_chrome = (home_chrome || safety_refresh) ? 1 : 0;
             s_need_redraw = 0;
@@ -4351,6 +4506,9 @@ static __attribute__((noinline)) void ui_task(void *priv)
                 t3_ui_cache_invalidate(&s_ui_cache);
                 render_zero_overlay();
                 t3_zdlg_shown(&s_zdlg, (uint32_t)jiffies_msec());
+            } else if (lock_vis) {
+                t3_ui_cache_invalidate(&s_ui_cache);
+                render_lock_overlay();
             } else if (adv_vis) {
                 t3_ui_cache_invalidate(&s_ui_cache);
                 render_adv_overlay(&adv);
@@ -4378,6 +4536,12 @@ static __attribute__((noinline)) void ui_task(void *priv)
 
         if (zdlg_fill_changed && !do_draw) {
             render_zero_confirm();
+        }
+        if (lock_icon_changed && !pop.active) {
+            render_lock_icon();
+        }
+        if (lock_fill_changed && !do_draw) {
+            render_lock_bar();
         }
 
         tick++;

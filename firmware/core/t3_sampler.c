@@ -170,6 +170,7 @@ static uint16_t           s_popup_pending_vib_ms = 0U;
 static t3_adv_state_t     s_adv;   /* 108 B static RAM, 0 B heap (C2-isolated advisory) */
 static uint32_t           s_adv_seq = 0U;
 static t3_hid_adv_t       s_hid_adv; /* P4 D9: 12 B USB [HID] boot + attach advisory state */
+static volatile uint8_t   s_local_locked = 0U; /* screen lock set with the left key (volatile, clears on restart) */
 static volatile uint8_t   s_rem_locked = 0U; /* P4 D12: explicit remote lock (volatile, clears on *RST/BLE disc/3s hold) */
 static t3_lock_ui_t       s_lock_ui;         /* P4 D12: 8 B blocked-tap cooldown state */
 static volatile uint8_t   s_diag_unlocked = 0U; /* P2b / D10: boots locked, cleared on *RST */
@@ -2239,7 +2240,35 @@ uint8_t t3_sampler_get_lock_mask(void)
     uint8_t i2c_run = (s_i2c_stress.state == T3_I2C_STRESS_RUNNING) ? 1U : 0U;
     uint8_t aud_cap = t3_audio_cap_is_active() ? 1U : 0U;
     uint8_t aud_bn  = t3_ble_scpi_diag_aud_bench_is_active() ? 1U : 0U;
-    return t3_lock_eval(s_rem_locked ? 1U : 0U, i2c_run, aud_cap, aud_bn);
+    uint8_t mask = t3_lock_eval(s_rem_locked ? 1U : 0U, i2c_run, aud_cap, aud_bn);
+    return s_local_locked ? (uint8_t)(mask | T3_LOCK_LOCAL) : mask;
+}
+
+int t3_sampler_set_local_lock(uint8_t locked, uint8_t src)
+{
+    uint8_t want = locked ? 1U : 0U;
+    if (want == s_local_locked) return 0;
+    /* Always unlocks; locks only while no other lock is active */
+    if (want && t3_sampler_get_lock_mask() != T3_LOCK_NONE) return -221;
+    s_local_locked = want;
+    if (want) {
+        /* With the button the hold bar and the padlock say enough */
+        if (src == T3_LOCK_SRC_SCPI) (void)t3_sampler_adv_show(T3_LOCK_ADV_TEXT_LOCAL, T3_LOCK_ADV_AUTO_MS, 1U);
+    } else {
+        /* No notice: the padlock disappears. Take down the lock notice if it is still up. */
+        t3_adv_state_t adv;
+        (void)t3_sampler_adv_get_ui(&adv, NULL);
+        if (adv.active && strcmp(adv.text, T3_LOCK_ADV_TEXT_LOCAL) == 0) (void)t3_sampler_adv_dismiss();
+    }
+    t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "SCR_LOCK", (int32_t)want, (int32_t)src);
+    return 0;
+}
+
+int t3_sampler_toggle_local_lock(void)
+{
+    uint8_t want = s_local_locked ? 0U : 1U;
+    if (t3_sampler_set_local_lock(want, (uint8_t)T3_LOCK_SRC_KEY) != 0) return 0;
+    return want ? 1 : 2;
 }
 
 int t3_sampler_set_remote_lock(uint8_t locked, uint8_t src)
@@ -2300,6 +2329,12 @@ static int ops_lock_set_remote(void *ctx, uint8_t locked, uint8_t src)
 {
     (void)ctx;
     return t3_sampler_set_remote_lock(locked, src);
+}
+
+static int ops_lock_set_screen(void *ctx, uint8_t locked, uint8_t src)
+{
+    (void)ctx;
+    return t3_sampler_set_local_lock(locked, src);
 }
 
 static int ops_lock_get_mask(void *ctx, uint8_t *mask)
@@ -4520,6 +4555,7 @@ static const t3_meas_ops_t s_sampler_ops = {
     .dbg_set_level      = ops_dbg_set_level,
     .dbg_get_level      = ops_dbg_get_level,
     .lock_set_remote    = ops_lock_set_remote,
+    .lock_set_screen    = ops_lock_set_screen,
     .lock_get_mask      = ops_lock_get_mask,
     .diag_touch_tap     = ops_diag_tap,
     .diag_touch_swipe   = ops_diag_swipe,

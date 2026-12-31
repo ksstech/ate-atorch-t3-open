@@ -109,19 +109,22 @@ void t3_hid_adv_init(t3_hid_adv_t *h, uint32_t init_ms);
 int  t3_hid_adv_step(t3_hid_adv_t *h, t3_adv_state_t *adv, const t3_popup_state_t *op_pop,
                      uint8_t attached, uint32_t now_ms, uint8_t *out_is_live);
 
-/* --- P4 D12: Top-bar red lock dot & local touch/button lockout (pure C99, 0 B heap) --- */
+/* --- P4 D12: Top-bar red padlock & local touch/button lockout (pure C99, 0 B heap) --- */
 #define T3_LOCK_NONE             0U
 #define T3_LOCK_REMOTE           (1U << 0)
 #define T3_LOCK_I2C_STRESS       (1U << 1)
 #define T3_LOCK_AUD_CAP          (1U << 2)
 #define T3_LOCK_AUD_BENCH        (1U << 3)
+#define T3_LOCK_LOCAL            (1U << 4) /* screen lock set on the meter; not part of t3_lock_eval() */
 
 /* REM_LOCK audit event v2 source codes */
 #define T3_LOCK_SRC_SCPI         0U
 #define T3_LOCK_SRC_RST          1U
 #define T3_LOCK_SRC_LOCAL_3S     2U
 #define T3_LOCK_SRC_BLE_DISC     3U
+#define T3_LOCK_SRC_KEY          4U /* left button held (screen lock only) */
 
+#define T3_LOCK_KEY_HOLD_MS      2000U /* left key alone: sets or clears T3_LOCK_LOCAL */
 #define T3_LOCK_HOLD_MS          3000U /* >= 3.0 s continuous screen touch hold emergency unlock */
 #define T3_LOCK_ADV_AUTO_MS      2000U /* 2 s blocked-tap / unlock advisory */
 #define T3_LOCK_ADV_COOLDOWN_MS  5000U /* <= 1 blocked-tap advisory per 5 s */
@@ -129,6 +132,7 @@ int  t3_hid_adv_step(t3_hid_adv_t *h, t3_adv_state_t *adv, const t3_popup_state_
 #define T3_LOCK_ADV_TEXT_BUSY    "BUSY: REMOTE OP ACTIVE"
 #define T3_LOCK_ADV_TEXT_BUSY_3S "BUSY: REMOTE OP ACTIVE|STOP VIA SCPI OR *RST"
 #define T3_LOCK_ADV_TEXT_CLEARED "REMOTE LOCK CLEARED"
+#define T3_LOCK_ADV_TEXT_LOCAL   "SCREEN LOCKED|HOLD PAGE KEY 2S|TO UNLOCK"
 
 typedef struct {
     uint32_t last_blocked_adv_ms;
@@ -138,17 +142,19 @@ typedef struct {
 /* Compute active 4-bit lockout reason mask from explicit remote lock + automatic busy ops. */
 uint8_t t3_lock_eval(uint8_t remote_locked, uint8_t i2c_stress_active,
                      uint8_t aud_cap_active, uint8_t aud_bench_active);
-/* Format reason mask as "NONE" or comma-separated "REMOTE,I2C_STRESS,AUD_CAP,AUD_BENCH". */
+/* Format reason mask as "NONE" or comma-separated "REMOTE,I2C_STRESS,AUD_CAP,AUD_BENCH,LOCAL". */
 int     t3_lock_format_reason(uint8_t mask, char *buf, size_t cap);
 void    t3_lock_ui_init(t3_lock_ui_t *lu);
-/* Rate-limited (<= 1 per 5 s) C2-isolated advisory when local tap/swipe/key is blocked.
+/* Rate-limited (<= 1 per 5 s) C2-isolated advisory when local tap/swipe/key is blocked by a
+ * remote or busy lock. The screen lock shows none: the UI blinks its padlock.
  * Returns 1 if advisory was shown into *adv, else 0. */
 int     t3_lock_ui_on_blocked(t3_lock_ui_t *lu, uint8_t lock_mask,
                               t3_adv_state_t *adv, const t3_popup_state_t *op_pop,
                               uint32_t now_ms);
 /* Handle >= 3.0 s continuous touch hold while locked & no DISPlay:TEXT popup active.
  * Returns 2 if T3_LOCK_REMOTE was cleared (*io_remote_locked = 0) and confirmation shown,
- * 1 if only busy auto-lock is active and busy notice was shown, or 0 if ignored. */
+ * 1 if another lock is active and its notice was shown, or 0 if ignored. T3_LOCK_LOCAL is
+ * never cleared by touch. */
 int     t3_lock_ui_on_hold_3s(uint8_t lock_mask, uint8_t *io_remote_locked,
                               t3_adv_state_t *adv, const t3_popup_state_t *op_pop,
                               uint32_t now_ms);

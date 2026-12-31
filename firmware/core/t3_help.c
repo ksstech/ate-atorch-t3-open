@@ -35,7 +35,7 @@ static const char s_t3_help_html[] =
       "<p><code>SYST:INF:URL?</code> Source URL</p>"
       "<p><code>SYST:DATE &lt;y,m,d&gt;</code> <code>TIME &lt;h,m,s&gt;</code></p>"
       "<p><code>SYST:TIME:EPOCH &lt;s.mmm&gt;</code> <code>SYNC?</code></p>"
-      "<p><code>SYST:LOCK ON|OFF</code> <code>LOCK:REAS?</code></p>"
+      "<p><code>SYST:LOCK[:SCR] ON|OFF</code> <code>LOCK:REAS?</code></p>"
       "<p><code>SYST:LOG:COUN?|POP?|CLE</code></p>"
       "<p><code>SYST:DEB:LEV &lt;0..3&gt;</code> <code>DIAG ON|OFF</code></p>"
       "<p><code>SYST:DIAG:MEM?|MEM:PEAK?|STAC?</code></p>"
