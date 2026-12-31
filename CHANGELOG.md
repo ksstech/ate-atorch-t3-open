@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+---
+
+## [0.6.3] — 2026-12-31
+
 ### Added
 - **ATORCH T3P USB-PD 2.0/3.0/3.1 & QC 2.0/3.0 Hardware & Firmware Design Specification (`docs/hardware/t3p-pd-qc-design.md`, `docs/TODO.md`, `README.md`):**
   - Added engineering specification covering stock `3.0.3` evidence, `FUSB302B` (`0x22`) register/FIFO/E-Marker capabilities, relocated Bus-0 (`PA06/PA05`) barometer architecture, 6-layer P1 high-voltage safety interlocks, `MODEL=T3|T3P` memory budget, `240×240` 70+ accessible UI layout, `USB:PD:*`/`USB:QC:*` SCPI commands, `0x178000 → 0x138000` `VM` migration, and Gate 0 bench verification checklist.
@@ -58,6 +62,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Blinking Static Pages (`firmware/ui/t3_ui_minimal.c`; PR #10, thanks to Radek Sipka `@rsipka`):** `SETTINGS`, `MENU`, `GRAPHS`, `VIB/IMU`, `ABOUT`, `HELP` and the `CFG` pages (including `CFG_DISP`) went black for a moment about every `5 s`, because the periodic safety repaint cleared the whole screen first. It now draws over the page and repaints only the unpainted gaps around it using a stack-local heal context (`0 B` permanent `.bss`), so damaged pixels are still repaired without blinking.
 - **Pi BLE Gateway Retry Self-Disconnect (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`):** Cleared `disconnected` immediately after entering `async with client_cls(...) as client:` in `_ble_connect_once()` so a `disconnected_callback` fired during an internal Bleak `le-connection-abort-by-local` retry does not immediately drop the newly established link.
 - **Current Direction Status (`SENSe:CURRent:REVerse:BOARD?`, `firmware/core/t3_meas.h`, `firmware/core/t3_sampler.c`; PR #6, thanks to Radek Sipka `@rsipka`):** `MEASure:CURRent?` and `FETCh?` could return signed current for one more sample after switching to `AUTO` on a board that is still being detected, and `PENDING` ended before the last detection attempt was finished. The status now changes together with the mode, the loaded calibration, and the detected board.
+
+### Verification
+- **Host tests:** `1,800/1,800` C99 plain & ASan/UBSan (`-Wall -Wextra -Werror`, GCC 13.3.0 & Apple Clang), `test-ui` (`ui_render`, 7 themes, `0` missing glyphs, steady/flashing padlock contrast & static-page gap self-heal), `25/25` `test_gateway.py`, `13/13` `test_uboot_scripts.py`, `6/6` `test_web_console.py`, `5/5` `test_ota.py`, `1/1` `test_cal_race.py`.
+- **Live `T3-Orange` verification:** Two-stage wireless BLE OTA (`STAGE=5, RC=0, HEAP_FLOOR = 9,472 B >= 8,192 B` commit reserve, automatic boot `/ota/stage.bin` cleanup `FREE_B = 688,128 B`, `-221` staged protection, `53.2 s` non-blocking background `SYST:OTA:VERify?` on `PAGE_HOME`), `500 Hz` 6-window graph sweep (`LMAX = 3..6 ms`), `UI` stack `2,744 / 4,096 B` (`33.0%` free, `sat = 0`), `t3_ui_autotest.py --no-camera` `22/22` PASS, and 14 `1920×1080` microscope comparisons across `BLACK` and `CLASSIC` themes.
 
 ---
 

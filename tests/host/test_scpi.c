@@ -5700,7 +5700,7 @@ int main(int argc, char **argv)
          * isolation, and top_sig DG pill repaint-cache trigger */
         {
             /* 40a: Single version string & boot defaults */
-            assert(strcmp(T3_FW_VERSION, "0.6.2-scpi") == 0);
+            assert(strcmp(T3_FW_VERSION, "0.6.3-scpi") == 0);
             send_and_expect(&ch, &cap, "*RST\n", "");
             send_and_expect(&ch, &cap, "SYST:DIAG?\n", "0\n");
             send_and_expect(&ch, &cap, "SYST:DIAG:STAT?\n", "0\n");
@@ -8366,7 +8366,7 @@ int main(int argc, char **argv)
         cap_clear(&dcap);
         t3_scpi_chan_init(&dch, 0, cap_write, &dcap);
 
-        send_and_expect(&dch, &dcap, "SYST:INF:BUILD?\n", "0.6.2-scpi+dev\n");
+        send_and_expect(&dch, &dcap, "SYST:INF:BUILD?\n", "0.6.3-scpi+dev\n");
         send_and_expect(&dch, &dcap, "DIAG:OTA:LAST?\n", "MAGIC=0x4F54,STAGE=5,RC=0,DETAIL=0x01856015,BOOTS=3\n");
         send_and_expect(&dch, &dcap, "DIAG:CRAS?\n", "VALID=1,BOOTS=2,STAGE=0x00000000,FLAGS=0x0000,EXCPT_LEN=9,LOG_LEN=12,\"WDT reset\"\n");
 
