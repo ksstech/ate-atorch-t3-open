@@ -85,6 +85,7 @@ test-py:
 	$(PYTHON) -I test_uboot_scripts.py
 	$(PYTHON) -I test_ota.py
 	$(PYTHON) -I test_cal_race.py
+	$(PYTHON) -I test_web_console.py
 
 $(OUT_DIR)/ui_render: ui_render.c ../../firmware/ui/t3_ui_minimal.c $(UI_SRCS) $(SHIP_INC)/scpi.h | $(OUT_DIR)
 	$(CC) -Iui_stub -I../../vendor/open-atorch-t3/include $(CPPFLAGS) $(CFLAGS) -std=gnu99 -Wno-format-truncation \

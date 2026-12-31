@@ -199,14 +199,12 @@ typedef struct {
     uint8_t warned;
 } t3_board_guard_t;
 
-/* Call at 2 Hz. Retries come first, then one warning each time AUTO is in use on an unknown board. */
+/* Call at 2 Hz. After a RETRY probe, count it in g->tries together with its result, so that the
+ * direction stays PENDING until the last probe is done. Retries come first, then one warning each time AUTO is in use on an unknown board. */
 static inline t3_board_act_t t3_board_guard_step(t3_board_guard_t *g, uint8_t board, uint8_t mode)
 {
     if (board != T3_BOARD_UNKNOWN) return T3_BOARD_ACT_NONE;
-    if (g->tries < T3_BOARD_RETRY_MAX) {
-        g->tries++;
-        return T3_BOARD_ACT_RETRY;
-    }
+    if (g->tries < T3_BOARD_RETRY_MAX) return T3_BOARD_ACT_RETRY;
     if (mode != T3_I_REV_AUTO) {
         g->warned = 0U;
         return T3_BOARD_ACT_NONE;
@@ -1251,6 +1249,8 @@ typedef struct {
 
     /* P2 component memory diagnostics */
     int  (*diag_get_mem)(void *user_ctx, char *buf, size_t cap);
+    int  (*diag_get_mem_peak)(void *user_ctx, char *buf, size_t cap);
+    int  (*diag_get_stack)(void *user_ctx, char *buf, size_t cap);
 
     /* P3 forced overflow test hook */
     int  (*diag_log_burst)(void *user_ctx, uint32_t count);

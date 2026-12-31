@@ -302,6 +302,8 @@ typedef struct {
     int                i2c_abort_calls;
     int                i2c_reset_calls;
     int8_t             i2c_last_reset_bus;
+    t3_mem_peak_t      mem_peak;
+    t3_stack_stat_t    stack_stats[T3_TASK_COUNT];
 } mock_state_t;
 
 typedef struct {
@@ -1158,6 +1160,21 @@ static int mock_diag_get_mem(void *ctx, char *buf, size_t cap)
     return (t3_mem_format_diag(&mc, buf, cap) >= 0) ? 0 : -200;
 }
 
+static int g_test_mem_probe_hits = 0;
+static void test_mem_probe_cb(void) { g_test_mem_probe_hits++; }
+
+static int mock_diag_get_mem_peak(void *ctx, char *buf, size_t cap)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return (t3_mem_format_peak(&m->mem_peak, buf, cap) >= 0) ? 0 : -200;
+}
+
+static int mock_diag_get_stack(void *ctx, char *buf, size_t cap)
+{
+    mock_state_t *m = (mock_state_t *)ctx;
+    return (t3_stack_format_all(m->stack_stats, buf, cap) >= 0) ? 0 : -200;
+}
+
 static int mock_diag_log_burst(void *ctx, uint32_t count)
 {
     mock_state_t *m = (mock_state_t *)ctx;
@@ -1641,6 +1658,8 @@ static const t3_meas_ops_t s_mock_ops = {
     .diag_i2c_get_stats   = mock_diag_i2c_get_stats,
     .diag_i2c_reset_stats = mock_diag_i2c_reset_stats,
     .diag_get_mem         = mock_diag_get_mem,
+    .diag_get_mem_peak    = mock_diag_get_mem_peak,
+    .diag_get_stack       = mock_diag_get_stack,
     .diag_log_burst       = mock_diag_log_burst,
     .diag_vib_hold        = mock_diag_vib_hold,
     .diag_vib_motor       = mock_diag_vib_motor,
@@ -3059,6 +3078,129 @@ int main(int argc, char **argv)
         assert(t3_scpi_static_ram_bytes() > 0U);
         send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
         g_pass++;
+
+        /* 18b. Peak heap probe hook, t3_mem_format_peak, SYST:DIAG:MEM:PEAK? & *RST/ACC:RES invariance */
+        {
+            g_test_mem_probe_hits = 0;
+            t3_mem_probe_register(NULL);
+            t3_mem_probe(); /* NULL hook is a no-op */
+            assert(g_test_mem_probe_hits == 0);
+            t3_mem_probe_register(test_mem_probe_cb);
+            t3_mem_probe();
+            t3_mem_probe();
+            assert(g_test_mem_probe_hits == 2);
+            t3_mem_probe_register(NULL);
+            t3_mem_probe();
+            assert(g_test_mem_probe_hits == 2);
+
+            /* Format SAME=1, SAME=0, zero/uninit port, small buffer, NULL */
+            t3_mem_peak_t pk;
+            memset(&pk, 0, sizeof(pk));
+            pk.free_b = 76000U; pk.floor_b = 34000U; pk.total_b = 118336U;
+            pk.port_free_b = 76000U; pk.port_min_b = 32000U; pk.probes = 3U;
+            assert(t3_mem_format_peak(&pk, mbuf, sizeof(mbuf)) > 0);
+            assert(strcmp(mbuf, "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=3") == 0);
+
+            pk.port_free_b = 75900U;
+            assert(t3_mem_format_peak(&pk, mbuf, sizeof(mbuf)) > 0);
+            assert(strstr(mbuf, ",SAME=0,PROBES=3") != NULL);
+
+            pk.port_free_b = 0U; pk.port_min_b = 0U;
+            assert(t3_mem_format_peak(&pk, mbuf, sizeof(mbuf)) > 0);
+            assert(strstr(mbuf, ",PORT_FREE=0,PORT_MIN=0,PORT_PEAK=0,SAME=0,PROBES=3") != NULL);
+            assert(t3_mem_format_peak(&pk, mbuf, 16) == -1);
+            assert(t3_mem_format_peak(NULL, mbuf, sizeof(mbuf)) == -1);
+
+            /* SCPI SYST:DIAG:MEM:PEAK? (read-only, Release; floor unaffected by SENS:ACC:RES or *RST) */
+            mock.mem_peak.free_b      = 76000U;
+            mock.mem_peak.floor_b     = 34000U;
+            mock.mem_peak.total_b     = 118336U;
+            mock.mem_peak.port_free_b = 76000U;
+            mock.mem_peak.port_min_b  = 32000U;
+            mock.mem_peak.probes      = 4U;
+            send_and_expect(&ch, &cap, "SYST:DIAG:MEM:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "SYSTem:DIAGnostic:MEMory:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "SENS:ACC:RES\n", "");
+            send_and_expect(&ch, &cap, "SYST:DIAG:MEM:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "*RST\n", "");
+            send_and_expect(&ch, &cap, "SYST:DIAG:MEM:PEAK?\n",
+                            "FREE=76000,FLOOR=34000,PEAK_USED=84336,TOTAL=118336,PORT_FREE=76000,PORT_MIN=32000,PORT_PEAK=86336,SAME=1,PROBES=4\n");
+            send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+            g_pass += 5;
+        }
+
+        /* 18c. Pure-C99 stack HWM scanner (clean, partial, saturated, not painted) & SYST:DIAG:STACk? */
+        {
+            uint32_t fake_stk[64];
+            t3_stack_stat_t st;
+            uintptr_t fake_anchor = (uintptr_t)&fake_stk[64] + 32U;
+
+            /* 1) Clean (all painted words untouched) */
+            for (int i = 0; i < 64; i++) fake_stk[i] = T3_STACK_PAINT_PAT;
+            t3_stack_scan_buf(fake_stk, 64U, fake_anchor, 192U, &st);
+            assert(st.painted == 1U && st.saturated == 0U);
+            assert(st.free_b == 64U * 4U && st.used_b == 32U && st.size_b == 192U * 4U);
+
+            /* 2) Partial (words 40..63 overwritten -> 40 words = 160 B untouched) */
+            fake_stk[40] = 0x12345678UL;
+            fake_stk[63] = 0xCAFEBABEUL;
+            t3_stack_scan_buf(fake_stk, 64U, fake_anchor, 192U, &st);
+            assert(st.painted == 1U && st.saturated == 0U);
+            assert(st.free_b == 40U * 4U && st.used_b == (24U * 4U + 32U) && st.size_b == 192U * 4U);
+
+            /* 3) Saturated (lowest painted word [0] overwritten) */
+            fake_stk[0] = 0xDEADBEEFUL;
+            t3_stack_scan_buf(fake_stk, 64U, fake_anchor, 192U, &st);
+            assert(st.painted == 1U && st.saturated == 1U);
+            assert(st.free_b == 0U && st.used_b == (64U * 4U + 32U) && st.size_b == 192U * 4U);
+
+            /* 4) Not painted (NULL / 0 words) */
+            t3_stack_scan_buf(NULL, 0U, 0U, 512U, &st);
+            assert(st.painted == 0U && st.saturated == 0U);
+            assert(st.free_b == 0U && st.used_b == 0U && st.size_b == 512U * 4U);
+
+            /* 5) Monotonic HWM recording, CSW sync, saturation latch & slot export */
+            t3_stack_reset_slots();
+            t3_stack_set_os_ops(NULL);
+            t3_stack_task_register(T3_TASK_SAMPLER, (uintptr_t)0x00405000UL);
+            t3_stack_record_hwm(T3_TASK_SAMPLER, 1100U, 0U, 0U);
+            t3_stack_record_hwm(T3_TASK_SAMPLER,  900U, 0U, 1U); /* lower value must not regress HWM */
+            t3_stack_record_hwm(T3_TASK_AUDIO,   1990U, 0U, 0U); /* within 64 B of 2048 -> saturated */
+            t3_stack_record_hwm(T3_TASK_SCPI,    2400U, 1U, 1U); /* explicit paint saturation */
+            t3_stack_stat_t live[T3_TASK_COUNT];
+            t3_stack_scan_all(live);
+            assert(live[T3_TASK_SAMPLER].painted == 1U && live[T3_TASK_SAMPLER].used_b == 1100U);
+            assert(live[T3_TASK_SAMPLER].free_b == 4096U - 1100U && live[T3_TASK_SAMPLER].saturated == 0U);
+            assert(live[T3_TASK_AUDIO].used_b == 1990U && live[T3_TASK_AUDIO].saturated == 1U);
+            assert(live[T3_TASK_SCPI].used_b == 2400U && live[T3_TASK_SCPI].saturated == 1U);
+            assert(live[T3_TASK_UI].painted == 0U && live[T3_TASK_UI].used_b == 0U && live[T3_TASK_UI].free_b == 0U);
+            t3_stack_reset_slots();
+
+            /* Format + bounds check + 32-bit static RAM <= 64 B invariant (48 B on 32-bit, 96 B on 64-bit) */
+            t3_stack_stat_t all[T3_TASK_COUNT] = {
+                { 1200U, 2384U, 4096U, 1U, 0U },
+                {  800U,  736U, 2048U, 1U, 0U },
+                { 2200U, 3432U, 6144U, 1U, 0U },
+                { 3600U,    0U, 4096U, 1U, 1U },
+            };
+            assert(t3_stack_format_all(all, mbuf, sizeof(mbuf)) > 0);
+            assert(strcmp(mbuf, "SAMPLER=1200/2384/4096/0,AUDIO=800/736/2048/0,SCPI=2200/3432/6144/0,UI=3600/0/4096/1") == 0);
+            assert(t3_stack_format_all(all, mbuf, 16) == -1);
+            assert(t3_stack_format_all(NULL, mbuf, sizeof(mbuf)) == -1);
+            assert(t3_stack_static_ram_bytes() <= ((sizeof(uintptr_t) == 4U) ? 64U : 96U));
+
+            /* SCPI SYST:DIAG:STAC? & SYSTem:DIAGnostic:STACk? (read-only, Release) */
+            memcpy(mock.stack_stats, all, sizeof(all));
+            send_and_expect(&ch, &cap, "SYST:DIAG:STAC?\n",
+                            "SAMPLER=1200/2384/4096/0,AUDIO=800/736/2048/0,SCPI=2200/3432/6144/0,UI=3600/0/4096/1\n");
+            send_and_expect(&ch, &cap, "SYSTem:DIAGnostic:STACk?\n",
+                            "SAMPLER=1200/2384/4096/0,AUDIO=800/736/2048/0,SCPI=2200/3432/6144/0,UI=3600/0/4096/1\n");
+            send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
+            g_pass += 7;
+        }
     }
 
     /* 19. v0.4 P3 pure-C MPSC t3_evlog + property fuzzer + SYST:LOG:* SCPI */
@@ -4159,6 +4301,8 @@ int main(int argc, char **argv)
         assert(g.tries == 0U);
         for (unsigned i = 0; i < T3_BOARD_RETRY_MAX; i++) {
             assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_ON) == T3_BOARD_ACT_RETRY);
+            assert(g.tries == i); /* counted only once the probe is done */
+            g.tries++;
         }
         assert(t3_board_guard_step(&g, T3_BOARD_UNKNOWN, T3_I_REV_ON) == T3_BOARD_ACT_NONE);
         /* Keeps asking until shown, then stays quiet until AUTO is chosen again */
@@ -8062,6 +8206,124 @@ int main(int argc, char **argv)
         assert(s_osim.crash_clears == 1U);
         send_and_expect(&dch, &dcap, "DIAG:CRAS?\n", "VALID=0,BOOTS=1,STAGE=0x00000000,FLAGS=0x0000,EXCPT_LEN=0,LOG_LEN=0,\"none\"\n");
         g_pass += 4;
+    }
+
+    /* 48. Local ZERO CURRENT? dialog: opens and cancels on a press, confirms only by a 1 s hold */
+    {
+        const t3_zdlg_in_t OK = T3_ZDLG_IN_CONFIRM, NO = T3_ZDLG_IN_CANCEL, ELSE = T3_ZDLG_IN_OTHER;
+        const t3_zdlg_hold_t TCH = T3_ZDLG_HOLD_TOUCH, KEY = T3_ZDLG_HOLD_KEY;
+        const uint32_t bases[] = { 1000U, 0xFFFFFFFFU - 200U, 0xFFFFFFFFU - 800U, 0xFFFFFFFFU - 9000U,
+                                   0x7FFFFFFFU - 200U };
+        for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+            const uint32_t t = bases[i];
+            const uint32_t s = t + 50U; /* first drawn */
+            t3_zdlg_t d;
+            memset(&d, 0, sizeof(d));
+#define ZD_OPEN() do { t3_zdlg_cancel(&d); assert(t3_zdlg_open(&d, 0U, t) == 1); t3_zdlg_shown(&d, s); } while (0)
+
+            /* 48a. Nothing happens while closed; a blocked dialog does not open */
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t) == 0 && t3_zdlg_hold_step(&d, 1U, 0U, t + 9000U) == 0);
+            assert(t3_zdlg_open(&d, 1U, t) == 0 && d.active == 0U);
+
+            /* 48b. No hold before the dialog is drawn */
+            assert(t3_zdlg_open(&d, 0U, t) == 1 && t3_zdlg_open(&d, 0U, t + 1U) == 0);
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t + 10U) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, t + 5000U) == 0 && d.active == 1U);
+
+            /* 48c. Fires once, exactly at 1000 ms, for touch and key */
+            for (int k = 0; k < 2; k++) {
+                ZD_OPEN();
+                assert(t3_zdlg_hold_start(&d, k ? KEY : TCH, 0U, s + 300U) == 1);
+                assert(t3_zdlg_hold_start(&d, k ? TCH : KEY, 0U, s + 600U) == 0); /* one hold at a time */
+                assert(t3_zdlg_progress(&d, 94U, s + 300U) == 0U);
+                assert(t3_zdlg_progress(&d, 94U, s + 800U) == 47U);
+                assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1299U) == 0 && d.active == 1U);
+                assert(t3_zdlg_progress(&d, 94U, s + 1300U) == 94U);
+                assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1300U) == 1 && d.active == 0U);
+                assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1340U) == 0);
+                assert(t3_zdlg_progress(&d, 94U, s + 1340U) == 0U);
+            }
+
+            /* 48d. Early release resets and keeps the dialog; holds do not add up. A release seen
+             * only after 1 s (slow loop) does not zero either. */
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 100U) == 1);
+            assert(t3_zdlg_hold_step(&d, 0U, 0U, s + 1099U) == 0 && d.active == 1U && d.hold == 0U);
+            assert(t3_zdlg_progress(&d, 94U, s + 1099U) == 0U);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1100U) == 0 && d.active == 1U);
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 1200U) == 1);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 2199U) == 0);
+            assert(t3_zdlg_hold_step(&d, 0U, 0U, s + 2300U) == 0 && d.active == 1U);
+
+            /* 48e. The key press that opened the dialog never confirms, also when its contact
+             * bounces; after 100 ms up it counts as a new press */
+            ZD_OPEN();
+            for (uint32_t k = 0U; k <= 3000U; k += 30U) t3_zdlg_key_down(&d, s + k);
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 3060U) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 6000U) == 0 && d.active == 1U);
+            t3_zdlg_key_down(&d, s + 6000U);
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 6099U) == 0);
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 6100U) == 1);
+
+            /* 48f. Taps never confirm; CANCEL works at once, a tap elsewhere after the guard */
+            ZD_OPEN();
+            t3_zdlg_input(&d, OK, 0U, s + 1000U, s + 1000U);
+            assert(d.active == 1U && d.hold == 0U);
+            t3_zdlg_input(&d, NO, 0U, t - 500U, s + 1000U); /* finger down before the dialog */
+            t3_zdlg_input(&d, ELSE, 0U, s + 399U, s + 1000U);
+            assert(d.active == 1U);
+            t3_zdlg_input(&d, ELSE, 0U, s + 400U, s + 1000U);
+            assert(d.active == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 500U) == 1);
+            t3_zdlg_input(&d, NO, 0U, s + 600U, s + 600U);
+            assert(d.active == 0U && t3_zdlg_hold_step(&d, 1U, 0U, s + 1500U) == 0);
+
+            /* 48g. Popup, lockout, OTA commit, page change or L+R cancel, also mid-hold and at 1 s */
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 100U) == 1);
+            assert(t3_zdlg_tick(&d, 1U, s + 600U) == 1 && d.active == 0U && d.hold == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, s + 100U) == 1);
+            assert(t3_zdlg_hold_step(&d, 1U, 1U, s + 1100U) == 0 && d.active == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, KEY, 0U, s + 100U) == 1);
+            assert(t3_zdlg_cancel(&d) == 1 && t3_zdlg_cancel(&d) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, s + 1100U) == 0);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 1U, s + 100U) == 0 && d.active == 0U);
+
+            /* 48h. 10 s auto-cancel from the last interaction; it does not cut off a hold */
+            ZD_OPEN();
+            assert(t3_zdlg_tick(&d, 0U, t + T3_ZDLG_TIMEOUT_MS - 1U) == 0);
+            assert(t3_zdlg_tick(&d, 0U, t + T3_ZDLG_TIMEOUT_MS) == 1 && d.active == 0U);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t + 9900U) == 1);
+            assert(t3_zdlg_tick(&d, 0U, t + 10899U) == 0);
+            assert(t3_zdlg_hold_step(&d, 1U, 0U, t + 10900U) == 1);
+            ZD_OPEN();
+            assert(t3_zdlg_hold_start(&d, TCH, 0U, t + 9900U) == 1);
+            assert(t3_zdlg_hold_step(&d, 0U, 0U, t + 11000U) == 0);
+            assert(t3_zdlg_tick(&d, 0U, t + 20999U) == 0 && t3_zdlg_tick(&d, 0U, t + 21000U) == 1);
+#undef ZD_OPEN
+        }
+
+        /* 48i. Buttons lie inside the dialog and off the controls that open it */
+        int n_ok = 0, n_no = 0;
+        for (int16_t y = 0; y < 240; y++) {
+            for (int16_t x = 0; x < 240; x++) {
+                t3_zdlg_in_t h = t3_zdlg_hit(x, y);
+                if (h == ELSE) continue;
+                if (h == OK) n_ok++; else n_no++;
+                assert(x >= T3_ZDLG_X && x < T3_ZDLG_X + T3_ZDLG_W);
+                assert(y >= T3_ZDLG_Y && y < T3_ZDLG_Y + T3_ZDLG_H);
+                assert(!(y >= 214));                       /* HOME footer */
+                assert(!(x < 120 && y >= 86 && y < 118));  /* SETTINGS ZERO I card */
+            }
+        }
+        assert(n_ok == T3_ZDLG_BTN_W * T3_ZDLG_BTN_H && n_no == n_ok);
+        assert(t3_zdlg_hit(60, 150) == NO && t3_zdlg_hit(180, 150) == OK);
+        g_pass += 9;
     }
 
     printf("[test_scpi] PASS: %d assertions passed.\n", g_pass);

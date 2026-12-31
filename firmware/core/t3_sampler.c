@@ -33,9 +33,111 @@ extern char report_data_code_size[];
 extern unsigned long jiffies_usec(void);
 extern int jiffies_usec2offset(unsigned long begin, unsigned long end);
 
+#ifndef T3_HAVE_XPORT_HEAP
+#define T3_HAVE_XPORT_HEAP 1
+#endif
+#if T3_HAVE_XPORT_HEAP
+/* Defined in SDK cpu/br35/liba/system.a (no SDK header); FreeRTOS signature verified by link + SAME check. */
+extern size_t xPortGetFreeHeapSize(void);
+extern size_t xPortGetMinimumEverFreeHeapSize(void);
+#endif
+
 extern unsigned long jiffies_msec(void);
 static inline uint32_t t3_now_ms(void) { return (uint32_t)jiffies_msec(); }
 extern int t3_bsp_ina226_set_config(u16 cfg_reg);
+
+/* BR35 uCOS-II task_info bridge (verified in sdk.lst: task_info_add c06aab0,
+ * task_info_update_runtime 11424c, task_info_reset c06a9bc, simple_task_info_list_get). */
+extern void        *task_info_list_head_get(void);
+extern void         task_info_enter_critical(void);
+extern void         task_info_exit_critical(void);
+extern void        *task_get_current_handle(void);
+extern const char  *pcTaskName(void *tcb);
+extern uint32_t     uxTaskStack(void *tcb);
+extern uint32_t     uxTaskStackDepth(void *tcb);
+
+typedef struct t3_os_ti_node {
+    struct t3_os_ti_node *next;    /* +0x00 */
+    struct t3_os_ti_node *prev;    /* +0x04 */
+    void                 *tcb;     /* +0x08 */
+    uint32_t              runtime; /* +0x0c */
+    uint32_t              t_out;   /* +0x10 */
+    uint32_t              max_wd;  /* +0x14: never reset by task_info_reset() */
+    uint32_t              t_in;    /* +0x18 */
+    uint32_t              t_last;  /* +0x1c */
+} t3_os_ti_node_t;
+
+static const char *const k_t3_task_names[T3_TASK_COUNT] = {
+    "t3_sampler", "t3_audio", "t3_scpi", "t3_ui"
+};
+
+static const uint16_t k_t3_task_wds[T3_TASK_COUNT] = {
+    T3_STACK_SAMPLER_WDS, T3_STACK_AUDIO_WDS, T3_STACK_SCPI_WDS, T3_STACK_UI_WDS
+};
+
+static int br35_stack_bind_self(t3_task_id_t id, uint16_t size_words,
+                                uintptr_t *out_stk_top)
+{
+    (void)id;
+    void *cur = task_get_current_handle();
+    if (!cur) return -1;
+    uint32_t depth = uxTaskStackDepth(cur);
+    uint32_t lo    = uxTaskStack(cur);
+    if (depth != (uint32_t)size_words || lo == 0U) return -1;
+    if (out_stk_top) *out_stk_top = (uintptr_t)lo + (uintptr_t)depth * 4U;
+    return 0;
+}
+
+static void br35_stack_sync_all(void)
+{
+    t3_os_ti_node_t *head = (t3_os_ti_node_t *)task_info_list_head_get();
+    if (!head) return;
+    uint32_t snap_used[T3_TASK_COUNT] = { 0U, 0U, 0U, 0U };
+    uint8_t  snap_seen[T3_TASK_COUNT] = { 0U, 0U, 0U, 0U };
+
+    task_info_enter_critical();
+    for (t3_os_ti_node_t *p = head->next; p && p != head; p = p->next) {
+        if (!p->tcb) continue;
+        const char *nm = pcTaskName(p->tcb);
+        if (!nm) continue;
+        for (int i = 0; i < (int)T3_TASK_COUNT; i++) {
+            if (strcmp(nm, k_t3_task_names[i]) == 0) {
+                uint32_t depth = uxTaskStackDepth(p->tcb);
+                uint32_t mw    = p->max_wd;
+                if (depth == (uint32_t)k_t3_task_wds[i]) {
+                    /* Fallback for tasks that blocked before task_info_add() ran (e.g. idle t3_audio):
+                     * read current saved SP from TCB+0 (verified task_info_update_runtime 114282). */
+                    uint32_t cur_sp = *(const volatile uint32_t *)p->tcb;
+                    uint32_t lo     = uxTaskStack(p->tcb);
+                    if (lo != 0U && cur_sp >= lo) {
+                        uint32_t free_wd = (cur_sp - lo) >> 2;
+                        if (free_wd <= depth) {
+                            uint32_t cur_wd = depth - free_wd;
+                            if (cur_wd > mw) mw = cur_wd;
+                        }
+                    }
+                    if (mw <= depth) {
+                        snap_used[i] = mw * 4U;
+                        snap_seen[i] = 1U;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    task_info_exit_critical();
+
+    for (int i = 0; i < (int)T3_TASK_COUNT; i++) {
+        if (snap_seen[i]) {
+            t3_stack_record_hwm((t3_task_id_t)i, snap_used[i], 0U, 0U);
+        }
+    }
+}
+
+static const t3_stack_os_ops_t s_br35_stack_ops = {
+    .bind_self = br35_stack_bind_self,
+    .sync_all  = br35_stack_sync_all,
+};
 
 /* INA226 CONFIG (reg 0x00) helper:
  *   bits 11:9 = AVG (000=1, 001=4, 010=16, 011=64, 100=128)
@@ -51,6 +153,11 @@ static u16                s_usr_tmr_id = 0U;
 static t3_meas_snapshot_t s_snap;
 static spinlock_t         s_time_lock;
 static t3_time_state_t    s_time;
+static spinlock_t         s_mem_lock;
+static uint32_t           s_heap_boot_floor = 0U; /* boot-lifetime floor; never reset by *RST */
+static uint32_t           s_heap_probes     = 0U;
+static uint32_t           s_heap_port_free  = 0U;
+static uint32_t           s_heap_port_min   = 0U;
 static spinlock_t         s_evlog_lock;
 static t3_evlog_t         s_evlog;
 static volatile uint8_t   s_evlog_ready = 0;
@@ -106,6 +213,51 @@ static volatile uint16_t  s_req_vib_hold_ms = 0;
 
 static void evlog_lock_cb(void *ctx)   { (void)ctx; spin_lock(&s_evlog_lock); }
 static void evlog_unlock_cb(void *ctx) { (void)ctx; spin_unlock(&s_evlog_lock); }
+
+static inline void sampler_read_port_heap(uint32_t *out_free, uint32_t *out_min)
+{
+#if T3_HAVE_XPORT_HEAP
+    if (out_free) *out_free = (uint32_t)xPortGetFreeHeapSize();
+    if (out_min)  *out_min  = (uint32_t)xPortGetMinimumEverFreeHeapSize();
+#else
+    if (out_free) *out_free = 0U;
+    if (out_min)  *out_min  = 0U;
+#endif
+}
+
+static void sampler_mem_record(uint32_t cur_free, uint32_t port_free,
+                               uint32_t port_min, uint8_t is_probe)
+{
+    spin_lock(&s_mem_lock);
+    t3_mem_sample_update(cur_free, &s_heap_boot_floor);
+    s_heap_port_free = port_free;
+    s_heap_port_min  = port_min;
+    if (is_probe) {
+        s_heap_probes++;
+    }
+    spin_unlock(&s_mem_lock);
+}
+
+static void sampler_mem_probe_cb(void)
+{
+    uint32_t cur_free = (uint32_t)memory_get_size(P_MEMORY_UNUSED);
+    uint32_t pf = 0U, pm = 0U;
+    sampler_read_port_heap(&pf, &pm);
+    sampler_mem_record(cur_free, pf, pm, 1U);
+    /* Also latch the caller's live SP inside deep allocation paths (OTA verify/commit, audio) */
+    void *cur = task_get_current_handle();
+    if (cur) {
+        const char *nm = pcTaskName(cur);
+        if (nm) {
+            for (int i = 0; i < (int)T3_TASK_COUNT; i++) {
+                if (strcmp(nm, k_t3_task_names[i]) == 0) {
+                    t3_stack_mark_sp((t3_task_id_t)i);
+                    break;
+                }
+            }
+        }
+    }
+}
 
 static inline void time_now_locked(uint64_t *ts_ms, uint8_t *synced)
 {
@@ -197,7 +349,7 @@ static t3_ripple_cal_t   s_ripp_cal       = { 1.0f, 0.0f, 0.0f, 0.0f };
 static t3_trim_cal_t     s_trim_cal       = { 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, T3_I_REV_AUTO };
 static uint8_t           s_i_rev_auto     = 0U; /* default direction of s_board */
 static uint8_t           s_board          = T3_BOARD_UNKNOWN;
-static t3_board_guard_t  s_board_guard; /* sampler task only */
+static t3_board_guard_t  s_board_guard; /* written by the sampler task only */
 static t3_oem_cal_t      s_oem_cal        = { 1.0f, 1.0f, 0.0f, 0.0f };
 static uint8_t           s_oem_cal_valid  = 0U;
 static t3_nvcal_engine_t s_nvcal;
@@ -312,13 +464,22 @@ static void flip_current_locked(void)
     s_acc_i = -s_acc_i;
 }
 
-static void sampler_set_board(uint8_t board)
+/* Bring s_snap in line with a new mode or detection state. Call in the same s_snap_mutex section
+ * that changed it, with the effective direction from before the change. */
+static void direction_sync_locked(uint8_t old_rev)
+{
+    if (i_reverse_locked() != old_rev) flip_current_locked();
+    s_snap.i_dir = i_dir_locked();
+}
+
+static void sampler_set_board(uint8_t board, uint8_t is_retry)
 {
     os_mutex_pend(&s_snap_mutex, 0);
     uint8_t old_rev = i_reverse_locked();
+    if (is_retry) s_board_guard.tries++;
     s_board      = board;
     s_i_rev_auto = t3_meas_i_reverse_auto(board);
-    if (i_reverse_locked() != old_rev) flip_current_locked();
+    direction_sync_locked(old_rev);
     os_mutex_post(&s_snap_mutex);
 }
 
@@ -328,8 +489,8 @@ static void sampler_board_guard(uint32_t now_ms)
     t3_board_act_t act = t3_board_guard_step(&s_board_guard, s_board, t3_sampler_get_curr_rev_mode());
     if (act == T3_BOARD_ACT_RETRY) {
         uint8_t board = t3_bsp_detect_board();
+        sampler_set_board(board, 1U);
         if (board != T3_BOARD_UNKNOWN) {
-            sampler_set_board(board);
             t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "BOARD_LATE", (int32_t)board,
                                  (int32_t)s_board_guard.tries);
         }
@@ -366,7 +527,7 @@ static int sampler_nvcal_load_apply(void)
     s_ripp_cal     = lripp;
     uint8_t old_rev = i_reverse_locked();
     s_trim_cal     = ltrim;
-    if (i_reverse_locked() != old_rev) flip_current_locked();
+    direction_sync_locked(old_rev);
     s_cal_ram_mask = pst.valid ? pst.valid_mask : 0U;
     s_cal_imu_ts   = pst.valid ? pst.imu_epoch_s : 0U;
     s_cal_ripp_ts  = pst.valid ? pst.ripp_epoch_s : 0U;
@@ -703,7 +864,7 @@ static void sampler_update_pacing(uint16_t rate_hz, uint16_t *active_rate_hz, ui
     if (active_rate_hz) *active_rate_hz = rate_hz;
 }
 
-static void sampler_task(void *priv)
+static __attribute__((noinline)) void sampler_task(void *priv)
 {
     (void)priv;
 
@@ -729,7 +890,7 @@ static void sampler_task(void *priv)
 
     const t3_sensor_inventory_t *boot_inv = t3_bsp_get_inventory();
     sampler_set_board(boot_inv->bmp280_ok ? T3_BOARD_BMP280 :
-                      boot_inv->ens220_ok ? T3_BOARD_ENS220 : T3_BOARD_UNKNOWN);
+                      boot_inv->ens220_ok ? T3_BOARD_ENS220 : T3_BOARD_UNKNOWN, 0U);
 
     t3_nvcal_init(&s_nvcal, &s_bsp_nvcal_ops, NULL);
     (void)sampler_nvcal_load_apply();
@@ -738,6 +899,9 @@ static void sampler_task(void *priv)
 
     uint32_t init_heap_tot  = (uint32_t)memory_get_size(P_MEMORY_TOTAL);
     uint32_t init_heap_free = (uint32_t)memory_get_size(P_MEMORY_UNUSED);
+    uint32_t init_pf = 0U, init_pm = 0U;
+    sampler_read_port_heap(&init_pf, &init_pm);
+    sampler_mem_record(init_heap_free, init_pf, init_pm, 0U);
 
     os_mutex_pend(&s_snap_mutex, 0);
     s_snap.vbus_min_uv           = 0x7FFFFFFF;
@@ -867,6 +1031,9 @@ static void sampler_task(void *priv)
                 }
                 uint64_t up_ms = time_uptime_locked();
                 uint32_t cur_free = (uint32_t)memory_get_size(P_MEMORY_UNUSED);
+                uint32_t pf = 0U, pm = 0U;
+                sampler_read_port_heap(&pf, &pm);
+                sampler_mem_record(cur_free, pf, pm, 0U);
                 os_mutex_pend(&s_snap_mutex, 0);
                 if (mic_rc == 0 || !en) {
                     t3_mic_set_enabled(&s_mic, en, up_ms);
@@ -902,6 +1069,9 @@ static void sampler_task(void *priv)
                 t3_audio_invalidate_fft();
                 uint64_t up_ms = time_uptime_locked();
                 uint32_t cur_free = (uint32_t)memory_get_size(P_MEMORY_UNUSED);
+                uint32_t pf = 0U, pm = 0U;
+                sampler_read_port_heap(&pf, &pm);
+                sampler_mem_record(cur_free, pf, pm, 0U);
                 os_mutex_pend(&s_snap_mutex, 0);
                 if (src_rc == 0) {
                     (void)t3_mic_set_srate(&s_mic, req_sr, up_ms);
@@ -1083,7 +1253,6 @@ static void sampler_task(void *priv)
                 s_snap.timestamp_ms    = now_ms;
                 s_snap.session_time_ms = sess_ms;
                 s_snap.ina_valid       = 1;
-                s_snap.i_dir           = i_dir_locked();
                 s_snap.vbus_uv      = v_uv;
                 s_snap.ibus_ua      = i_ua;
                 s_snap.power_uw     = p_uw;
@@ -1396,7 +1565,10 @@ static void sampler_task(void *priv)
                 last_mem_ms = now_ms;
             }
             uint32_t hf = (uint32_t)memory_get_size(P_MEMORY_UNUSED);
+            uint32_t pf = 0U, pm = 0U;
+            sampler_read_port_heap(&pf, &pm);
             uint32_t ht = (uint32_t)memory_get_size(P_MEMORY_TOTAL);
+            sampler_mem_record(hf, pf, pm, 0U);
             os_mutex_pend(&s_snap_mutex, 0);
             s_snap.heap_total_b = ht;
             s_snap.heap_free_b  = hf;
@@ -1431,6 +1603,7 @@ static void sampler_task(void *priv)
 
         /* R1-12 / P3-B1: track worst-case loop duration in ms & us */
         int loop_du = jiffies_usec2offset(loop_start_us, jiffies_usec());
+        t3_stack_mark_sp(T3_TASK_SAMPLER);
         uint32_t loop_us = (loop_du > 0 && loop_du < 60000000) ? (uint32_t)loop_du : 0U;
         uint32_t loop_ms = (loop_us + 500U) / 1000U;
         if (loop_ms > s_snap.max_loop_ms && loop_ms < 60000U) {
@@ -1476,6 +1649,14 @@ static void sampler_task(void *priv)
     }
 }
 
+static void sampler_task_entry(void *priv)
+{
+    volatile uint32_t anchor = 0U;
+    t3_stack_task_register(T3_TASK_SAMPLER, (uintptr_t)&anchor);
+    __asm__ volatile("" ::: "memory");
+    sampler_task(priv);
+}
+
 static uint8_t help_diag_cb(void *ctx)   { (void)ctx; return t3_sampler_diag_is_unlocked(); }
 static void    help_lock_cb(void *ctx)   { os_mutex_pend((OS_MUTEX *)ctx, 0); }
 static void    help_unlock_cb(void *ctx) { os_mutex_post((OS_MUTEX *)ctx); }
@@ -1486,7 +1667,10 @@ int t3_sampler_start(void)
     memset(&s_hfast, 0, sizeof(s_hfast));
     memset(&s_hslow, 0, sizeof(s_hslow));
     spin_lock_init(&s_time_lock);
+    spin_lock_init(&s_mem_lock);
     spin_lock_init(&s_evlog_lock);
+    t3_mem_probe_register(sampler_mem_probe_cb);
+    t3_stack_set_os_ops(&s_br35_stack_ops);
     t3_time_init(&s_time, t3_now_ms());
     t3_evlog_init(&s_evlog, evlog_lock_cb, evlog_unlock_cb, NULL);
     t3_vib_init(&s_vib);
@@ -1507,7 +1691,7 @@ int t3_sampler_start(void)
     s_acl_ready = 1U;
     (void)t3_help_init(help_diag_cb, help_lock_cb, help_unlock_cb, &s_help_mutex);
     os_sem_create(&s_sampler_sem, 0);
-    return task_create(sampler_task, NULL, "t3_sampler");
+    return task_create(sampler_task_entry, NULL, "t3_sampler");
 }
 
 void t3_sampler_fs_boot_init(void)
@@ -2288,7 +2472,7 @@ static int ops_curr_rev_set(void *ctx, uint8_t mode)
     uint8_t old_rev = i_reverse_locked();
     s_trim_cal.i_rev_mode = mode;
     uint8_t rev = i_reverse_locked();
-    if (rev != old_rev) flip_current_locked();
+    direction_sync_locked(old_rev);
     s_cal_ram_mask      |= (uint8_t)T3_NVCAL_MASK_TRIM;
     s_cal_trim_ts        = now_ep;
     os_mutex_post(&s_snap_mutex);
@@ -3597,6 +3781,9 @@ static int ops_diag_get_mem(void *ctx, char *buf, size_t cap)
     mc.heap_total_b = (uint32_t)memory_get_size(P_MEMORY_TOTAL);
     mc.heap_used_b  = (uint32_t)memory_get_size(P_MEMORY_USED);
     mc.heap_free_b  = (uint32_t)memory_get_size(P_MEMORY_UNUSED);
+    uint32_t pf = 0U, pm = 0U;
+    sampler_read_port_heap(&pf, &pm);
+    sampler_mem_record(mc.heap_free_b, pf, pm, 0U);
 
     os_mutex_pend(&s_snap_mutex, 0);
     s_snap.heap_total_b = mc.heap_total_b;
@@ -3620,6 +3807,37 @@ static int ops_diag_get_mem(void *ctx, char *buf, size_t cap)
     mc.stacks_b  = 16384U;
 
     return (t3_mem_format_diag(&mc, buf, cap) >= 0) ? 0 : -200;
+}
+
+static int ops_diag_get_mem_peak(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    uint32_t hf = (uint32_t)memory_get_size(P_MEMORY_UNUSED);
+    uint32_t pf = 0U, pm = 0U;
+    sampler_read_port_heap(&pf, &pm);
+    uint32_t ht = (uint32_t)memory_get_size(P_MEMORY_TOTAL);
+    sampler_mem_record(hf, pf, pm, 0U);
+
+    t3_mem_peak_t pk;
+    memset(&pk, 0, sizeof(pk));
+    pk.free_b      = hf;
+    pk.total_b     = ht;
+    pk.port_free_b = pf;
+    pk.port_min_b  = pm;
+    spin_lock(&s_mem_lock);
+    pk.floor_b = s_heap_boot_floor;
+    pk.probes  = s_heap_probes;
+    spin_unlock(&s_mem_lock);
+
+    return (t3_mem_format_peak(&pk, buf, cap) >= 0) ? 0 : -200;
+}
+
+static int ops_diag_get_stack(void *ctx, char *buf, size_t cap)
+{
+    (void)ctx;
+    t3_stack_stat_t stats[T3_TASK_COUNT];
+    t3_stack_scan_all(stats);
+    return (t3_stack_format_all(stats, buf, cap) >= 0) ? 0 : -200;
 }
 
 static int ops_diag_log_burst(void *ctx, uint32_t count)
@@ -4048,6 +4266,12 @@ static int ota_bsp_res_prog(void *ctx, uint32_t abs_addr, const uint8_t *buf, ui
 static int ota_bsp_enter_commit(void *ctx, const t3_ota_commit_plan_t *plan)
 {
     (void)ctx;
+    t3_mem_probe();
+    spin_lock(&s_mem_lock);
+    uint32_t fl = s_heap_boot_floor;
+    uint32_t pm = s_heap_port_min;
+    spin_unlock(&s_mem_lock);
+    t3_bsp_ota_set_precommit_heap(fl, pm);
     return t3_bsp_ota_commit_enter(plan);
 }
 
@@ -4379,6 +4603,8 @@ static const t3_meas_ops_t s_sampler_ops = {
     .diag_i2c_get_stats   = ops_diag_i2c_get_stats,
     .diag_i2c_reset_stats = ops_diag_i2c_reset_stats,
     .diag_get_mem         = ops_diag_get_mem,
+    .diag_get_mem_peak    = ops_diag_get_mem_peak,
+    .diag_get_stack       = ops_diag_get_stack,
     .diag_log_burst       = ops_diag_log_burst,
     .diag_vib_hold        = ops_diag_vib_hold,
     .diag_vib_motor       = ops_diag_vib_motor,

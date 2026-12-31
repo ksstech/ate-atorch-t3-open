@@ -159,6 +159,18 @@ Two retail PCB revisions of the ATORCH T3 (`AC707N / BR35`, `0x8D07`) have been 
 - **Why Replacing the OS (e.g. FreeRTOS) Is Impractical:** Every closed-source prebuilt `.a` library (including the undocumented BR35 BLE baseband `btctrler.a` / `btstack.a`) is compiled against `-DCONFIG_UCOS_ENABLE` (`sizeof(OS_SEM) = 16 B` vs. `~88 B` under `CONFIG_FREE_RTOS_ENABLE`) and calls directly into the Mask-ROM jump table.
 - **Sub-10 ms Precision Pattern (Use Instead of `os_time_dly`):** The SDK provides hardware-timer-backed **`1 ms`** timers (`usr_timer_add()` / `sys_hi_timer_add()` in `interface/system/timer.h`) and **`µs`** hardware timers (`JL_TIMERx` / `sys_cpu_timer`) independent of the `10 ms` OS tick. Wake tasks directly from hardware-timer or peripheral ISRs via `os_sem_post()` (the same proven pattern used on `dbi_spi_isr` for the `48 MHz` LCD).
 
+### 3.4 BR35 `OSCtxSw2` Demand-Paged Virtual Task Stacks & Virtual vs. Physical Heap Accounting
+
+Verified on live `AC707N / BR35` silicon and `sdk.lst` disassembly during `SYSTem:DIAGnostic:MEMory:PEAK?` and `SYSTem:DIAGnostic:STACk?` bring-up:
+
+1. **Demand-Paged Virtual Task Stacks (`OSCtxSw2`):**
+   - On task switch-out, the BR35 kernel (`OSCtxSw2`) unmaps and returns unused virtual stack pages below `SP & ~0xFF` back to the shared `pmalloc` physical page pool, mapping fresh pages back in on switch-in (confirmed via `cpu0 read mmu excption` at `RETI = 0x0C015F8C` on cross-task stack inspection and the exact `2,048 B` free-heap delta between `t3_sampler` and `t3_scpi`).
+   - Consequently, **cross-task reads of another task's virtual stack address range fault the MMU**, and startup `0xA5A5A5A5` painting below `SP` is lost as pages recycle through `pmalloc`. Allocating large temporary paint arrays on a live task's stack also risks overflow and inflates `task_info->max_wd` on preemption.
+   - **Safe BR35 HWM pattern (`firmware/core/t3_mem_diag.{h,c}`):** Combine kernel `task_info->max_wd * 4` (never cleared by `task_info_reset()`) with a TCB+0 (`OSTCBStkPtr`) current-SP fallback for high-priority tasks that block before `task_info_add()`, plus zero-allocation intra-task leaf `SP` watermarks (`t3_stack_mark_sp()`).
+2. **`xPort*` Virtual `heap_mmu` vs. `memory_get_size(P_MEMORY_UNUSED)` Physical `RAM0` Heap:**
+   - `xPortGetFreeHeapSize()` and `xPortGetMinimumEverFreeHeapSize()` link cleanly on BR35 (`heap_mmu.c:545,551`), but measure the **virtual `heap_mmu` arena** (e.g. `224,912 → 173,520 B` across OTA commit), whereas `memory_get_size(P_MEMORY_UNUSED)` measures **physical `RAM0` pages** (e.g. `83,712 → 31,744 B`). Thus `SAME=0` in `SYSTem:DIAGnostic:MEMory:PEAK?`.
+   - Static `.bss` growth trades **`1:1` byte-for-byte** against physical `_MALLOC_SIZE` (`HEAP_TOT`, verified: `+32 B` `.bss` → `-32 B` `_MALLOC_SIZE`). Size RAM budgets strictly against physical `RAM0` (`FLOOR` / retained `DIAG:OTA:LAST?` `HEAP_FLOOR`), never virtual `PORT_MIN`.
+
 ---
 
 ## 4. Clock Tree, Dynamic Clock Scaling & Timing Pitfalls

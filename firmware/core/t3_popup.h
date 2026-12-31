@@ -153,6 +153,72 @@ int     t3_lock_ui_on_hold_3s(uint8_t lock_mask, uint8_t *io_remote_locked,
                               t3_adv_state_t *adv, const t3_popup_state_t *op_pop,
                               uint32_t now_ms);
 
+/* --- Local "ZERO CURRENT?" confirmation (pure C99, owned by the UI task, 0 B heap) ---
+ * Isolated from DISPlay:TEXT and the advisory: it never touches their state or ACK.
+ * Coordinates are 240x240 logical screen pixels. The buttons stay clear of the HOME footer
+ * (y >= 214) and the SETTINGS ZERO I card (x < 120, y 86..117), so a double tap on either
+ * one can never land on a dialog button. */
+#define T3_ZDLG_X            12
+#define T3_ZDLG_Y            52
+#define T3_ZDLG_W            216
+#define T3_ZDLG_H            136
+#define T3_ZDLG_BTN_Y        134
+#define T3_ZDLG_BTN_H        46
+#define T3_ZDLG_BTN_W        98
+#define T3_ZDLG_CANCEL_X     20
+#define T3_ZDLG_CONFIRM_X    122
+#define T3_ZDLG_GUARD_MS     400U   /* ignore taps elsewhere this long (second half of a double tap) */
+#define T3_ZDLG_HOLD_MS      1000U  /* hold ZERO or the right key this long to confirm */
+#define T3_ZDLG_KEYUP_MS     100U   /* the key must have been up this long to count as pressed anew */
+#define T3_ZDLG_TIMEOUT_MS   10000U /* auto-cancel after the last interaction */
+
+typedef enum {
+    T3_ZDLG_IN_OTHER = 0, /* tap outside both buttons, or a swipe */
+    T3_ZDLG_IN_CANCEL,
+    T3_ZDLG_IN_CONFIRM
+} t3_zdlg_in_t;
+
+typedef enum {
+    T3_ZDLG_HOLD_NONE = 0,
+    T3_ZDLG_HOLD_TOUCH,
+    T3_ZDLG_HOLD_KEY
+} t3_zdlg_hold_t;
+
+typedef struct {
+    uint32_t last_ms;  /* timeout reference: opening or last interaction */
+    uint32_t shown_ms; /* first time the dialog was completely drawn */
+    uint32_t key_ms;   /* last time the right key was seen held down */
+    uint32_t hold_ms;  /* start of the running hold */
+    uint8_t  active;
+    uint8_t  shown;
+    uint8_t  hold;     /* t3_zdlg_hold_t */
+} t3_zdlg_t;
+
+/* Open the dialog, unless blocked (operator popup, lockout, OTA commit). Returns 1 if opened. */
+int t3_zdlg_open(t3_zdlg_t *d, uint8_t blocked, uint32_t now_ms);
+/* Close without zeroing. Returns 1 if it was open. */
+int t3_zdlg_cancel(t3_zdlg_t *d);
+/* Report that the dialog is on screen. Input is ignored until then. */
+void t3_zdlg_shown(t3_zdlg_t *d, uint32_t now_ms);
+/* Report that the right key is still down from an earlier poll, so that contact bounce in the
+ * press that opened the dialog is not taken as a new press. */
+void t3_zdlg_key_down(t3_zdlg_t *d, uint32_t now_ms);
+/* Cancel when blocked, or on timeout unless a hold is running. Returns 1 if closed by this call. */
+int t3_zdlg_tick(t3_zdlg_t *d, uint8_t blocked, uint32_t now_ms);
+/* Map a tap to a dialog input. */
+t3_zdlg_in_t t3_zdlg_hit(int16_t x, int16_t y);
+/* Handle a finished tap, swipe or key press that began at press_ms. It can cancel but never
+ * confirm. Presses that began before the dialog was visible are ignored. */
+void t3_zdlg_input(t3_zdlg_t *d, t3_zdlg_in_t in, uint8_t blocked, uint32_t press_ms, uint32_t now_ms);
+/* A new press on ZERO (touch) or of the right key starts a hold. Returns 1 if it started. */
+int t3_zdlg_hold_start(t3_zdlg_t *d, t3_zdlg_hold_t src, uint8_t blocked, uint32_t now_ms);
+/* Advance a running hold; call on every input poll. held = 0 (released or moved off) resets it
+ * and keeps the dialog open. Returns 1 exactly once, when current must be zeroed now; the
+ * dialog is then closed. */
+int t3_zdlg_hold_step(t3_zdlg_t *d, uint8_t held, uint8_t blocked, uint32_t now_ms);
+/* Progress of the running hold, 0..full. */
+uint16_t t3_zdlg_progress(const t3_zdlg_t *d, uint16_t full, uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

@@ -359,3 +359,94 @@ int t3_lock_ui_on_hold_3s(uint8_t lock_mask, uint8_t *io_remote_locked,
     (void)t3_adv_show(adv, op_pop, T3_LOCK_ADV_TEXT_BUSY_3S, T3_LOCK_ADV_AUTO_MS, 1U, now_ms);
     return 1;
 }
+
+int t3_zdlg_open(t3_zdlg_t *d, uint8_t blocked, uint32_t now_ms)
+{
+    if (!d || d->active || blocked) return 0;
+    memset(d, 0, sizeof(*d));
+    d->last_ms = now_ms;
+    d->key_ms  = now_ms;
+    d->active  = 1U;
+    return 1;
+}
+
+int t3_zdlg_cancel(t3_zdlg_t *d)
+{
+    if (!d || !d->active) return 0;
+    d->active = 0U;
+    d->hold   = T3_ZDLG_HOLD_NONE;
+    return 1;
+}
+
+void t3_zdlg_shown(t3_zdlg_t *d, uint32_t now_ms)
+{
+    if (!d || !d->active || d->shown) return;
+    d->shown_ms = now_ms;
+    d->shown    = 1U;
+}
+
+void t3_zdlg_key_down(t3_zdlg_t *d, uint32_t now_ms)
+{
+    if (d) d->key_ms = now_ms;
+}
+
+int t3_zdlg_tick(t3_zdlg_t *d, uint8_t blocked, uint32_t now_ms)
+{
+    if (!d || !d->active) return 0;
+    if (blocked || (d->hold == T3_ZDLG_HOLD_NONE &&
+                    (uint32_t)(now_ms - d->last_ms) >= T3_ZDLG_TIMEOUT_MS)) {
+        return t3_zdlg_cancel(d);
+    }
+    return 0;
+}
+
+t3_zdlg_in_t t3_zdlg_hit(int16_t x, int16_t y)
+{
+    if (y < T3_ZDLG_BTN_Y || y >= T3_ZDLG_BTN_Y + T3_ZDLG_BTN_H) return T3_ZDLG_IN_OTHER;
+    if (x >= T3_ZDLG_CANCEL_X && x < T3_ZDLG_CANCEL_X + T3_ZDLG_BTN_W) return T3_ZDLG_IN_CANCEL;
+    if (x >= T3_ZDLG_CONFIRM_X && x < T3_ZDLG_CONFIRM_X + T3_ZDLG_BTN_W) return T3_ZDLG_IN_CONFIRM;
+    return T3_ZDLG_IN_OTHER;
+}
+
+void t3_zdlg_input(t3_zdlg_t *d, t3_zdlg_in_t in, uint8_t blocked, uint32_t press_ms, uint32_t now_ms)
+{
+    if (!d || !d->active || t3_zdlg_tick(d, blocked, now_ms)) return;
+    if (!d->shown || (int32_t)(press_ms - d->shown_ms) < 0) return;
+    if (in == T3_ZDLG_IN_CONFIRM) {
+        d->last_ms = now_ms;
+    } else if (in == T3_ZDLG_IN_CANCEL || (uint32_t)(press_ms - d->shown_ms) >= T3_ZDLG_GUARD_MS) {
+        (void)t3_zdlg_cancel(d);
+    }
+}
+
+int t3_zdlg_hold_start(t3_zdlg_t *d, t3_zdlg_hold_t src, uint8_t blocked, uint32_t now_ms)
+{
+    if (!d || !d->active || t3_zdlg_tick(d, blocked, now_ms)) return 0;
+    if (!d->shown || src == T3_ZDLG_HOLD_NONE || d->hold != T3_ZDLG_HOLD_NONE) return 0;
+    if (src == T3_ZDLG_HOLD_KEY && (uint32_t)(now_ms - d->key_ms) < T3_ZDLG_KEYUP_MS) return 0;
+    d->hold    = (uint8_t)src;
+    d->hold_ms = now_ms;
+    d->last_ms = now_ms;
+    return 1;
+}
+
+int t3_zdlg_hold_step(t3_zdlg_t *d, uint8_t held, uint8_t blocked, uint32_t now_ms)
+{
+    if (!d || !d->active || d->hold == T3_ZDLG_HOLD_NONE) return 0;
+    if (t3_zdlg_tick(d, blocked, now_ms)) return 0;
+    if (!held) {
+        d->hold    = T3_ZDLG_HOLD_NONE;
+        d->last_ms = now_ms;
+        return 0;
+    }
+    if ((uint32_t)(now_ms - d->hold_ms) < T3_ZDLG_HOLD_MS) return 0;
+    (void)t3_zdlg_cancel(d);
+    return 1;
+}
+
+uint16_t t3_zdlg_progress(const t3_zdlg_t *d, uint16_t full, uint32_t now_ms)
+{
+    if (!d || !d->active || d->hold == T3_ZDLG_HOLD_NONE) return 0U;
+    uint32_t el = (uint32_t)(now_ms - d->hold_ms);
+    return (el >= T3_ZDLG_HOLD_MS) ? full : (uint16_t)((el * full) / T3_ZDLG_HOLD_MS);
+}
