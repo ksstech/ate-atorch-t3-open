@@ -6912,40 +6912,55 @@ int main(int argc, char **argv)
                 }
                 g_pass++;
 
-                /* Every size has the characters readings use (incl. NO BARO in 3x3/4x4);
-                 * nibble-RLE decoder matches pixel-by-pixel reference blender across all clip edges. */
+                /* Every size has the exact call-site characters (322 glyphs total);
+                 * 2-bit variable-nibble RLE decoder matches pixel-by-pixel reference across all clip edges. */
                 for (int id = 0; id < T3_SMOOTH_COUNT; id++) {
                     for (const char *p = "0123456789+-. "; *p; p++) {
                         const t3_glyph_t *g = t3_smooth_glyph(id, (uint8_t)*p);
                         assert(g && g->ch == (uint8_t)*p);
                     }
                 }
-                for (const char *p = "NO BARO"; *p; p++) {
+                for (const char *p = "VIB SET LEVEL ATTITUDE VAW"; *p; p++) {
+                    assert(t3_smooth_glyph(T3_SMOOTH_2X3, (uint8_t)*p) != NULL);
+                }
+                for (const char *p = "NO BARO HPA M"; *p; p++) {
                     assert(t3_smooth_glyph(T3_SMOOTH_3X3, (uint8_t)*p) != NULL);
+                }
+                for (const char *p = "GO VAW"; *p; p++) {
                     assert(t3_smooth_glyph(T3_SMOOTH_4X4, (uint8_t)*p) != NULL);
                 }
                 assert(t3_smooth_glyph(T3_SMOOTH_2X2, 'h') && t3_smooth_glyph(T3_SMOOTH_MED, 'Z'));
-                assert(!t3_smooth_glyph(T3_SMOOTH_4X4, 'z') && !t3_smooth_glyph(-1, '0'));
+                assert(!t3_smooth_glyph(T3_SMOOTH_2X2, 'z') && !t3_smooth_glyph(T3_SMOOTH_4X4, 'B') && !t3_smooth_glyph(-1, '0'));
                 assert(t3_smooth_for_scale(2, 3) == T3_SMOOTH_2X3 && t3_smooth_for_scale(5, 8) == T3_SMOOTH_5X8 &&
                        t3_smooth_for_scale(6, 8) == T3_SMOOTH_6X8 && t3_smooth_for_scale(5, 5) == -1);
                 {
-                    /* Deterministic nibble-RLE reference-equivalence & strip-clipping test */
+                    /* Deterministic 2-bit (4-level AA) variable-nibble RLE reference-equivalence & clip test */
                     enum { GW = 9, GH = 7, SW = 16, SH = 12 };
                     uint8_t raw[GW * GH];
+                    uint8_t nibs[GW * GH * 2];
                     uint8_t rle[GW * GH];
                     for (int i = 0; i < GW * GH; i++) {
-                        if (i < 17)      raw[i] = 0U;          /* 17-px zero run (>16, spans rows) */
-                        else if (i < 35) raw[i] = 15U;         /* 18-px solid run (>16, spans rows) */
-                        else if (i < 42) raw[i] = (uint8_t)(i - 34); /* edge alphas 1..7 */
-                        else if (i < 52) raw[i] = 10U;         /* mid-alpha run spanning row */
-                        else             raw[i] = (uint8_t)(i & 15);
+                        if (i < 20)      raw[i] = 0U; /* 20-px transparent run (>19, splits 19+1 across rows) */
+                        else if (i < 41) raw[i] = 3U; /* 21-px solid run (>19, splits 19+2 across rows) */
+                        else if (i < 44) raw[i] = 1U; /* 3-px short run (1 nibble, len_code=2) */
+                        else if (i < 50) raw[i] = 2U; /* 6-px long run (2 nibbles, spans row) */
+                        else             raw[i] = (uint8_t)(i & 3); /* single-pixel runs (1 nibble, len_code=0) */
                     }
-                    int rlen = 0;
+                    int nnib = 0;
                     for (int i = 0; i < GW * GH; ) {
                         int run = 1;
-                        while (i + run < GW * GH && raw[i + run] == raw[i] && run < 16) run++;
-                        rle[rlen++] = (uint8_t)(((run - 1) << 4) | (raw[i] & 0x0FU));
+                        while (i + run < GW * GH && raw[i + run] == raw[i] && run < 19) run++;
+                        if (run <= 3) {
+                            nibs[nnib++] = (uint8_t)(((run - 1) << 2) | (raw[i] & 3U));
+                        } else {
+                            nibs[nnib++] = (uint8_t)(0x0CU | (raw[i] & 3U));
+                            nibs[nnib++] = (uint8_t)(run - 4);
+                        }
                         i += run;
+                    }
+                    if (nnib & 1) nibs[nnib++] = 0U;
+                    for (int j = 0; j < nnib; j += 2) {
+                        rle[j / 2] = (uint8_t)((nibs[j] << 4) | nibs[j + 1]);
                     }
                     const uint16_t bg_c = 0x18E4U, fg_c = 0xFDE6U;
                     uint32_t f32 = ((uint32_t)fg_c | ((uint32_t)fg_c << 16)) & 0x07E0F81FU;
@@ -6965,12 +6980,12 @@ int main(int argc, char **argv)
                                 for (int c0 = 0; c0 < GW; c0++) {
                                     int px = gx + c0;
                                     if (px < 0 || px >= SW) continue;
-                                    uint32_t a = raw[r * GW + c0];
-                                    if (a == 0U) continue;
-                                    if (a == 15U) {
+                                    uint32_t q = raw[r * GW + c0];
+                                    if (q == 0U) continue;
+                                    if (q == 3U) {
                                         ref[py * SW + px] = fg_c;
                                     } else {
-                                        uint32_t wt = (a * 32U + 7U) / 15U;
+                                        uint32_t wt = (q == 1U) ? 11U : 21U;
                                         uint32_t d = ((uint32_t)ref[py * SW + px] | ((uint32_t)ref[py * SW + px] << 16)) & 0x07E0F81FU;
                                         d = ((d * (32U - wt) + f32 * wt) >> 5) & 0x07E0F81FU;
                                         ref[py * SW + px] = (uint16_t)(d | (d >> 16));

@@ -184,7 +184,7 @@ All changes write through the same validated path as SCPI and emit `CFG_*` audit
 - **`COLOR THEME`:** `[-]` / `[+]` steps through 7 themes: `CLASSIC` (default), `BLACK` (pure `#000000` background/cards/graphs with crisp slate borders), `DARK`, `LIGHT`, `AMBER`, `GREEN`, and `VIOLET`. The bottom row shows the `V` / `A` / `W` colours of the theme. Alerts stay red in every theme; the `SPEC` waterfall keeps its own colours.
 - **`HOME LAYOUT`:** tap to step through `HERO` (default), `MINMAX`, and `BIG`.
 - **`HOME UNITS`:** tap to show (default) or hide the `V` / `A` / `W` letters on `HOME`.
-- All three choices are saved to `/cfg/ui.bin` about one second after the last change and survive `*RST` and power cycles. If saving fails, it is retried after 5 s, 30 s, 2 min and 10 min, then again after the next change; the event log shows `CFG_UI_ERR`. SCPI: `DISPlay:THEMe`, `DISPlay:HOME`, `DISPlay:UNITs`. All UI text renders in the built-in anti-aliased Azeret Mono SemiBold font (`OFL-1.1`, 1-byte nibble-RLE compressed).
+- All three choices are saved to `/cfg/ui.bin` about one second after the last change and survive `*RST` and power cycles. If saving fails, it is retried after 5 s, 30 s, 2 min and 10 min, then again after the next change; the event log shows `CFG_UI_ERR`. SCPI: `DISPlay:THEMe`, `DISPlay:HOME`, `DISPlay:UNITs`. All UI text renders in the built-in anti-aliased Azeret Mono SemiBold font (`OFL-1.1`, 2-bit 4-level AA variable-nibble RLE).
 - **Footer:** `SET` | `MENU` | `HOME`.
 
 ![HOME in all seven colour themes](images/ui/themes.png)

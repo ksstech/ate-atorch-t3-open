@@ -20,16 +20,19 @@ SS = 16  # supersampling factor
 CAPS = [chr(c) for c in range(0x20, 0x60)] + ["|", "\u00b0"]
 ALL = CAPS + [chr(c) for c in range(0x61, 0x7B)]
 DIGITS = list(" +-.0123456789")
-VALUES = list(" +-.:%0123456789ABCGHKLMNOPRVW")
+SET_2X2 = CAPS + list("dhms")
+SET_2X3 = sorted(set(" +-.0123456789VAWIBSETLDU"))
+SET_3X3 = sorted(set(" +-.0123456789ABHMNOPR"))
+SET_4X4 = sorted(set(" +-.0123456789GOVAW"))
 
 # id, pixel-font scale it replaces, cell pitch, cap height, widest glyph, character set
 SIZES = [
     ("1x1", 6, 7, 6, ALL),
     ("med", 8, 9, 8, CAPS),
-    ("2x2", 12, 14, 12, ALL),
-    ("2x3", 12, 21, 12, CAPS),
-    ("3x3", 18, 21, 18, VALUES),
-    ("4x4", 24, 28, 24, VALUES),
+    ("2x2", 12, 14, 12, SET_2X2),
+    ("2x3", 12, 21, 12, SET_2X3),
+    ("3x3", 18, 21, 18, SET_3X3),
+    ("4x4", 24, 28, 24, SET_4X4),
     ("5x8", 30, 56, 30, DIGITS),
     ("6x8", 36, 56, 36, DIGITS),
 ]
@@ -62,45 +65,69 @@ def render(font, ch, pitch, cap, max_w):
     return img.resize((pitch * 3, cap * 3), Image.BOX)
 
 
-def rle_encode(px):
-    """Lossless 1-byte nibble-RLE: ((run_len - 1) << 4) | cov, run_len in 1..16."""
-    out = bytearray()
+def rle_encode_2bit(px):
+    """2-bit (4-level AA) variable-nibble RLE (high nibble first, byte-padded):
+    - runs 1..3:  1 nibble  ((run - 1) << 2) | q
+    - runs 4..19: 2 nibbles (0x0C | q), (run - 4)
+    """
+    nibs = []
     i, n = 0, len(px)
     while i < n:
-        c = px[i]
+        q = px[i] & 0x03
         run = 1
-        while i + run < n and px[i + run] == c and run < 16:
+        while i + run < n and (px[i + run] & 0x03) == q and run < 19:
             run += 1
-        out.append(((run - 1) << 4) | (c & 0x0F))
+        if run <= 3:
+            nibs.append(((run - 1) << 2) | q)
+        else:
+            nibs.append(0x0C | q)
+            nibs.append(run - 4)
         i += run
+    if len(nibs) & 1:
+        nibs.append(0)
+    out = bytearray()
+    for j in range(0, len(nibs), 2):
+        out.append((nibs[j] << 4) | nibs[j + 1])
     return out
 
 
-def rle_decode(enc, total):
-    """Reference decoder used to verify 100% lossless round-trip."""
-    out = []
-    for tok in enc:
-        out.extend([tok & 0x0F] * ((tok >> 4) + 1))
+def rle_decode_2bit(enc, total):
+    """Reference decoder used to verify 100% lossless 2-bit round-trip."""
+    nibs = []
+    for b in enc:
+        nibs.append(b >> 4)
+        nibs.append(b & 0x0F)
+    out, idx = [], 0
+    while len(out) < total:
+        n0 = nibs[idx]; idx += 1
+        q = n0 & 0x03
+        lc = n0 >> 2
+        if lc < 3:
+            run = lc + 1
+        else:
+            run = nibs[idx] + 4; idx += 1
+        out.extend([q] * run)
     assert len(out) == total
     return out
 
 
 def main():
-    data, tables, raw_bytes = bytearray(), [], 0
+    data, tables, raw_4bit = bytearray(), [], 0
     for name, pitch, cap, max_w, chars in SIZES:
         font = font_for_cap(cap * SS)
         rows = []
         for ch in chars:
-            img = render(font, ch, pitch, cap, max_w).point(lambda v: (v + 8) // 17)
-            box = img.getbbox()
+            img4 = render(font, ch, pitch, cap, max_w).point(lambda v: (v + 8) // 17)
+            img2 = img4.point(lambda c: (c * 3 + 7) // 15)
+            box = img2.getbbox()
             if not box:
                 rows.append((ch, 0, 0, 0, 0, 0))
                 continue
-            g = img.crop(box)
+            g = img2.crop(box)
             px = list(g.tobytes())
-            raw_bytes += ((g.width + 1) // 2) * g.height
-            enc = rle_encode(px)
-            assert rle_decode(enc, g.width * g.height) == px
+            raw_4bit += ((g.width + 1) // 2) * g.height
+            enc = rle_encode_2bit(px)
+            assert rle_decode_2bit(enc, g.width * g.height) == px
             off = len(data)
             data.extend(enc)
             rows.append((ch, off, box[0] - pitch, box[1] - cap, g.width, g.height))
@@ -114,7 +141,7 @@ def main():
          " * License text: vendor/fonts/azeret-mono/OFL.txt",
          " */",
          '#include "t3_font_smooth.h"', "",
-         "/* 1-byte nibble-RLE 4-bit coverage: ((run_len - 1) << 4) | cov (row-major, w * h pixels) */",
+         "/* 2-bit (4-level AA) variable-nibble RLE: 1 nib ((run-1)<<2|q) for 1..3, 2 nibs (0xC|q, run-4) for 4..19 */",
          f"static const uint8_t s_cov[{len(data)}] = {{"]
     for i in range(0, len(data), 20):
         o.append("    " + "".join(f"{b}," for b in data[i:i + 20]))
@@ -131,7 +158,7 @@ def main():
           "const uint8_t *t3_smooth_cov(const t3_glyph_t *g)", "{", "    return &s_cov[g->off];", "}", ""]
     OUT.write_text("\n".join(o), encoding="utf-8")
     n = sum(len(r) for _, _, r in tables)
-    print(f"{OUT.relative_to(ROOT)}: {n} glyphs, s_cov={len(data)} B (raw={raw_bytes} B, saved={raw_bytes - len(data)} B), total={len(data) + n * 8} B flash")
+    print(f"{OUT.relative_to(ROOT)}: {n} glyphs, s_cov={len(data)} B (raw4={raw_4bit} B), total={len(data) + n * 8} B flash")
 
 
 if __name__ == "__main__":

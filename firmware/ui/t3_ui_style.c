@@ -158,26 +158,40 @@ const t3_glyph_t *t3_smooth_glyph(int id, uint8_t ch)
     return NULL;
 }
 
+static inline uint8_t next_nib(const uint8_t **pp, uint8_t *hi)
+{
+    if (*hi) {
+        *hi = 0U;
+        return (uint8_t)((**pp) >> 4);
+    }
+    *hi = 1U;
+    return (uint8_t)((*(*pp)++) & 0x0FU);
+}
+
 void t3_smooth_draw_rle(uint16_t *buf, int strip_w, int strip_h,
                         int gx, int gy, const uint8_t *rle, int w, int h, uint16_t fg)
 {
     if (!buf || !rle || w <= 0 || h <= 0) return;
     if (gy >= strip_h || gy + h <= 0 || gx >= strip_w || gx + w <= 0) return;
 
-    /* 565 spread over 32 bits so all three channels blend in one multiply */
-    uint32_t f = ((uint32_t)fg | ((uint32_t)fg << 16)) & 0x07E0F81FU;
+    /* 565 spread over 32 bits; precompute the two intermediate 4-level AA weights (11/32, 21/32) */
+    uint32_t f   = ((uint32_t)fg | ((uint32_t)fg << 16)) & 0x07E0F81FU;
+    uint32_t fw1 = f * 11U;
+    uint32_t fw2 = f * 21U;
     int row = 0, col = 0;
     int rem_px = w * h;
     const uint8_t *p = rle;
+    uint8_t hi = 1U;
 
     while (rem_px > 0) {
-        uint8_t tok = *p++;
-        int run = (int)(tok >> 4) + 1;
-        uint32_t a = (uint32_t)(tok & 0x0FU);
+        uint8_t n0 = next_nib(&p, &hi);
+        uint32_t q = (uint32_t)(n0 & 0x03U);
+        uint8_t lc = (uint8_t)(n0 >> 2);
+        int run = (lc < 3U) ? ((int)lc + 1) : ((int)next_nib(&p, &hi) + 4);
         if (run > rem_px) run = rem_px;
         rem_px -= run;
 
-        if (a == 0U) {
+        if (q == 0U) {
             col += run;
             while (col >= w) {
                 col -= w;
@@ -199,12 +213,11 @@ void t3_smooth_draw_rle(uint16_t *buf, int strip_w, int strip_h,
                 if (x1 > strip_w) x1 = strip_w;
                 if (x0 < x1) {
                     uint16_t *dst = &buf[py * strip_w];
-                    if (a == 15U) {
+                    if (q == 3U) {
                         for (int px = x0; px < x1; px++) dst[px] = fg;
                     } else {
-                        uint32_t wt = (a * 32U + 7U) / 15U; /* 0..32 */
-                        uint32_t inv = 32U - wt;
-                        uint32_t fw = f * wt;
+                        uint32_t inv = (q == 1U) ? 21U : 11U;
+                        uint32_t fw  = (q == 1U) ? fw1 : fw2;
                         for (int px = x0; px < x1; px++) {
                             uint32_t d = ((uint32_t)dst[px] | ((uint32_t)dst[px] << 16)) & 0x07E0F81FU;
                             d = ((d * inv + fw) >> 5) & 0x07E0F81FU;
