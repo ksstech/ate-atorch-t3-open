@@ -357,6 +357,7 @@ a{color:var(--cy)}
             <select id="cHome">
               <option value="HERO">HERO</option>
               <option value="MINMAX">MINMAX</option>
+              <option value="BIG">BIG</option>
             </select>
           </label>
           <button class="pri" id="bDispApply" style="margin-top:22px" disabled>Apply Display</button>
@@ -855,7 +856,7 @@ async function syncConfig() {
     const rotCfg = rot.split(',')[0] || 'AUTO';
     if ([...$('cRot').options].some(o => o.value === rotCfg)) $('cRot').value = rotCfg;
     const home = (await query('DISP:HOME?')).trim();
-    if (home === 'HERO' || home === 'MINMAX') $('cHome').value = home;
+    if ([...$('cHome').options].some(o => o.value === home)) $('cHome').value = home;
 
     await refreshLoggerStatus();
     try {
