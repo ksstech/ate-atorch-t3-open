@@ -80,38 +80,79 @@ int t3_ble_scpi_get_link_info(t3_ble_link_info_t *o) { o->connected = 1U; o->mtu
 uint32_t t3_ble_scpi_get_rx_bytes(void) { return 1234U; }
 uint32_t t3_ble_scpi_get_tx_bytes(void) { return 56789U; }
 
-static t3_stat_i32_t stat_of(int32_t mn, int32_t av, int32_t mx)
+void t3_sampler_query_graph(t3_graph_grp_t grp, uint32_t win_ms,
+                            const uint8_t *ch_list, uint8_t num_ch,
+                            graph_val_cache_t *c)
 {
-    t3_stat_i32_t s;
-    memset(&s, 0, sizeof(s));
-    s.min = mn; s.avg = av; s.max = mx;
-    return s;
-}
-void t3_sampler_get_history_masked(t3_hist_snapshot_t *h, uint16_t win, uint16_t mask)
-{
-    (void)win; (void)mask;
-    memset(h, 0, sizeof(*h));
-    h->count = T3_HIST_LEN;
-    h->temp_stat_valid = 1U;
-    for (int i = 0; i < (int)T3_HIST_LEN; i++) {
-        double a = i * 0.05;
-        h->v_mv[i] = 20000 + (int32_t)(300 * sin(a));
-        h->i_ma[i] = 1500 + (int32_t)(900 * sin(a * 1.7));
-        h->p_mw[i] = (int32_t)((int64_t)h->v_mv[i] * h->i_ma[i] / 1000);
-        h->dp_mv[i] = (int16_t)(2380 + 40 * sin(a));
-        h->dm_mv[i] = (int16_t)(2100 + 40 * cos(a));
-        h->temp_dc[i] = (int16_t)(270 + i / 20);
-        h->vib_rms[i] = (uint16_t)(20 + 10 * (1 + sin(a * 3)));
-        h->vib_peak[i] = (uint16_t)(60 + 40 * (1 + sin(a * 2)));
-        h->mic_db[i] = (uint16_t)(40 + 25 * (1 + sin(a)));
+    if (!c || !c->pu16Min || !c->pu16Max || !c->pu8ValidMask) return;
+    if (c->u8Held) return;
+    uint16_t cols = c->u16Cols;
+    if (num_ch > graphCASCADE_MAX_CH) num_ch = graphCASCADE_MAX_CH;
+    c->u8NumCh        = num_ch;
+    c->u32Win_ms      = win_ms;
+    c->u8WinValidMask = 0U;
+    memset(c->pu8ValidMask, 0, cols);
+    for (uint8_t s = 0U; s < num_ch; s++) {
+        uint8_t ch = ch_list ? ch_list[s] : s;
+        c->au8ChMap[s] = ch;
+        memset(&c->asChDesc[s], 0, sizeof(c->asChDesc[s]));
+        c->asChDesc[s].eT1Type     = graphCH_I16;
+        c->asChDesc[s].eEnvType    = graphCH_I16;
+        c->asChDesc[s].u16EnvScale = 1U;
+        if (grp == T3_GRAPH_GRP_PWR) {
+            if (ch == 0U)      { c->asChDesc[s].eEnvType = graphCH_U16; }
+            else if (ch == 1U) { c->asChDesc[s].eEnvType = graphCH_I16; }
+            else               { c->asChDesc[s].eEnvType = graphCH_U16; c->asChDesc[s].u16EnvScale = 10U; }
+        } else if (grp == T3_GRAPH_GRP_VIB) {
+            c->asChDesc[s].eEnvType = graphCH_U16;
+        } else if (grp == T3_GRAPH_GRP_MIC) {
+            c->asChDesc[s].eEnvType = graphCH_U8;
+        }
+        int32_t wmin = 0, wmax = 0;
+        int64_t wsum = 0;
+        uint16_t scale = (c->asChDesc[s].u16EnvScale > 1U) ? c->asChDesc[s].u16EnvScale : 1U;
+        for (uint16_t i = 0U; i < cols; i++) {
+            double a = (double)i * 0.05;
+            int32_t val = 0, spread = 0;
+            if (grp == T3_GRAPH_GRP_PWR) {
+                int32_t v = 20000 + (int32_t)(300.0 * sin(a));
+                int32_t cur = 1500 + (int32_t)(900.0 * sin(a * 1.7));
+                if (ch == 0U)      { val = v; spread = 25; }
+                else if (ch == 1U) { val = cur; spread = 45; }
+                else               { val = (int32_t)((int64_t)v * (int64_t)cur / 1000); spread = 600; }
+            } else if (grp == T3_GRAPH_GRP_USB) {
+                if (ch == 0U)      { val = 2380 + (int32_t)(40.0 * sin(a)); spread = 5; }
+                else if (ch == 1U) { val = 2100 + (int32_t)(40.0 * cos(a)); spread = 5; }
+                else               { val = 270 + (int32_t)(i / 20U); spread = 0; }
+            } else if (grp == T3_GRAPH_GRP_VIB) {
+                val = (ch == 0U) ? (20 + (int32_t)(10.0 * (1.0 + sin(a * 3.0))))
+                                 : (60 + (int32_t)(40.0 * (1.0 + sin(a * 2.0))));
+            } else {
+                val = 40 + (int32_t)(25.0 * (1.0 + sin(a)));
+                spread = 3;
+            }
+            int32_t mn = val - spread;
+            int32_t mx = val + spread;
+            if (c->asChDesc[s].eEnvType != graphCH_I16 && mn < 0) mn = 0;
+            if (c->asChDesc[s].eEnvType != graphCH_I16 && mx < 0) mx = 0;
+            size_t idx = (size_t)s * (size_t)cols + (size_t)i;
+            if (c->asChDesc[s].eEnvType == graphCH_I16) {
+                c->pu16Min[idx] = (uint16_t)(int16_t)(mn / (int32_t)scale);
+                c->pu16Max[idx] = (uint16_t)(int16_t)(mx / (int32_t)scale);
+            } else {
+                c->pu16Min[idx] = (uint16_t)(mn / (int32_t)scale);
+                c->pu16Max[idx] = (uint16_t)(mx / (int32_t)scale);
+            }
+            c->pu8ValidMask[i] |= (uint8_t)(1U << s);
+            if (i == 0U || mn < wmin) wmin = mn;
+            if (i == 0U || mx > wmax) wmax = mx;
+            wsum += val;
+        }
+        c->ai32WinMin[s] = wmin;
+        c->ai32WinAvg[s] = (int32_t)(wsum / (int64_t)cols);
+        c->ai32WinMax[s] = wmax;
+        c->u8WinValidMask |= (uint8_t)(1U << s);
     }
-    h->v_stat = stat_of(19700, 20000, 20300);
-    h->i_stat = stat_of(600, 1500, 2400);
-    h->p_stat = stat_of(11800, 30000, 48000);
-    h->dp_stat = stat_of(2340, 2380, 2420);
-    h->dm_stat = stat_of(2060, 2100, 2140);
-    h->temp_stat = stat_of(270, 274, 281);
-    h->vib_peak_stat = stat_of(60, 100, 140);
 }
 int t3_sampler_get_ripple_wave(uint16_t out[256], uint32_t *vpp, uint32_t *hz)
 {
@@ -355,6 +396,16 @@ int main(int argc, char **argv)
                 run_ui(60);
                 shot(dir, theme, font, s_page_names[p]);
             }
+            set_page(PAGE_GRAPH_VI);
+            run_ui(20);
+            handle_tap(120, 200); /* enter HOLD */
+            CHECK(s_graph_hold == 1U);
+            handle_tap(80, 100);  /* place cursor */
+            CHECK(s_graph_cursor_col == 80U);
+            run_ui(20);
+            shot(dir, theme, font, "GRAPH_VI_HOLD");
+            handle_tap(120, 200); /* resume LIVE */
+            CHECK(s_graph_hold == 0U);
             set_page(PAGE_ATT);
             s_att_ui.mode_3d = 1U;
             s_att_ui.reticle_drawn = 0U;
