@@ -23,14 +23,12 @@ int t3_ui_start(void *lcd_cfg);
 int t3_ui_set_rotation(int16_t deg);
 int t3_ui_get_rotation(int16_t *cfg_deg, uint16_t *active_deg);
 
-/* Colour theme (t3_theme_t), font (t3_font_t), HOME layout (t3_home_layout_t) and V / A / W letters
+/* Colour theme (t3_theme_t), HOME layout (t3_home_layout_t) and V / A / W letters
  * on HOME (0 / 1), see t3_ui_style.h. Saved to flash,
  * preserved across *RST. src: 0 = SCPI, 1 = touch, T3_UI_SRC_BOOT = restored at boot (not logged or saved). */
 #define T3_UI_SRC_BOOT 2U
 int     t3_ui_set_theme(uint8_t theme, uint8_t src);
 uint8_t t3_ui_get_theme(void);
-int     t3_ui_set_font(uint8_t font, uint8_t src);
-uint8_t t3_ui_get_font(void);
 int     t3_ui_set_home_layout(uint8_t layout, uint8_t src);
 int     t3_ui_get_home_layout(uint8_t *out_layout);
 int     t3_ui_set_units(uint8_t on, uint8_t src);

@@ -360,6 +360,23 @@ a{color:var(--cy)}
               <option value="BIG">BIG</option>
             </select>
           </label>
+          <label>DISPlay:THEMe
+            <select id="cTheme">
+              <option value="CLASSIC">CLASSIC</option>
+              <option value="BLACK">BLACK</option>
+              <option value="DARK">DARK</option>
+              <option value="LIGHT">LIGHT</option>
+              <option value="AMBER">AMBER</option>
+              <option value="GREEN">GREEN</option>
+              <option value="VIOLET">VIOLET</option>
+            </select>
+          </label>
+          <label>Home Units
+            <select id="cUnits">
+              <option value="ON">ON</option>
+              <option value="OFF">OFF</option>
+            </select>
+          </label>
           <button class="pri" id="bDispApply" style="margin-top:22px" disabled>Apply Display</button>
           <button id="bSyncAll" style="margin-top:22px" disabled>Sync All From Device</button>
         </div>
@@ -857,6 +874,15 @@ async function syncConfig() {
     if ([...$('cRot').options].some(o => o.value === rotCfg)) $('cRot').value = rotCfg;
     const home = (await query('DISP:HOME?')).trim();
     if ([...$('cHome').options].some(o => o.value === home)) $('cHome').value = home;
+    try {
+      const thm = (await query('DISP:THEM?')).trim();
+      if ([...$('cTheme').options].some(o => o.value === thm)) $('cTheme').value = thm;
+    } catch (_) {}
+    try {
+      const uni = (await query('DISP:UNIT?')).trim();
+      if (uni === '1' || uni === 'ON') $('cUnits').value = 'ON';
+      else if (uni === '0' || uni === 'OFF') $('cUnits').value = 'OFF';
+    } catch (_) {}
 
     await refreshLoggerStatus();
     try {
@@ -1307,6 +1333,8 @@ $('bDispApply').onclick = async () => {
   try {
     await send('DISP:ROT ' + $('cRot').value);
     await send('DISP:HOME ' + $('cHome').value);
+    await send('DISP:THEM ' + $('cTheme').value);
+    await send('DISP:UNIT ' + $('cUnits').value);
     await syncConfig();
   } catch (e) { logScpi('Disp err: ' + e.message); }
 };

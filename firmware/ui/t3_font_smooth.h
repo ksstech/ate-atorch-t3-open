@@ -49,6 +49,10 @@ int t3_smooth_for_scale(int sx, int sy);
 /* Glyph for ch, or NULL if this size does not have it. */
 const t3_glyph_t *t3_smooth_glyph(int id, uint8_t ch);
 
+/* Blend one nibble-RLE coverage buffer in colour fg over buf (strip_w x strip_h, RGB565), clipped. */
+void t3_smooth_draw_rle(uint16_t *buf, int strip_w, int strip_h,
+                        int gx, int gy, const uint8_t *rle, int w, int h, uint16_t fg);
+
 /* Blend one glyph in colour fg over buf (strip_w x strip_h, RGB565), clipped. x, y = cell corner. */
 void t3_smooth_draw(uint16_t *buf, int strip_w, int strip_h, int x, int y,
                     const t3_glyph_t *g, uint16_t fg);

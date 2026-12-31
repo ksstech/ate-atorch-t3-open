@@ -135,6 +135,9 @@ class TestWebAssetsAndConsole(unittest.TestCase):
             "ZERO CURRENT?",
             "Remove the load first",
             "9e36",
+            "DISP:THEM",
+            "DISP:UNIT",
+            "BLACK",
         ):
             self.assertIn(needle, html)
 

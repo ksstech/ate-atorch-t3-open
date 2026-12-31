@@ -5,6 +5,7 @@
  * Runs ui_task() from firmware/ui/t3_ui_minimal.c with sample readings and a fake LCD.
  *   ui_render OUT_DIR   writes OUT_DIR/<theme>_<font>_<page>.ppm for every combination
  */
+#define T3_UI_STRICT_GLYPHS 1
 #include <math.h>
 #include <setjmp.h>
 #include <stdlib.h>
@@ -49,6 +50,9 @@ int  jiffies_usec2offset(unsigned long a, unsigned long b) { return (int)(b - a)
 void t3_app_get_task_rcs(int out4[4]) { memset(out4, 0, 4U * sizeof(int)); }
 
 static int s_extreme; /* widest readings: 1 = most negative, 2 = most positive */
+static uint8_t s_baro_ok = 1U;
+static uint8_t s_mic_en  = 1U;
+static uint16_t s_popup_rem = 42U;
 
 static void sample_snapshot(t3_meas_snapshot_t *s)
 {
@@ -65,7 +69,8 @@ static void sample_snapshot(t3_meas_snapshot_t *s)
     s->heap_total_b = 200000U; s->heap_free_b = 90000U; s->heap_min_free_sampled = 80000U;
     s->ina_avg_count = 4U; s->temp_deci_c = 274; s->baro_temp_cc = 2912;
     s->accel_z = 1000; s->seq = 73900U; s->max_loop_ms = 9U;
-    s->ina_valid = s->temp_valid = s->baro_valid = s->ripple_valid = 1U;
+    s->ina_valid = s->temp_valid = s->ripple_valid = 1U;
+    s->baro_valid = s_baro_ok;
     s->accel_valid = s->minmax_valid = 1U;
     if (s_extreme) {
         int32_t sg = (s_extreme == 1) ? -1 : 1;
@@ -172,7 +177,7 @@ void t3_sampler_vib_get_info(t3_vib_state_t *o, uint64_t *up)
 void t3_sampler_mic_get_info(t3_mic_state_t *o)
 {
     memset(o, 0, sizeof(*o));
-    o->enabled = 1U; o->seeded = 1U; o->zone = 1U; o->last_dbrel = 62U; o->gain = 3U; o->dcc = 8U;
+    o->enabled = s_mic_en; o->seeded = s_mic_en; o->zone = 1U; o->last_dbrel = 62U; o->gain = 3U; o->dcc = 8U;
     o->fft_window = 1U; o->sample_rate = 48000U; o->fft_size = 512U;
     o->low_dbrel = 45; o->high_dbrel = 80; o->hyst_dbrel = 2; o->dwell_ms = 300U; o->transitions = 7U;
 }
@@ -206,8 +211,8 @@ void t3_sampler_att_zero_clear(void) {}
 int t3_sampler_popup_get_ui(t3_popup_state_t *o, uint32_t *seq, uint16_t *rem, uint16_t *vib)
 {
     t3_popup_init(o);
-    if (s_popup_text) (void)t3_popup_show(o, s_popup_text, 42, 0, 0U);
-    *seq = 1U; *rem = 42U; *vib = 0U;
+    if (s_popup_text) (void)t3_popup_show(o, s_popup_text, (int32_t)s_popup_rem, 0, 0U);
+    *seq = 1U; *rem = s_popup_rem; *vib = 0U;
     return 0;
 }
 int t3_sampler_adv_get_ui(t3_adv_state_t *o, uint32_t *seq)
@@ -280,11 +285,10 @@ static void run_ui(int ticks)
     if (setjmp(s_stop) == 0) ui_task(NULL);
 }
 
-static void shot(const char *dir, uint8_t theme, uint8_t font, const char *name)
+static void shot(const char *dir, uint8_t theme, const char *name)
 {
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s_%s_%s.ppm", dir, t3_theme_name(theme),
-             font == T3_FONT_SMOOTH ? "SMOOTH" : "PIXEL", name);
+    snprintf(path, sizeof(path), "%s/%s_%s.ppm", dir, t3_theme_name(theme), name);
     FILE *f = fopen(path, "wb");
     if (!f) {
         perror(path);
@@ -304,7 +308,7 @@ static void shot(const char *dir, uint8_t theme, uint8_t font, const char *name)
 
 /* Every HOME layout with and without unit letters: the outer 3 pixel columns of the V / A / W cards
  * stay empty and, on BIG and HERO, so does the gap beside the letter. */
-static void check_home(const char *dir, uint8_t theme, uint8_t font)
+static void check_home(const char *dir, uint8_t theme)
 {
     static const char *const name[T3_HOME_COUNT] = { "HOME_MINMAX", "HOME_HERO", "HOME_BIG" };
     static const char *const kind[3] = { "", "_NEG", "_POS" };
@@ -319,7 +323,7 @@ static void check_home(const char *dir, uint8_t theme, uint8_t font)
                 s_need_full_clear = 1;
                 run_ui(20);
                 snprintf(nm, sizeof(nm), "%s%s%s", name[l], u ? "" : "_NOUNITS", kind[s_extreme]);
-                shot(dir, theme, font, nm);
+                shot(dir, theme, nm);
                 int gap = !u ? -1 : (l == T3_HOME_BIG) ? 199 : (l == T3_HOME_HERO) ? 161 : -1;
                 int y1  = (l == T3_HOME_BIG) ? 217 : (l == T3_HOME_HERO) ? 138 : 116;
                 for (int y = 24; y < y1; y++) {
@@ -338,16 +342,23 @@ static void check_home(const char *dir, uint8_t theme, uint8_t font)
         handle_tap(120, 100);
         CHECK(s_home_layout == order[i] && s_page == PAGE_HOME);
     }
+    /* CFG_DISP 3-card layout: theme (26..73), home layout (78..125), units (130..177) */
     set_page(PAGE_CFG_DISP);
-    handle_tap(120, 158);
+    handle_tap(120, 102);
+    CHECK(s_home_layout == T3_HOME_MINMAX);
+    handle_tap(120, 102);
+    CHECK(s_home_layout == T3_HOME_BIG);
+    handle_tap(120, 102);
+    CHECK(s_home_layout == T3_HOME_HERO);
+    handle_tap(120, 154);
     CHECK(s_units == 0U);
-    handle_tap(120, 158);
+    handle_tap(120, 154);
     CHECK(s_units == 1U && s_home_layout == T3_HOME_HERO);
     set_page(PAGE_HOME);
 }
 
 /* ZERO CURRENT? dialog, worked with the right key: open, hold, let go early, hold to the end */
-static void check_zero_dialog(const char *dir, uint8_t theme, uint8_t font)
+static void check_zero_dialog(const char *dir, uint8_t theme)
 {
     static u16 home[DISP_W * DISP_H];
     set_page(PAGE_HOME);
@@ -360,10 +371,10 @@ static void check_zero_dialog(const char *dir, uint8_t theme, uint8_t font)
     s_keys = 1U; run_ui(3);
     s_keys = 0U; run_ui(20);
     CHECK(s_zdlg.active && s_zdlg.shown && s_zdlg_fill == 0U);
-    shot(dir, theme, font, "ZERO_IDLE");
+    shot(dir, theme, "ZERO_IDLE");
     s_keys = 1U; run_ui(61);
     CHECK(s_zdlg.active && s_zdlg_fill > 45U && s_zdlg_fill < 70U && s_zeroed == 0);
-    shot(dir, theme, font, "ZERO_HOLD");
+    shot(dir, theme, "ZERO_HOLD");
     s_keys = 0U; run_ui(20);
     CHECK(s_zdlg.active && s_zdlg_fill == 0U && s_zeroed == 0);
     s_keys = 1U; run_ui(120);
@@ -385,53 +396,70 @@ int main(int argc, char **argv)
     (void)t3_help_init(help_diag, NULL, NULL, NULL);
     t3_ui_init();
     s_lcd_cfg = &s_fake_lcd;
+    s_ui_missing_glyphs = 0U;
     for (uint8_t theme = 0U; theme < T3_THEME_COUNT; theme++) {
-        for (uint8_t font = 0U; font <= T3_FONT_SMOOTH; font++) {
-            (void)t3_ui_set_theme(theme, 1U);
-            (void)t3_ui_set_font(font, 1U);
-            for (int p = 0; p < PAGE_COUNT; p++) {
-                memset(s_fb, 0xA5, sizeof(s_fb));
-                set_page((p == 0) ? PAGE_MENU : PAGE_HOME);
-                set_page((ui_page_t)p);
-                run_ui(60);
-                shot(dir, theme, font, s_page_names[p]);
-            }
-            set_page(PAGE_GRAPH_VI);
-            run_ui(20);
-            handle_tap(120, 200); /* enter HOLD */
-            CHECK(s_graph_hold == 1U);
-            handle_tap(80, 100);  /* place cursor */
-            CHECK(s_graph_cursor_col == 80U);
-            run_ui(20);
-            shot(dir, theme, font, "GRAPH_VI_HOLD");
-            handle_tap(120, 200); /* resume LIVE */
-            CHECK(s_graph_hold == 0U);
-            set_page(PAGE_ATT);
-            s_att_ui.mode_3d = 1U;
-            s_att_ui.reticle_drawn = 0U;
-            s_need_full_clear = 1;
-            run_ui(20);
-            shot(dir, theme, font, "ATT_3D");
-            s_att_ui.mode_3d = 0U;
-            s_red_badges = 1U;
-            s_att_ui.reticle_drawn = 0U;
-            s_need_full_clear = 1;
-            run_ui(20);
-            shot(dir, theme, font, "ATT_NOIMU");
-            set_page(PAGE_HOME);
-            s_red_badges = 0U;
-            check_home(dir, theme, font);
-            check_zero_dialog(dir, theme, font);
-            s_popup_text = "CONNECT LOAD|THEN TAP";
-            run_ui(20);
-            shot(dir, theme, font, "POPUP");
-            s_popup_text = NULL;
-            s_adv_text = "AVG LOCKED BY RATE|LOWER RATE TO <=100HZ|OR SEND *RST";
-            run_ui(20);
-            shot(dir, theme, font, "ADVISORY");
-            s_adv_text = NULL;
-            run_ui(20);
+        (void)t3_ui_set_theme(theme, 1U);
+        for (int p = 0; p < PAGE_COUNT; p++) {
+            memset(s_fb, 0xA5, sizeof(s_fb));
+            set_page((p == 0) ? PAGE_MENU : PAGE_HOME);
+            set_page((ui_page_t)p);
+            run_ui(60);
+            shot(dir, theme, s_page_names[p]);
         }
+        set_page(PAGE_GRAPH_VI);
+        run_ui(20);
+        handle_tap(120, 200); /* enter HOLD */
+        CHECK(s_graph_hold == 1U);
+        handle_tap(80, 100);  /* place cursor */
+        CHECK(s_graph_cursor_col == 80U);
+        run_ui(20);
+        shot(dir, theme, "GRAPH_VI_HOLD");
+        handle_tap(120, 200); /* resume LIVE */
+        CHECK(s_graph_hold == 0U);
+        /* Fault / disabled states: NO BARO, MIC IS OFF, NO IMU, ATT 3D */
+        s_baro_ok = 0U;
+        set_page(PAGE_BARO);
+        run_ui(20);
+        shot(dir, theme, "BARO_NOBARO");
+        s_baro_ok = 1U;
+        s_mic_en = 0U;
+        set_page(PAGE_SPEC);
+        run_ui(20);
+        shot(dir, theme, "SPEC_MICOFF");
+        set_page(PAGE_GRAPH_MIC);
+        run_ui(20);
+        shot(dir, theme, "MIC_OFF");
+        s_mic_en = 1U;
+        set_page(PAGE_ATT);
+        s_att_ui.mode_3d = 1U;
+        s_att_ui.reticle_drawn = 0U;
+        s_need_full_clear = 1;
+        run_ui(20);
+        shot(dir, theme, "ATT_3D");
+        s_att_ui.mode_3d = 0U;
+        s_red_badges = 1U;
+        s_att_ui.reticle_drawn = 0U;
+        s_need_full_clear = 1;
+        run_ui(20);
+        shot(dir, theme, "ATT_NOIMU");
+        set_page(PAGE_HOME);
+        s_red_badges = 0U;
+        check_home(dir, theme);
+        check_zero_dialog(dir, theme);
+        s_popup_rem = 42U;
+        s_popup_text = "CONNECT LOAD|THEN TAP";
+        run_ui(20);
+        shot(dir, theme, "POPUP");
+        s_popup_rem = 0U;
+        run_ui(20);
+        shot(dir, theme, "POPUP_GO");
+        s_popup_text = NULL;
+        s_adv_text = "AVG LOCKED BY RATE|LOWER RATE TO <=100HZ|OR SEND *RST";
+        run_ui(20);
+        shot(dir, theme, "ADVISORY");
+        s_adv_text = NULL;
+        run_ui(20);
+        CHECK(s_ui_missing_glyphs == 0U);
     }
     return 0;
 }

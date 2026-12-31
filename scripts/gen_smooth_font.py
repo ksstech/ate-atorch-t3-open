@@ -20,7 +20,7 @@ SS = 16  # supersampling factor
 CAPS = [chr(c) for c in range(0x20, 0x60)] + ["|", "\u00b0"]
 ALL = CAPS + [chr(c) for c in range(0x61, 0x7B)]
 DIGITS = list(" +-.0123456789")
-VALUES = list(" +-.:%0123456789ACGHKLMOPVW")
+VALUES = list(" +-.:%0123456789ABCGHKLMNOPRVW")
 
 # id, pixel-font scale it replaces, cell pitch, cap height, widest glyph, character set
 SIZES = [
@@ -62,8 +62,31 @@ def render(font, ch, pitch, cap, max_w):
     return img.resize((pitch * 3, cap * 3), Image.BOX)
 
 
+def rle_encode(px):
+    """Lossless 1-byte nibble-RLE: ((run_len - 1) << 4) | cov, run_len in 1..16."""
+    out = bytearray()
+    i, n = 0, len(px)
+    while i < n:
+        c = px[i]
+        run = 1
+        while i + run < n and px[i + run] == c and run < 16:
+            run += 1
+        out.append(((run - 1) << 4) | (c & 0x0F))
+        i += run
+    return out
+
+
+def rle_decode(enc, total):
+    """Reference decoder used to verify 100% lossless round-trip."""
+    out = []
+    for tok in enc:
+        out.extend([tok & 0x0F] * ((tok >> 4) + 1))
+    assert len(out) == total
+    return out
+
+
 def main():
-    data, tables, total = bytearray(), [], 0
+    data, tables, raw_bytes = bytearray(), [], 0
     for name, pitch, cap, max_w, chars in SIZES:
         font = font_for_cap(cap * SS)
         rows = []
@@ -75,11 +98,11 @@ def main():
                 continue
             g = img.crop(box)
             px = list(g.tobytes())
+            raw_bytes += ((g.width + 1) // 2) * g.height
+            enc = rle_encode(px)
+            assert rle_decode(enc, g.width * g.height) == px
             off = len(data)
-            for y in range(g.height):
-                line = px[y * g.width:(y + 1) * g.width] + [0]
-                for x in range(0, g.width, 2):
-                    data.append((line[x] << 4) | line[x + 1])
+            data.extend(enc)
             rows.append((ch, off, box[0] - pitch, box[1] - cap, g.width, g.height))
         tables.append((name, pitch, rows))
     assert len(data) < 65536
@@ -91,7 +114,7 @@ def main():
          " * License text: vendor/fonts/azeret-mono/OFL.txt",
          " */",
          '#include "t3_font_smooth.h"', "",
-         "/* 4-bit coverage, high nibble first, each row starts on a byte */",
+         "/* 1-byte nibble-RLE 4-bit coverage: ((run_len - 1) << 4) | cov (row-major, w * h pixels) */",
          f"static const uint8_t s_cov[{len(data)}] = {{"]
     for i in range(0, len(data), 20):
         o.append("    " + "".join(f"{b}," for b in data[i:i + 20]))
@@ -108,7 +131,7 @@ def main():
           "const uint8_t *t3_smooth_cov(const t3_glyph_t *g)", "{", "    return &s_cov[g->off];", "}", ""]
     OUT.write_text("\n".join(o), encoding="utf-8")
     n = sum(len(r) for _, _, r in tables)
-    print(f"{OUT.relative_to(ROOT)}: {n} glyphs, {len(data) + n * 8} B flash")
+    print(f"{OUT.relative_to(ROOT)}: {n} glyphs, s_cov={len(data)} B (raw={raw_bytes} B, saved={raw_bytes - len(data)} B), total={len(data) + n * 8} B flash")
 
 
 if __name__ == "__main__":

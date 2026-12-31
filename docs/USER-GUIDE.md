@@ -177,20 +177,17 @@ Tapping any tile briefly flashes **that tile inverted** (accent background, dark
 ```
 All changes write through the same validated path as SCPI and emit `CFG_*` audit events (`v2=1`).
 
-### `CFG_DISP` — Colour Theme, Font & `HOME` Style (`SETTINGS` → `DISPLAY`)
+### `CFG_DISP` — Colour Theme & `HOME` Style (`SETTINGS` → `DISPLAY`)
 
 ![SETTINGS page and the DISPLAY page behind it](images/ui/display_settings.png)
 
-- **`COLOR THEME`:** `[-]` / `[+]` steps through `CLASSIC` (default), `DARK`, `LIGHT`, `AMBER`, `GREEN`, and `VIOLET`. The bottom row shows the `V` / `A` / `W` colours of the theme. Alerts stay red in every theme; the `SPEC` waterfall keeps its own colours.
-- **`FONT`:** tap to switch between `PIXEL` (default, the original font) and `SMOOTH` (anti-aliased). Both use the same character positions.
+- **`COLOR THEME`:** `[-]` / `[+]` steps through 7 themes: `CLASSIC` (default), `BLACK` (pure `#000000` background/cards/graphs with crisp slate borders), `DARK`, `LIGHT`, `AMBER`, `GREEN`, and `VIOLET`. The bottom row shows the `V` / `A` / `W` colours of the theme. Alerts stay red in every theme; the `SPEC` waterfall keeps its own colours.
 - **`HOME LAYOUT`:** tap to step through `HERO` (default), `MINMAX`, and `BIG`.
 - **`HOME UNITS`:** tap to show (default) or hide the `V` / `A` / `W` letters on `HOME`.
-- All four choices are saved to `/cfg/ui.bin` about one second after the last change and survive `*RST` and power cycles. If saving fails, it is retried after 5 s, 30 s, 2 min and 10 min, then again after the next change; the event log shows `CFG_UI_ERR`. SCPI: `DISPlay:THEMe`, `DISPlay:FONT`, `DISPlay:HOME`, `DISPlay:UNITs`.
+- All three choices are saved to `/cfg/ui.bin` about one second after the last change and survive `*RST` and power cycles. If saving fails, it is retried after 5 s, 30 s, 2 min and 10 min, then again after the next change; the event log shows `CFG_UI_ERR`. SCPI: `DISPlay:THEMe`, `DISPlay:HOME`, `DISPlay:UNITs`. All UI text renders in the built-in anti-aliased Azeret Mono SemiBold font (`OFL-1.1`, 1-byte nibble-RLE compressed).
 - **Footer:** `SET` | `MENU` | `HOME`.
 
-![HOME in all six colour themes](images/ui/themes.png)
-
-![PIXEL and SMOOTH font compared](images/ui/fonts.png)
+![HOME in all seven colour themes](images/ui/themes.png)
 
 *(Pictures drawn on a PC by the firmware's UI code.)*
 
@@ -209,7 +206,7 @@ All changes write through the same validated path as SCPI and emit `CFG_*` audit
 - `ABOUT` displays firmware version (`0.5.3-scpi`), license (`AGPL-3.0-OR-LATER`), detected barometer, active rotation mode, uptime, and the canonical source repository URL (`GITHUB.COM/KSSTECH/ATE-ATORCH-T3-OPEN`, also queryable via `SYSTem:INFo:URL?`) alongside `OPEN-ATORCH-T3 INSPIRED`.
 - `SETTINGS` uses a 5-card vertical layout (`y = 22..216`):
   - `ROTATION` (left half of the first row): cycles `AUTO → 0 → 90 → 180 → 270`.
-  - `DISPLAY` (right half of the first row): opens `CFG_DISP` (colour theme, font, `HOME` layout and units).
+  - `DISPLAY` (right half of the first row): opens `CFG_DISP` (colour theme, `HOME` layout, and units).
   - `INA226 AVG` (`y = 60..98`): cycles `1 → 4 → 16 → 64 → 128`.
   - `ZERO I` (left half of the third card): captures shunt zero offset (`SENSe:CURRent:ZERO`) after [confirmation](#current-zero-confirmation).
   - `REVERSE` (right half of the third card): cycles the current direction through `AUTO`, `FIXED: ON`, and `FIXED: OFF`, and saves it on the device (`SENSe:CURRent:REVerse`). `AUTO` (default) detects the board type and shows the direction it chose. `AUTO: UNKNOWN` and the popup `BOARD NOT DETECTED` mean that the barometer didn't answer and the normal direction is used, which may be wrong. If saving fails, the direction does not change and `REVERSE NOT SAVED` appears. Use a `FIXED` setting only if Bottom → Top flow still shows a minus sign and an amber arrow. On boards that need `ON`, self-draw appears on Bottom-port supply instead of Top.

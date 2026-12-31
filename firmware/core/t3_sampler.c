@@ -1675,7 +1675,6 @@ void t3_sampler_fs_boot_init(void)
         os_mutex_post(&s_fs_mutex);
         if (rc == 0) {
             (void)t3_ui_set_theme(cfg.theme, T3_UI_SRC_BOOT);
-            (void)t3_ui_set_font(cfg.font, T3_UI_SRC_BOOT);
             (void)t3_ui_set_home_layout(cfg.home, T3_UI_SRC_BOOT);
             (void)t3_ui_set_units(cfg.units, T3_UI_SRC_BOOT);
         }
@@ -1692,7 +1691,7 @@ void t3_sampler_ui_cfg_changed(void)
 static void ui_cfg_save_tick(uint32_t now_ms)
 {
     if (!t3_ui_save_due(&s_ui_save, now_ms)) return;
-    t3_ui_cfg_t cfg = { t3_ui_get_theme(), t3_ui_get_font(), T3_HOME_DEFAULT, t3_ui_get_units() };
+    t3_ui_cfg_t cfg = { t3_ui_get_theme(), T3_HOME_DEFAULT, t3_ui_get_units() };
     (void)t3_ui_get_home_layout(&cfg.home);
     os_mutex_pend(&s_fs_mutex, 0);
     int rc = t3_ui_cfg_save(&s_fs, &cfg);
@@ -2731,17 +2730,6 @@ static int ops_get_theme(void *ctx, uint8_t *theme)
 {
     (void)ctx;
     *theme = t3_ui_get_theme();
-    return 0;
-}
-static int ops_set_font(void *ctx, uint8_t font)
-{
-    (void)ctx;
-    return t3_ui_set_font(font, 0U);
-}
-static int ops_get_font(void *ctx, uint8_t *font)
-{
-    (void)ctx;
-    *font = t3_ui_get_font();
     return 0;
 }
 static int ops_set_units(void *ctx, uint8_t on)
@@ -4574,8 +4562,6 @@ static const t3_meas_ops_t s_sampler_ops = {
     .get_home_layout      = ops_get_home_layout,
     .set_theme            = ops_set_theme,
     .get_theme            = ops_get_theme,
-    .set_font             = ops_set_font,
-    .get_font             = ops_get_font,
     .set_units            = ops_set_units,
     .get_units            = ops_get_units,
     .fs_get_status        = ops_fs_get_status,

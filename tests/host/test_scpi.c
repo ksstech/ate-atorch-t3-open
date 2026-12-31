@@ -234,7 +234,6 @@ typedef struct {
     uint16_t           rot_active_deg;
     uint8_t            home_layout;
     uint8_t            theme;
-    uint8_t            font;
     uint8_t            units;
     t3_time_state_t    time_st;
     uint32_t           now_raw_ms;
@@ -1060,8 +1059,6 @@ static int mock_get_home_layout(void *ctx, uint8_t *layout)
 
 static int mock_set_theme(void *ctx, uint8_t theme) { ((mock_state_t *)ctx)->theme = theme; return 0; }
 static int mock_get_theme(void *ctx, uint8_t *theme) { *theme = ((mock_state_t *)ctx)->theme; return 0; }
-static int mock_set_font(void *ctx, uint8_t font) { ((mock_state_t *)ctx)->font = font; return 0; }
-static int mock_get_font(void *ctx, uint8_t *font) { *font = ((mock_state_t *)ctx)->font; return 0; }
 static int mock_set_units(void *ctx, uint8_t on) { ((mock_state_t *)ctx)->units = on; return 0; }
 static int mock_get_units(void *ctx, uint8_t *on) { *on = ((mock_state_t *)ctx)->units; return 0; }
 
@@ -1682,8 +1679,6 @@ static const t3_meas_ops_t s_mock_ops = {
     .get_home_layout      = mock_get_home_layout,
     .set_theme            = mock_set_theme,
     .get_theme            = mock_get_theme,
-    .set_font             = mock_set_font,
-    .get_font             = mock_get_font,
     .set_units            = mock_set_units,
     .get_units            = mock_get_units,
     .fs_get_status        = mock_fs_get_status,
@@ -1811,7 +1806,6 @@ static void init_mock_defaults(mock_state_t *m)
     m->home_layout         = T3_HOME_DEFAULT;
     m->units               = T3_UNITS_DEFAULT;
     m->theme               = T3_THEME_DEFAULT;
-    m->font                = T3_FONT_DEFAULT;
     g_t3_dbg_level         = 0U;
 }
 
@@ -6864,35 +6858,40 @@ int main(int argc, char **argv)
                 g_pass++;
             }
 
-            /* DISPlay:THEMe / DISPlay:FONT, colour mapping, smooth glyphs & saved record */
+            /* DISPlay:THEMe (incl. BLACK), colour mapping, nibble-RLE smooth glyphs & saved record */
             {
                 init_mock_defaults(&mock);
                 send_and_expect(&ch, &cap, "DISP:THEM?\n", "CLASSIC\n");
-                send_and_expect(&ch, &cap, "DISPlay:THEMe:CATalog?\n", "CLASSIC,DARK,LIGHT,AMBER,GREEN,VIOLET\n");
+                send_and_expect(&ch, &cap, "DISPlay:THEMe:CATalog?\n", "CLASSIC,BLACK,DARK,LIGHT,AMBER,GREEN,VIOLET\n");
+                send_and_expect(&ch, &cap, "DISP:THEM black\n", "");
+                send_and_expect(&ch, &cap, "DISP:THEM?\n", "BLACK\n");
+                send_and_expect(&ch, &cap, "DISP:THEM 1\n", "");
+                send_and_expect(&ch, &cap, "DISP:THEM?\n", "BLACK\n");
                 send_and_expect(&ch, &cap, "DISP:THEM light\n", "");
                 send_and_expect(&ch, &cap, "DISP:THEM?\n", "LIGHT\n");
-                send_and_expect(&ch, &cap, "DISP:THEM 5\n", "");
+                send_and_expect(&ch, &cap, "DISP:THEM 6\n", "");
                 send_and_expect(&ch, &cap, "*RST\n", "");
                 send_and_expect(&ch, &cap, "DISP:THEM?\n", "VIOLET\n");
-                send_and_expect(&ch, &cap, "DISP:FONT?\n", "PIXEL\n");
-                send_and_expect(&ch, &cap, "DISP:FONT smooth\n", "");
-                send_and_expect(&ch, &cap, "DISP:FONT?\n", "SMOOTH\n");
-                send_and_expect(&ch, &cap, "DISP:FONT PIX\n", "");
-                send_and_expect(&ch, &cap, "DISP:FONT?\n", "PIXEL\n");
                 send_and_expect(&ch, &cap, "SYST:ERR?\n", "0,\"No error\"\n");
-                static const char *const bad[] = { "DISP:THEM 6\n", "DISP:THEM DAR\n", "DISP:THEM DARKER\n",
-                                                   "DISP:THEM 11\n", "DISP:FONT 1\n", "DISP:FONT SMOOT\n" };
+                /* Removed DISPlay:FONT returns -113 Undefined header */
+                send_and_expect(&ch, &cap, "DISP:FONT?\n", "\n");
+                send_and_expect(&ch, &cap, "SYST:ERR?\n", "-113,\"Undefined header\"\n");
+                static const char *const bad[] = { "DISP:THEM 7\n", "DISP:THEM DAR\n", "DISP:THEM DARKER\n",
+                                                   "DISP:THEM BLA\n", "DISP:THEM 11\n" };
                 for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
                     send_and_expect(&ch, &cap, bad[i], "");
                     send_and_expect(&ch, &cap, "SYST:ERR?\n", "-224,\"Illegal parameter value\"\n");
                 }
                 g_pass++;
 
-                /* CLASSIC leaves every colour alone. In the others, main text keeps >= 4.5:1 contrast
-                 * and V / A / W keep >= 4:1 on their card, and the three stay distinct. */
+                /* CLASSIC leaves every colour alone; BLACK maps page/card/graph backgrounds to pure #000000.
+                 * In all themes, main text keeps >= 4.5:1 contrast and V / A / W keep >= 4:1 on their card. */
                 for (uint32_t c = 0U; c <= 0xFFFFU; c++) {
                     assert(t3_theme_map(T3_THEME_CLASSIC, (uint16_t)c) == (uint16_t)c);
                 }
+                assert(t3_theme_map(T3_THEME_BLACK, 0x0000U) == 0x0000U); /* page bg */
+                assert(t3_theme_map(T3_THEME_BLACK, 0x0883U) == 0x0000U); /* card bg rgb565(10,18,30) */
+                assert(t3_theme_map(T3_THEME_BLACK, 0x0041U) == 0x0000U); /* graph bg rgb565(4,8,14) */
                 static const uint16_t fg[] = { 0xFDE6, 0x2F5F, 0x3F8F, /* V, A, W */
                                                0xE75E, 0x9579, 0xFA49 /* text, dim text, alert */ };
                 for (uint8_t t = 0U; t < T3_THEME_COUNT; t++) {
@@ -6913,18 +6912,74 @@ int main(int argc, char **argv)
                 }
                 g_pass++;
 
-                /* Every size has the characters readings use; glyphs clip at all four edges */
+                /* Every size has the characters readings use (incl. NO BARO in 3x3/4x4);
+                 * nibble-RLE decoder matches pixel-by-pixel reference blender across all clip edges. */
                 for (int id = 0; id < T3_SMOOTH_COUNT; id++) {
                     for (const char *p = "0123456789+-. "; *p; p++) {
                         const t3_glyph_t *g = t3_smooth_glyph(id, (uint8_t)*p);
                         assert(g && g->ch == (uint8_t)*p);
                     }
                 }
+                for (const char *p = "NO BARO"; *p; p++) {
+                    assert(t3_smooth_glyph(T3_SMOOTH_3X3, (uint8_t)*p) != NULL);
+                    assert(t3_smooth_glyph(T3_SMOOTH_4X4, (uint8_t)*p) != NULL);
+                }
                 assert(t3_smooth_glyph(T3_SMOOTH_2X2, 'h') && t3_smooth_glyph(T3_SMOOTH_MED, 'Z'));
                 assert(!t3_smooth_glyph(T3_SMOOTH_4X4, 'z') && !t3_smooth_glyph(-1, '0'));
                 assert(t3_smooth_for_scale(2, 3) == T3_SMOOTH_2X3 && t3_smooth_for_scale(5, 8) == T3_SMOOTH_5X8 &&
                        t3_smooth_for_scale(6, 8) == T3_SMOOTH_6X8 && t3_smooth_for_scale(5, 5) == -1);
                 {
+                    /* Deterministic nibble-RLE reference-equivalence & strip-clipping test */
+                    enum { GW = 9, GH = 7, SW = 16, SH = 12 };
+                    uint8_t raw[GW * GH];
+                    uint8_t rle[GW * GH];
+                    for (int i = 0; i < GW * GH; i++) {
+                        if (i < 17)      raw[i] = 0U;          /* 17-px zero run (>16, spans rows) */
+                        else if (i < 35) raw[i] = 15U;         /* 18-px solid run (>16, spans rows) */
+                        else if (i < 42) raw[i] = (uint8_t)(i - 34); /* edge alphas 1..7 */
+                        else if (i < 52) raw[i] = 10U;         /* mid-alpha run spanning row */
+                        else             raw[i] = (uint8_t)(i & 15);
+                    }
+                    int rlen = 0;
+                    for (int i = 0; i < GW * GH; ) {
+                        int run = 1;
+                        while (i + run < GW * GH && raw[i + run] == raw[i] && run < 16) run++;
+                        rle[rlen++] = (uint8_t)(((run - 1) << 4) | (raw[i] & 0x0FU));
+                        i += run;
+                    }
+                    const uint16_t bg_c = 0x18E4U, fg_c = 0xFDE6U;
+                    uint32_t f32 = ((uint32_t)fg_c | ((uint32_t)fg_c << 16)) & 0x07E0F81FU;
+                    uint16_t got[SW * SH + 2], ref[SW * SH];
+                    for (int gy = -GH - 2; gy <= SH + 2; gy += 2) {
+                        for (int gx = -GW - 2; gx <= SW + 2; gx += 3) {
+                            for (int i = 0; i < SW * SH; i++) {
+                                ref[i] = (uint16_t)(bg_c ^ (uint16_t)(i * 37));
+                                got[i + 1] = ref[i];
+                            }
+                            got[0] = got[SW * SH + 1] = 0xA55AU;
+                            t3_smooth_draw_rle(&got[1], SW, SH, gx, gy, rle, GW, GH, fg_c);
+                            assert(got[0] == 0xA55AU && got[SW * SH + 1] == 0xA55AU);
+                            for (int r = 0; r < GH; r++) {
+                                int py = gy + r;
+                                if (py < 0 || py >= SH) continue;
+                                for (int c0 = 0; c0 < GW; c0++) {
+                                    int px = gx + c0;
+                                    if (px < 0 || px >= SW) continue;
+                                    uint32_t a = raw[r * GW + c0];
+                                    if (a == 0U) continue;
+                                    if (a == 15U) {
+                                        ref[py * SW + px] = fg_c;
+                                    } else {
+                                        uint32_t wt = (a * 32U + 7U) / 15U;
+                                        uint32_t d = ((uint32_t)ref[py * SW + px] | ((uint32_t)ref[py * SW + px] << 16)) & 0x07E0F81FU;
+                                        d = ((d * (32U - wt) + f32 * wt) >> 5) & 0x07E0F81FU;
+                                        ref[py * SW + px] = (uint16_t)(d | (d >> 16));
+                                    }
+                                }
+                            }
+                            assert(memcmp(&got[1], ref, sizeof(ref)) == 0);
+                        }
+                    }
                     uint16_t px[16 * 16 + 2];
                     const t3_glyph_t *g8 = t3_smooth_glyph(T3_SMOOTH_4X4, '8');
                     for (int y = -40; y <= 20; y += 3) {
@@ -6940,15 +6995,21 @@ int main(int argc, char **argv)
 
                 uint8_t rec[T3_UI_CFG_REC_BYTES];
                 t3_ui_cfg_t c, want;
-                for (uint8_t i = 0U; i < 2U * T3_HOME_COUNT * 2U; i++) {
-                    want = (t3_ui_cfg_t){ T3_THEME_AMBER, (uint8_t)(i & 1U), (uint8_t)((i >> 1) % T3_HOME_COUNT),
-                                          (uint8_t)(i / (2U * T3_HOME_COUNT)) };
+                for (uint8_t i = 0U; i < T3_HOME_COUNT * 2U; i++) {
+                    want = (t3_ui_cfg_t){ T3_THEME_BLACK, (uint8_t)(i % T3_HOME_COUNT),
+                                          (uint8_t)(i / T3_HOME_COUNT) };
                     memset(&c, 9, sizeof(c));
                     t3_ui_cfg_encode(&want, rec);
+                    assert((rec[6] & 1U) == 0U); /* bit 0 always written as 0 */
+                    assert(t3_ui_cfg_decode(rec, &c) == 0 && memcmp(&c, &want, sizeof(c)) == 0);
+                    /* Backward compatibility: legacy /cfg/ui.bin with bit 0 = 1 (SMOOTH) still decodes */
+                    rec[6] |= 1U;
+                    rec[7] = t3_log_crc8(rec, 7U);
+                    memset(&c, 9, sizeof(c));
                     assert(t3_ui_cfg_decode(rec, &c) == 0 && memcmp(&c, &want, sizeof(c)) == 0);
                 }
                 rec[5] ^= 1U;
-                assert(t3_ui_cfg_decode(rec, &c) == -1 && c.theme == T3_THEME_AMBER);
+                assert(t3_ui_cfg_decode(rec, &c) == -1 && c.theme == T3_THEME_BLACK);
                 want.theme = T3_THEME_COUNT;
                 t3_ui_cfg_encode(&want, rec);
                 assert(t3_ui_cfg_decode(rec, &c) == -1);
@@ -8000,8 +8061,8 @@ int main(int argc, char **argv)
         assert(t3_fs_boot_mount(&s_osim.fs) == 0);
         {
             /* UI choices file: missing, written, rewritten, read back */
-            const t3_ui_cfg_t c1 = { T3_THEME_LIGHT, T3_FONT_PIXEL, T3_HOME_HERO, 1U };
-            const t3_ui_cfg_t c2 = { T3_THEME_GREEN, T3_FONT_SMOOTH, T3_HOME_BIG, 0U };
+            const t3_ui_cfg_t c1 = { T3_THEME_LIGHT, T3_HOME_HERO, 1U };
+            const t3_ui_cfg_t c2 = { T3_THEME_BLACK, T3_HOME_BIG, 0U };
             t3_ui_cfg_t c;
             assert(t3_ui_cfg_load(&s_osim.fs, &c) == -1);
             assert(t3_ui_cfg_save(&s_osim.fs, &c1) == 0);

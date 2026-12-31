@@ -25,6 +25,9 @@ typedef struct {
 
 static const theme_def_t s_themes[T3_THEME_COUNT] = {
     { "CLASSIC", 0U, { { 0U, 0U, 0U } }, { { 0U, 0U, 0U } } }, /* not mapped */
+    { "BLACK", 0U,
+      { { 0, 0, 0 }, { 0, 0, 0 }, { 14, 18, 24 }, { 56, 68, 84 }, { 148, 162, 180 }, { 206, 218, 230 }, { 255, 255, 255 } },
+      { { 255, 72, 72 }, { 255, 128, 64 }, { 255, 190, 48 }, { 255, 228, 72 }, { 56, 240, 120 }, { 46, 232, 255 }, { 255, 96, 230 } } },
     { "DARK", 0U,
       { { 0, 0, 0 }, { 16, 16, 16 }, { 32, 32, 32 }, { 64, 64, 64 }, { 140, 140, 140 }, { 188, 188, 188 }, { 255, 255, 255 } },
       { { 255, 72, 72 }, { 255, 128, 80 }, { 255, 184, 40 }, { 255, 228, 90 }, { 72, 224, 120 }, { 72, 196, 255 }, { 240, 120, 230 } } },
@@ -155,44 +158,88 @@ const t3_glyph_t *t3_smooth_glyph(int id, uint8_t ch)
     return NULL;
 }
 
-void t3_smooth_draw(uint16_t *buf, int strip_w, int strip_h, int x, int y,
-                    const t3_glyph_t *g, uint16_t fg)
+void t3_smooth_draw_rle(uint16_t *buf, int strip_w, int strip_h,
+                        int gx, int gy, const uint8_t *rle, int w, int h, uint16_t fg)
 {
-    if (!buf || !g || g->w == 0U) return;
-    const uint8_t *cov = t3_smooth_cov(g);
-    int stride = ((int)g->w + 1) / 2;
-    int gx = x + g->x, gy = y + g->y;
+    if (!buf || !rle || w <= 0 || h <= 0) return;
+    if (gy >= strip_h || gy + h <= 0 || gx >= strip_w || gx + w <= 0) return;
+
     /* 565 spread over 32 bits so all three channels blend in one multiply */
     uint32_t f = ((uint32_t)fg | ((uint32_t)fg << 16)) & 0x07E0F81FU;
-    for (int row = 0; row < (int)g->h; row++, cov += stride) {
-        int py = gy + row;
-        if (py < 0 || py >= strip_h) continue;
-        uint16_t *dst = &buf[py * strip_w];
-        for (int col = 0; col < (int)g->w; col++) {
-            uint32_t a = (col & 1) ? (cov[col >> 1] & 0x0FU) : (uint32_t)(cov[col >> 1] >> 4);
-            int px = gx + col;
-            if (a == 0U || px < 0 || px >= strip_w) continue;
-            if (a == 15U) {
-                dst[px] = fg;
-                continue;
+    int row = 0, col = 0;
+    int rem_px = w * h;
+    const uint8_t *p = rle;
+
+    while (rem_px > 0) {
+        uint8_t tok = *p++;
+        int run = (int)(tok >> 4) + 1;
+        uint32_t a = (uint32_t)(tok & 0x0FU);
+        if (run > rem_px) run = rem_px;
+        rem_px -= run;
+
+        if (a == 0U) {
+            col += run;
+            while (col >= w) {
+                col -= w;
+                row++;
             }
-            uint32_t w = (a * 32U + 7U) / 15U; /* 0..32 */
-            uint32_t d = ((uint32_t)dst[px] | ((uint32_t)dst[px] << 16)) & 0x07E0F81FU;
-            d = ((d * (32U - w) + f * w) >> 5) & 0x07E0F81FU;
-            dst[px] = (uint16_t)(d | (d >> 16));
+            if (gy + row >= strip_h) break;
+            continue;
+        }
+
+        while (run > 0) {
+            int seg = w - col;
+            if (seg > run) seg = run;
+            int py = gy + row;
+            if (py >= strip_h) return;
+            if (py >= 0) {
+                int x0 = gx + col;
+                int x1 = x0 + seg;
+                if (x0 < 0) x0 = 0;
+                if (x1 > strip_w) x1 = strip_w;
+                if (x0 < x1) {
+                    uint16_t *dst = &buf[py * strip_w];
+                    if (a == 15U) {
+                        for (int px = x0; px < x1; px++) dst[px] = fg;
+                    } else {
+                        uint32_t wt = (a * 32U + 7U) / 15U; /* 0..32 */
+                        uint32_t inv = 32U - wt;
+                        uint32_t fw = f * wt;
+                        for (int px = x0; px < x1; px++) {
+                            uint32_t d = ((uint32_t)dst[px] | ((uint32_t)dst[px] << 16)) & 0x07E0F81FU;
+                            d = ((d * inv + fw) >> 5) & 0x07E0F81FU;
+                            dst[px] = (uint16_t)(d | (d >> 16));
+                        }
+                    }
+                }
+            }
+            col += seg;
+            run -= seg;
+            if (col >= w) {
+                col = 0;
+                row++;
+            }
         }
     }
 }
 
+void t3_smooth_draw(uint16_t *buf, int strip_w, int strip_h, int x, int y,
+                    const t3_glyph_t *g, uint16_t fg)
+{
+    if (!g || g->w == 0U || g->h == 0U) return;
+    t3_smooth_draw_rle(buf, strip_w, strip_h, x + g->x, y + g->y,
+                       t3_smooth_cov(g), (int)g->w, (int)g->h, fg);
+}
+
 /* --- Saved choice --- */
 
-/* Byte 5 = theme; byte 6: bit 0 = font, bits 1-2 = HOME layout, bit 3 = units shown */
+/* Byte 5 = theme; byte 6: bit 0 = reserved (0 on save, ignored on load), bits 1-2 = HOME layout, bit 3 = units */
 void t3_ui_cfg_encode(const t3_ui_cfg_t *cfg, uint8_t out[T3_UI_CFG_REC_BYTES])
 {
     out[0] = 'T'; out[1] = '3'; out[2] = 'U'; out[3] = 'I';
     out[4] = 2U; /* record version */
     out[5] = cfg->theme;
-    out[6] = (uint8_t)((cfg->font & 1U) | ((cfg->home & 3U) << 1) | (cfg->units ? 8U : 0U));
+    out[6] = (uint8_t)(((cfg->home & 3U) << 1) | (cfg->units ? 8U : 0U));
     out[7] = t3_log_crc8(out, 7U);
 }
 
@@ -202,7 +249,7 @@ int t3_ui_cfg_decode(const uint8_t rec[T3_UI_CFG_REC_BYTES], t3_ui_cfg_t *cfg)
     if (memcmp(rec, "T3UI", 4U) != 0 || rec[4] != 2U || rec[7] != t3_log_crc8(rec, 7U) || rec[6] > 15U) {
         return -1;
     }
-    const t3_ui_cfg_t c = { rec[5], (uint8_t)(rec[6] & 1U), (uint8_t)((rec[6] >> 1) & 3U), (uint8_t)(rec[6] >> 3) };
+    const t3_ui_cfg_t c = { rec[5], (uint8_t)((rec[6] >> 1) & 3U), (uint8_t)(rec[6] >> 3) };
     if (c.theme >= T3_THEME_COUNT || c.home >= T3_HOME_COUNT) return -1;
     *cfg = c;
     return 0;
