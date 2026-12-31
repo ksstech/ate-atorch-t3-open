@@ -899,6 +899,8 @@ class T3BleGateway:
         self._server: Optional[asyncio.AbstractServer] = None
         self._desync = False
         self.rejected_log_lines = 0
+        self._ble_holdoff_until_mono = 0.0
+        self._ble_release_ev = asyncio.Event()
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -1154,6 +1156,35 @@ class T3BleGateway:
                 line = raw.decode("ascii", errors="replace").strip()
                 if not line:
                     continue
+                up_line = line.upper()
+                if up_line.startswith(("SYST:GATE:BLE:", "SYSTEM:GATEWAY:BLE:")):
+                    tail_cmd = up_line.split(":BLE:", 1)[1]
+                    if tail_cmd.startswith(("REL", "RELEASE")):
+                        parts_rel = tail_cmd.split()
+                        sec = min(max(int(float(parts_rel[1])) if len(parts_rel) > 1 else 1800, 0), 7200)
+                        if sec > 0:
+                            self._ble_holdoff_until_mono = time.monotonic() + sec
+                            self._ble_release_ev.set()
+                            LOG.warning("BLE link released for %ds by local gateway command", sec)
+                        else:
+                            self._ble_holdoff_until_mono = 0.0
+                            self._ble_release_ev.clear()
+                        writer.write(f"OK,{sec}\n".encode("ascii"))
+                        await writer.drain()
+                        continue
+                    if tail_cmd.startswith(("RES", "RESUME")):
+                        self._ble_holdoff_until_mono = 0.0
+                        self._ble_release_ev.clear()
+                        LOG.warning("BLE link holdoff cleared by local gateway command")
+                        writer.write(b"OK,0\n")
+                        await writer.drain()
+                        continue
+                    if tail_cmd.startswith(("STAT?", "STATUS?")):
+                        rem = max(0, int(round(self._ble_holdoff_until_mono - time.monotonic())))
+                        st_lbl = "RELEASED" if rem > 0 else ("CONNECTED" if self._ble_connected else "STANDBY")
+                        writer.write(f"{st_lbl},{rem}\n".encode("ascii"))
+                        await writer.drain()
+                        continue
                 if not self._ble_connected:
                     writer.write(b"BLE not connected\r\n")
                     await writer.drain()
@@ -1285,8 +1316,9 @@ class T3BleGateway:
 
                 stop_task = asyncio.create_task(self._stop.wait())
                 disc_task = asyncio.create_task(disconnected.wait())
+                rel_task = asyncio.create_task(self._ble_release_ev.wait())
                 _, pending = await asyncio.wait(
-                    {stop_task, disc_task}, return_when=asyncio.FIRST_COMPLETED
+                    {stop_task, disc_task, rel_task}, return_when=asyncio.FIRST_COMPLETED
                 )
                 for t in pending:
                     t.cancel()
@@ -1315,6 +1347,13 @@ class T3BleGateway:
             client_cls = BleakClient
 
         while not self._stop.is_set():
+            if time.monotonic() < self._ble_holdoff_until_mono:
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            self._ble_release_ev.clear()
             await self._ble_connect_once(client_cls)
             if not self._stop.is_set():
                 base = max(0.0, self.cfg.reconnect_delay_sec)

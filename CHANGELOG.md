@@ -8,6 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **In-Daemon Timed BLE Handover Commands in Pi Gateway (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`, `docs/scpi/pi-gateway.md`):**
+  - Added local gateway-level commands `SYSTem:GATEway:BLE:REL [<seconds>]` (`0..7200`, default `1800`), `SYSTem:GATEway:BLE:RES`, and `SYSTem:GATEway:BLE:STAT?` (`RELEASED|CONNECTED|STANDBY,<remaining_s>`) so the Unified Bench Instrument Portal (`ate-bench-portal`) can release the Pi's BLE NUS link within `< 50 ms` for direct iPad/Mac/Bluefy WebBLE use without stopping `t3-ble-gateway@.service`, and automatically resume Pi BLE polling when the timer expires.
 - **Web Console `SYSTem:LOCK` Controls & Host `test-ui` Padlock/Heal Verification (`web/console.html`, `docs/scpi/web-console.md`, `tests/host/test_web_console.py`, `tests/host/ui_render.c`):**
   - Added a top-bar **`LOCK`** status pill (`LOCK:OFF` / red `LOCK:<REASON>`) and `>= 48 px` `Lock Meter Touch` / `Unlock Meter Touch` (`SYSTem:LOCK ON|OFF`) buttons with live `SYSTem:LOCK:REASon?` readout in `web/console.html`, backed by static/JS assertions in `tests/host/test_web_console.py`.
   - Extended `tests/host/ui_render.c` across all 7 themes (`s_ui_missing_glyphs == 0`) to assert steady/flashing top-bar padlock pixel colors (`rgb565_fixed` white-on-red contrast on `LIGHT` and `BLACK`) and `safety_refresh` (`heal_begin`/`heal_gaps`) margin-noise self-healing on `PAGE_MENU`, `PAGE_SETTINGS`, `PAGE_HELP`, and `PAGE_CFG_DISP`.

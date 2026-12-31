@@ -43,6 +43,10 @@ Coexistence on the gateway host:
 - **Optional RFC 5424 UDP Syslog forwarding:** disabled by default (`[syslog] enabled = false`); enable in `/etc/t3-ble-gateway.conf` by setting `enabled = true` and `host`:
   `<PRI>1 YYYY-MM-DDTHH:MM:SS.mmmZ t3-<MAC12HEX> t3-fw - - - src=<SRC> tag=<TAG> v1=<V1> v2=<V2> synced=<0|1>`
 - **Local `6E400005` (`T3A1`) `.wav` capture:** decodes per-packet IMA-ADPCM / PCM16 into `/var/lib/t3-audio/` (`0700`, atomic `*.tmp` → `fsync` → `.wav`, `latest.wav` symlink for complete captures, retention pruning). Never uploads audio automatically.
+- **In-daemon timed BLE handover (`SYSTem:GATEway:BLE:*`):** local gateway commands intercepted directly on the TCP SCPI port (never forwarded to the meter) so a browser WebBLE / Bluefy client or bench portal can take over the single-central BLE NUS link without stopping `t3-ble-gateway@.service`:
+  - `SYSTem:GATEway:BLE:REL [<seconds>]` (`SYST:GATE:BLE:REL`, `0..7200`, default `1800`): drops the active BlueZ BLE connection within `< 50 ms`, holds off reconnect polling for `<seconds>` (`0` clears holdoff), and replies `OK,<seconds>\n`. While released, forwarded meter commands reply `BLE not connected\r\n` (`t3-scpi-healthcheck.py` continues to exit `0`).
+  - `SYSTem:GATEway:BLE:RES` (`SYST:GATE:BLE:RES`): clears any active holdoff immediately so background BLE reconnect resumes, and replies `OK,0\n`.
+  - `SYSTem:GATEway:BLE:STAT?` (`SYST:GATE:BLE:STAT?`): returns `<RELEASED|CONNECTED|STANDBY>,<remaining_s>\n`.
 
 ## 4. Configuration Reference (`/etc/t3-ble-gateway.conf`)
 

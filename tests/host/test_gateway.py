@@ -1153,6 +1153,55 @@ class TestSongIdCli(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_gateway_ble_timed_release_and_resume(self):
+        async def _scenario():
+            cfg = gw_mod.GatewayConfig(
+                mac="AA:BB:CC:DD:EE:09",
+                bind_host="127.0.0.1",
+                port=0,
+                audio_enabled=False,
+                enable_log_notify=False,
+                imu_cal_enabled=False,
+                instance="unit-rel",
+            )
+            gw = gw_mod.T3BleGateway(cfg)
+            gw._ble_connected = True
+            srv = await asyncio.start_server(gw.handle_tcp_client, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            try:
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                w.write(b"SYST:GATE:BLE:STAT?\n")
+                await w.drain()
+                st0 = (await asyncio.wait_for(r.readline(), 2.0)).decode().strip()
+                self.assertEqual(st0, "CONNECTED,0")
+
+                w.write(b"SYST:GATE:BLE:REL 1800\n")
+                await w.drain()
+                rel_ans = (await asyncio.wait_for(r.readline(), 2.0)).decode().strip()
+                self.assertEqual(rel_ans, "OK,1800")
+                self.assertTrue(gw._ble_release_ev.is_set())
+
+                w.write(b"SYST:GATE:BLE:STAT?\n")
+                await w.drain()
+                st1 = (await asyncio.wait_for(r.readline(), 2.0)).decode().strip()
+                self.assertTrue(st1.startswith("RELEASED,"))
+                rem = int(st1.split(",", 1)[1])
+                self.assertGreater(rem, 1790)
+
+                w.write(b"SYST:GATE:BLE:RES\n")
+                await w.drain()
+                res_ans = (await asyncio.wait_for(r.readline(), 2.0)).decode().strip()
+                self.assertEqual(res_ans, "OK,0")
+                self.assertFalse(gw._ble_release_ev.is_set())
+                w.close()
+                await w.wait_closed()
+            finally:
+                srv.close()
+                await srv.wait_closed()
+                gw.sink.close()
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
