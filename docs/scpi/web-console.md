@@ -65,7 +65,7 @@ Then open `http://192.0.2.10:8088/console.html` in Safari (the console automatic
 - **Safe Confirmation Modals (1-Second Hold):**
   - **`ZERO I` (`SENSe:CURRent:ZERO`):** Opens a prominent **`ZERO CURRENT?`** modal instructing **`Remove the load first`** and requires a continuous `1.0 s` press-and-hold (`Cancel` aborts with zero SCPI traffic).
   - **`RESET STATS`**, **`Start Flash Log`**, **`Stop Flash Log`**, and **`Clear Flash Log`** also require a `1.0 s` hold-to-confirm modal.
-- **Controls, Events & Raw SCPI:** Quick settings for `INA226 AVG` (`1..128`), `SAMPling:RATE` (`10..500 Hz`), `DEADband`, `CURRent:REVerse` (`AUTO / ON / OFF` + live `BOARD?` readout), `DISPlay:ROTation`, `DISPlay:HOME` (`HERO / MINMAX`), `DISPlay:TEXT` operator popup test/clear, live Event Log (`6E400004` or `SYST:LOG:POP?`), and a raw SCPI terminal with shortcut queries (`*IDN?`, `SYST:ERR?`, `SYST:DIAG:MEM:PEAK?`, `SYST:DIAG:STACk?`, `DATA:LOG:STAT?`, `DIAG:OTA:LAST?`).
+- **Controls, Events & Raw SCPI:** Quick settings for `INA226 AVG` (`1..128`), `SAMPling:RATE` (`10..500 Hz`), `DEADband`, `CURRent:REVerse` (`AUTO / ON / OFF` + live `BOARD?` readout), `DISPlay:ROTation`, `DISPlay:HOME` (`HERO / MINMAX / BIG`), `DISPlay:TEXT` operator popup test/clear, live Event Log (`6E400004` or `SYST:LOG:POP?`), and a raw SCPI terminal with shortcut queries (`*IDN?`, `SYST:ERR?`, `SYST:DIAG:MEM:PEAK?`, `SYST:DIAG:STACk?`, `DATA:LOG:STAT?`, `DIAG:OTA:LAST?`).
 
 ---
 
