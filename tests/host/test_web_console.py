@@ -138,6 +138,13 @@ class TestWebAssetsAndConsole(unittest.TestCase):
             "DISP:THEM",
             "DISP:UNIT",
             "BLACK",
+            'id="pLock"',
+            'id="bLockOn"',
+            'id="bLockOff"',
+            "SYST:LOCK ON",
+            "SYST:LOCK OFF",
+            "SYST:LOCK?",
+            "SYST:LOCK:REAS?",
         ):
             self.assertIn(needle, html)
 

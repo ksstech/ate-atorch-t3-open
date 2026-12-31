@@ -14,7 +14,8 @@
 static u16     s_fb[DISP_W * DISP_H];
 static int     s_ax, s_ay, s_aw;
 static jmp_buf s_stop;
-static int     s_ticks;
+static int     s_ticks, s_dly_count;
+static void   (*s_on_dly)(void);
 static uint32_t s_now_ms = 120000U, s_tick_ms; /* the clock stands still unless s_tick_ms is set */
 static u32     s_keys;
 static int     s_zeroed;
@@ -42,7 +43,14 @@ static struct lcd_interface s_fake_lcd = { NULL, fake_area, fake_draw };
 struct lcd_interface *lcd_get_hdl(void) { return &s_fake_lcd; }
 void lcd_wait_busy(void) {}
 void lcd_write_cmd(u32 cmd, u8 *buf, u32 len) { (void)cmd; (void)buf; (void)len; }
-void os_time_dly(int ticks) { (void)ticks; s_now_ms += s_tick_ms; if (--s_ticks <= 0) longjmp(s_stop, 1); }
+void os_time_dly(int ticks)
+{
+    (void)ticks;
+    s_now_ms += s_tick_ms;
+    s_dly_count++;
+    if (s_on_dly) s_on_dly();
+    if (--s_ticks <= 0) longjmp(s_stop, 1);
+}
 void udelay(u32 us) { (void)us; }
 unsigned long jiffies_msec(void) { return s_now_ms; }
 unsigned long jiffies_usec(void) { return s_now_ms * 1000UL; }
@@ -282,6 +290,7 @@ static uint8_t help_diag(void *c) { (void)c; return 1U; }
 static void run_ui(int ticks)
 {
     s_ticks = ticks;
+    s_dly_count = 0;
     if (setjmp(s_stop) == 0) ui_task(NULL);
 }
 
@@ -386,6 +395,93 @@ static void check_zero_dialog(const char *dir, uint8_t theme)
     CHECK(s_zeroed == 1 && memcmp(home, s_fb, sizeof(home)) == 0);
 }
 
+/* Top-bar red padlock: steady red + inverted white-on-red blink contrast across all 7 themes */
+static void check_lock_padlock(const char *dir, uint8_t theme)
+{
+    const u16 k_steady_red = rgb565_fixed(235, 32, 32);
+    const u16 k_flash_bg   = rgb565_fixed(200, 20, 20);
+    const u16 k_flash_fg   = rgb565_fixed(255, 255, 255);
+    const u16 k_bar_bg     = rgb565(12, 24, 42);
+    const int bx = LOCK_ICO_X + 3;
+
+    set_page(PAGE_HOME);
+    (void)t3_ui_set_home_layout(T3_HOME_HERO, 1U);
+    s_red_badges = 1U;
+    s_lock_blinking = 0U;
+    s_lock_flash = 0U;
+    s_need_full_clear = 1;
+    run_ui(20);
+    shot(dir, theme, "LOCK_STEADY");
+    CHECK(s_fb[12 * DISP_W + (bx + 1)] == k_steady_red);
+    CHECK(s_fb[12 * DISP_W + (bx + 5)] == k_bar_bg); /* keyhole */
+
+    /* Blocked input triggers inverted white-on-red blink (must stay crisp on LIGHT & BLACK) */
+    s_tick_ms = 10U;
+    on_blocked_input();
+    run_ui(2);
+    CHECK(s_lock_flash == 1U);
+    shot(dir, theme, "LOCK_BLINK");
+    CHECK(s_fb[LOCK_ICO_Y * DISP_W + LOCK_ICO_X] == k_flash_bg);
+    CHECK(s_fb[12 * DISP_W + (bx + 5)] == k_flash_bg); /* keyhole */
+    CHECK(s_fb[12 * DISP_W + (bx + 1)] == k_flash_fg);
+    CHECK(s_fb[15 * DISP_W + (bx + 9)] == k_flash_fg);
+
+    /* Advance past LOCK_BLINK_MS into un-inverted blink phase, then past all blink steps */
+    run_ui(16);
+    CHECK(s_lock_flash == 0U);
+    CHECK(s_fb[12 * DISP_W + (bx + 1)] == k_steady_red);
+    run_ui(90);
+    CHECK(s_lock_blinking == 0U && s_lock_flash == 0U);
+    s_tick_ms = 0U;
+    s_red_badges = 0U;
+}
+
+/* Periodic safety_refresh (heal_begin / heal_gaps at T3_UI_CACHE_SAFETY_TICKS) heals gap noise */
+static u16 s_heal_ref_fb[DISP_W * DISP_H];
+static int s_heal_stage;
+
+static void safety_heal_dly_cb(void)
+{
+    if (s_dly_count == 10) {
+        memcpy(s_heal_ref_fb, s_fb, sizeof(s_heal_ref_fb));
+        /* Inject 0xA5A5 sentinel noise into unpainted margins and inter-tile gaps */
+        for (int y = 22; y <= 23; y++) {
+            for (int x = 0; x < DISP_W; x++) s_fb[y * DISP_W + x] = 0xA5A5U;
+        }
+        for (int y = 214; y <= 217; y++) {
+            for (int x = 0; x < DISP_W; x++) s_fb[y * DISP_W + x] = 0xA5A5U;
+        }
+        for (int y = 26; y < 210; y++) {
+            s_fb[y * DISP_W + 119] = 0xA5A5U;
+        }
+        s_heal_stage = 1;
+    } else if (s_dly_count == (int)T3_UI_CACHE_SAFETY_TICKS - 1) {
+        /* Normal cached ticks before safety_refresh must not clear margins (no blink) */
+        CHECK(s_fb[22 * DISP_W + 10] == 0xA5A5U);
+        s_heal_stage = 2;
+    } else if (s_dly_count == (int)T3_UI_CACHE_SAFETY_TICKS + 1) {
+        /* Crossing tick == T3_UI_CACHE_SAFETY_TICKS runs heal_begin()/heal_gaps() */
+        CHECK(s_heal == NULL);
+        CHECK(memcmp(s_fb, s_heal_ref_fb, sizeof(s_fb)) == 0);
+        s_heal_stage = 3;
+    }
+}
+
+static void check_safety_heal(void)
+{
+    static const ui_page_t k_pages[4] = { PAGE_MENU, PAGE_SETTINGS, PAGE_HELP, PAGE_CFG_DISP };
+
+    for (size_t pi = 0U; pi < 4U; pi++) {
+        set_page(k_pages[pi]);
+        s_heal_stage = 0;
+        s_on_dly = safety_heal_dly_cb;
+        run_ui((int)T3_UI_CACHE_SAFETY_TICKS + 2);
+        s_on_dly = NULL;
+        CHECK(s_heal_stage == 3);
+    }
+    set_page(PAGE_HOME);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -446,6 +542,8 @@ int main(int argc, char **argv)
         s_red_badges = 0U;
         check_home(dir, theme);
         check_zero_dialog(dir, theme);
+        check_lock_padlock(dir, theme);
+        check_safety_heal();
         s_popup_rem = 42U;
         s_popup_text = "CONNECT LOAD|THEN TAP";
         run_ui(20);

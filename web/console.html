@@ -105,6 +105,7 @@ a{color:var(--cy)}
       <span class="pill" id="pBoard">BOARD:?</span>
       <span class="pill" id="pRev">REV:?</span>
       <span class="pill" id="pLog">LOG:OFF</span>
+      <span class="pill" id="pLock">LOCK:OFF</span>
       <span class="pill" id="pErr">ERR:0</span>
       <button class="warn" id="bZeroTop" disabled>ZERO I</button>
     </div>
@@ -379,6 +380,18 @@ a{color:var(--cy)}
           </label>
           <button class="pri" id="bDispApply" style="margin-top:22px" disabled>Apply Display</button>
           <button id="bSyncAll" style="margin-top:22px" disabled>Sync All From Device</button>
+        </div>
+      </div>
+
+      <div class="subcard">
+        <h3>Local Touch &amp; Button Lock (`SYSTem:LOCK`)</h3>
+        <div class="row">
+          <button class="warn" id="bLockOn" disabled>Lock Meter Touch (SYST:LOCK ON)</button>
+          <button class="ok" id="bLockOff" disabled>Unlock Meter Touch (SYST:LOCK OFF)</button>
+        </div>
+        <div class="mono" id="lockStat" style="font-size:15px;color:var(--tx2)">Lock: OFF (NONE)</div>
+        <div style="color:var(--tx2);font-size:14px">
+          Shows a blinking red padlock on the meter. <code>REMOTE</code> lock also clears automatically on BLE disconnect, <code>*RST</code>, or a <code>3 s</code> continuous touch hold on the meter.
         </div>
       </div>
 
@@ -686,7 +699,8 @@ const query = (cmd, ms = 3000) => execScpi(cmd, true, ms);
 const CONN_BTNS = [
   'bDisc', 'bZeroTop', 'bLoadLogG', 'bLogRef', 'bLoadLogL', 'bLogCfg',
   'bLogStart', 'bLogStop', 'bLogClear', 'bZeroI', 'bRstStats', 'bAcqApply',
-  'bRevApply', 'bDispApply', 'bSyncAll', 'bPopShow', 'bPopClr', 'bEvPoll', 'bRawSend'
+  'bRevApply', 'bDispApply', 'bSyncAll', 'bLockOn', 'bLockOff', 'bPopShow',
+  'bPopClr', 'bEvPoll', 'bRawSend'
 ];
 function setConnUI(ok, info) {
   connected = ok;
@@ -700,6 +714,9 @@ function setConnUI(ok, info) {
     pollInFlight = false;
     $('evSrc').textContent = 'IDLE';
     $('evSrc').className = 'pill';
+    $('pLock').textContent = 'LOCK:OFF';
+    $('pLock').className = 'pill';
+    $('lockStat').textContent = 'Lock: OFF (NONE)';
   }
 }
 
@@ -844,6 +861,17 @@ async function refreshLoggerStatus() {
   return kv;
 }
 
+async function refreshLockStatus() {
+  try {
+    const lk = (await query('SYST:LOCK?')).trim();
+    const reas = (await query('SYST:LOCK:REAS?')).trim() || 'NONE';
+    const on = lk === '1';
+    $('pLock').textContent = on ? ('LOCK:' + reas) : 'LOCK:OFF';
+    $('pLock').className = on ? 'pill bad' : 'pill';
+    $('lockStat').textContent = on ? `Lock: ON (${reas})` : 'Lock: OFF (NONE)';
+  } catch (_) {}
+}
+
 async function syncConfig() {
   try {
     const idn = (await query('*IDN?')).trim();
@@ -885,6 +913,7 @@ async function syncConfig() {
     } catch (_) {}
 
     await refreshLoggerStatus();
+    await refreshLockStatus();
     try {
       const msz = (await query('DATA:LOG:MAXS?')).trim();
       if (parseInt(msz, 10) >= 16384) $('lgMax').value = msz;
@@ -911,6 +940,7 @@ async function pollSlowTelemetry() {
       $('mMem').textContent = `${mem[0]} / ${mem[2]} B`;
     }
     await refreshLoggerStatus();
+    await refreshLockStatus();
     if (evAutoPoll && !bleEvt) {
       for (let k = 0; k < 4; k++) {
         const ev = (await query('SYST:LOG:POP?')).trim();
@@ -1339,6 +1369,15 @@ $('bDispApply').onclick = async () => {
   } catch (e) { logScpi('Disp err: ' + e.message); }
 };
 $('bSyncAll').onclick = () => syncConfig();
+
+$('bLockOn').onclick = async () => {
+  try { await send('SYST:LOCK ON'); await refreshLockStatus(); }
+  catch (e) { logScpi('Lock ON err: ' + e.message); }
+};
+$('bLockOff').onclick = async () => {
+  try { await send('SYST:LOCK OFF'); await refreshLockStatus(); }
+  catch (e) { logScpi('Lock OFF err: ' + e.message); }
+};
 
 $('bPopShow').onclick = async () => {
   try {
