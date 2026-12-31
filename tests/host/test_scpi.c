@@ -2073,11 +2073,17 @@ static int ota_sim_enter_commit(void *ctx, const t3_ota_commit_plan_t *plan) {
 }
 static void ota_sim_stop_periph(void *ctx) { (void)ctx; }
 static void ota_sim_paint_comm(void *ctx) { (void)ctx; s_osim.paints++; }
+static int ota_sim_storage_is_protected(void)
+{
+    return t3_fs_delete(&s_osim.fs, "/ota/stage.bin") == -221 && t3_fs_delete(&s_osim.fs, "ota//stage.bin") == -221 &&
+           t3_fs_format(&s_osim.fs) == -221;
+}
 static uint32_t s_ota_pauses, s_ota_cancel_in; /* cancel a verify at the n-th pause */
 static void ota_sim_delay_ms(void *ctx, uint32_t ms)
 {
     (void)ctx; (void)ms;
     s_ota_pauses++;
+    assert(ota_sim_storage_is_protected()); /* what SCPI could try while a verify or install runs */
     if (s_ota_cancel_in && --s_ota_cancel_in == 0U) s_osim.ota.cancel = 1U;
 }
 static int ota_scpi_begin(void *ctx, uint32_t tl, uint32_t crc, uint8_t cl) {
@@ -7672,6 +7678,7 @@ int main(int argc, char **argv)
         t3_ota_view_t view;
         t3_ota_get_view(&s_osim.ota, 0U, &view);
         assert(view.phase == T3_OTA_PH_UPLOAD && view.done_b == 162U); /* too early is not a failure */
+        assert(ota_sim_storage_is_protected());
         send_and_expect(&och, &ocap, "SYST:OTA:ABOR\n", "");
         t3_ota_get_view(&s_osim.ota, 0U, &view);
         assert(view.phase == T3_OTA_PH_NONE);
@@ -7754,6 +7761,27 @@ int main(int argc, char **argv)
         assert(s_osim.mem[T3_OTA_SLOT_BASE] == head_byte);
         g_pass++;
 
+        /* 4c. The package changes after the check: the running firmware must stay untouched */
+        const uint32_t slot_used = T3_OTA_RES_BACKUP_BASE - T3_OTA_SLOT_BASE; /* above: temporary space */
+        uint8_t *slot_before = (uint8_t *)malloc(slot_used);
+        assert(slot_before != NULL);
+        memcpy(slot_before, s_osim.mem + T3_OTA_SLOT_BASE, slot_used);
+        const uint32_t erases = s_osim.erase_calls;
+        sick = &s_osim.mem[s_osim.ota.extents[s_osim.ota.extent_cnt - 1U].flash_addr];
+        *sick ^= 0x01U;
+        assert(ota_sim_storage_is_protected());
+        assert(t3_ota_commit(&s_osim.ota) == -200 && s_osim.erase_calls == erases && s_osim.reboots == 0U);
+        assert(memcmp(slot_before, s_osim.mem + T3_OTA_SLOT_BASE, slot_used) == 0);
+        t3_ota_get_view(&s_osim.ota, 0U, &view);
+        assert(view.phase == T3_OTA_PH_FAILED && strcmp(view.detail, "package_changed") == 0);
+        assert(t3_ota_commit(&s_osim.ota) == -200 && s_osim.ota.state == T3_OTA_ERROR);
+        free(slot_before);
+        *sick ^= 0x01U;
+        s_osim.ota.state = T3_OTA_STAGING; /* instead of another upload */
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) == 0);
+        s_osim.paints = 0U;
+        g_pass++;
+
         send_and_expect(&och, &ocap, "SYST:OTA:COMM\n", "");
         send_and_expect(&och, &ocap, "SYST:ERR?\n", "0,\"No error\"\n");
         assert(s_osim.paints == 1U && s_osim.reboots == 1U && s_osim.wdt_pets > 0U);
@@ -7770,6 +7798,13 @@ int main(int argc, char **argv)
         free(t3o1);
         free(new_app);
         free(oem_res);
+
+        /* A new upload that does not fit: the package it replaced must not stay installable */
+        s_osim.ota.state = T3_OTA_VERIFIED;
+        assert(t3_ota_begin(&s_osim.ota, T3_FS_SIZE_BYTES - 16384U, 0U, 0U) == -257);
+        assert(s_osim.ota.state == T3_OTA_IDLE && t3_ota_commit(&s_osim.ota) == -200 && s_osim.reboots == 1U);
+        assert(t3_fs_format(&s_osim.fs) == 0); /* protection ended with the package */
+        g_pass++;
         free(old_app);
         g_pass += 4;
     }

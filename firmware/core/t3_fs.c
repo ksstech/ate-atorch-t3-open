@@ -304,6 +304,7 @@ void t3_fs_init(t3_fs_engine_t *fs, const t3_fs_ops_t *ops, void *ops_ctx)
 int t3_fs_boot_mount(t3_fs_engine_t *fs)
 {
     if (!fs || !fs->ops) return -1;
+    fs->ota_staged = 0U; /* an update does not survive a restart */
     if (fs->mounted) {
         (void)lfs_unmount(&fs->lfs);
         fs->mounted = 0U;
@@ -375,7 +376,7 @@ int t3_fs_unmount(t3_fs_engine_t *fs)
 int t3_fs_format(t3_fs_engine_t *fs)
 {
     if (!fs || !fs->ops) return -200;
-    if (fs->log_active) {
+    if (fs->log_active || fs->ota_staged) {
         return -221;
     }
     fs_lock(fs);
@@ -590,7 +591,8 @@ int t3_fs_delete(t3_fs_engine_t *fs, const char *path)
         return -224;
     }
     if (!fs->mounted) return -200;
-    if (is_protected_active_log_path(fs, norm)) {
+    if (is_protected_active_log_path(fs, norm) ||
+        (fs->ota_staged && strcmp(norm, T3_FS_OTA_STAGE_PATH) == 0)) {
         return -221;
     }
 

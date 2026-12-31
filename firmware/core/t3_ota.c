@@ -794,7 +794,16 @@ int t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t
     }
     ota_close_file(ota);
 
+    /* A package verified earlier is gone from here on, also when this upload cannot start */
+    ota->state = T3_OTA_IDLE;
+    ota->fail = T3_OTA_REQ_NONE;
+    ota->total_len = 0U;
+    ota->written_bytes = 0U;
+    ota->dcrc0_valid = 0U;
+    ota->extent_cnt = 0U;
+
     ota_fs_lock(ota);
+    ota->fs->ota_staged = 0U;
     (void)t3_fs_delete(ota->fs, T3_OTA_STAGE_PATH);
     if (clear_logs) {
         (void)t3_fs_delete(ota->fs, "/log/meas.bin");
@@ -824,6 +833,7 @@ int t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t
     }
     err = lfs_file_opencfg(&ota->fs->lfs, &ota->file, T3_OTA_STAGE_PATH,
                            LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC, &ota->fs->fcfg);
+    if (err == 0) ota->fs->ota_staged = 1U; /* until ABORt, the next BEGin or the restart */
     ota_fs_unlock(ota);
     if (err != 0) {
         return -200;
@@ -1235,6 +1245,28 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     return rc;
 }
 
+/* Is the flash that the install is going to read still the verified package? */
+static int ota_package_intact(t3_ota_t *ota, uint8_t *io_buf)
+{
+    uint32_t crc = 0U, done = 0U;
+    for (uint32_t i = 0U; i < ota->extent_cnt; i++) {
+        uint32_t addr = ota->extents[i].flash_addr;
+        uint32_t rem = ota->extents[i].byte_len;
+        while (rem > 0U) {
+            uint32_t ch = (rem > 256U) ? 256U : rem;
+            if (ota->ops->raw_read(ota->ops_ctx, addr, io_buf, ch) != 0) return 0;
+            crc = fast_crc32(crc, io_buf, ch);
+            addr += ch;
+            rem -= ch;
+            done += ch;
+            if ((done & 0x7FFFU) == 0U && ota->ops->delay_ms) ota->ops->delay_ms(ota->ops_ctx, 10U);
+        }
+    }
+    return (done == ota->comp_len && crc == ota->comp_crc32) ? 1 : 0;
+}
+
+#define OTA_RC_CHANGED (-250) /* internal, reported as -200 */
+
 static int ota_commit_run(t3_ota_t *ota)
 {
     if (!ota || ota->state != T3_OTA_VERIFIED || !ota->ops ||
@@ -1430,7 +1462,8 @@ static int ota_commit_run(t3_ota_t *ota)
         ota->ops->delay_ms(ota->ops_ctx, 50U);
     }
 
-    int crc = ota->ops->enter_ram_commit(ota->ops_ctx, plan);
+    /* Last check before the running firmware is erased. From then on there is no way back. */
+    int crc = ota_package_intact(ota, plan->io_buf) ? ota->ops->enter_ram_commit(ota->ops_ctx, plan) : OTA_RC_CHANGED;
     /* On real target enter_ram_commit() reboots and never returns; on error/host unfreeze UI */
     if (ota->ops->hide_committing) {
         ota->ops->hide_committing(ota->ops_ctx);
@@ -1449,7 +1482,12 @@ int t3_ota_commit(t3_ota_t *ota)
     int rc = ota_commit_run(ota);
     if (rc != 0) { /* the old firmware is still running */
         char why[32];
-        snprintf(why, sizeof(why), (rc == -257) ? "too_big" : "error_%d", rc);
+        if (rc == OTA_RC_CHANGED) {
+            snprintf(why, sizeof(why), "package_changed");
+            rc = -200;
+        } else {
+            snprintf(why, sizeof(why), (rc == -257) ? "too_big" : "error_%d", rc);
+        }
         if (ota->state == T3_OTA_COMMITTING) ota->state = T3_OTA_ERROR;
         ota_set_failed(ota, T3_OTA_REQ_INSTALL, why);
     }
@@ -1488,6 +1526,7 @@ int t3_ota_abort(t3_ota_t *ota)
     ota_close_file(ota);
     if (ota->fs && ota->fs->mounted) {
         ota_fs_lock(ota);
+        ota->fs->ota_staged = 0U;
         (void)t3_fs_delete(ota->fs, T3_OTA_STAGE_PATH);
         ota_fs_unlock(ota);
     }

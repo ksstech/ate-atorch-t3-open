@@ -53,7 +53,7 @@ extern "C" {
 #define T3_OTA_SCRAMBLE_KEY     0x8D07U
 
 #define T3_OTA_STAGE_DIR        "/ota"
-#define T3_OTA_STAGE_PATH       "/ota/stage.bin"
+#define T3_OTA_STAGE_PATH       T3_FS_OTA_STAGE_PATH
 #define T3_OTA_MAX_EXTENTS      184U
 #define T3_OTA_LZMA_DICT_MAX    32768U
 #define T3_OTA_LZMA_PROBS_MAX   (1846U + (768U << 3)) /* lc+lp <= 3 -> 7,990 uint16_t (15,980 B) */
