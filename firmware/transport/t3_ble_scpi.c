@@ -249,6 +249,8 @@ static __attribute__((noinline)) void scpi_task(void *priv)
             }
         }
 
+        t3_sampler_ota_poll();
+
         /* Priority 2: rate-limited (<= 10 notifies/s, 1 per turn) 6E400004 event log notify.
          * Peek -> notify -> consume-on-success guarantees zero transport drops on BLE_BUFFER_FULL. */
         uint32_t now_ms = t3_now_ms();

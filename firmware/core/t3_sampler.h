@@ -10,6 +10,7 @@
 #include "t3_evlog.h"
 #include "t3_vib.h"
 #include "t3_mic.h"
+#include "t3_ota.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -121,6 +122,11 @@ void t3_sampler_evlog_consume(const t3_evlog_peek_tok_t *tok, uint8_t delivered)
 /* v0.6.0 Phase 3: LittleFS boot mount & Priority-4 background flush pump (t3_scpi task) */
 void t3_sampler_fs_boot_init(void);
 void t3_sampler_fs_flush_tick(uint32_t now_ms);
+
+/* Update screen: view (lock-free), request a step (t3_ota_req_t), run it (t3_scpi task) */
+void t3_sampler_ota_get_view(t3_ota_view_t *out);
+void t3_sampler_ota_request(uint8_t req);
+void t3_sampler_ota_poll(void);
 
 /* v0.6.0 Phase 6: BLE central peer-MAC allowlist hooks */
 int     t3_sampler_ble_acl_on_connect(uint8_t addr_type, const uint8_t peer_le6[6]);

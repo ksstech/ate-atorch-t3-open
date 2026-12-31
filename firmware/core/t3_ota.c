@@ -830,6 +830,7 @@ int t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t
     }
 
     ota->file_open = 1U;
+    ota->fail = T3_OTA_REQ_NONE;
     ota->state = T3_OTA_STAGING;
     ota->total_len = total_len;
     ota->expected_file_crc32 = file_crc32;
@@ -895,8 +896,36 @@ int t3_ota_pos(const t3_ota_t *ota, char *buf, size_t cap)
     return 0;
 }
 
+/* The same CRCs with small tables, 4 bits at a time. Not for the RAM commit code, which must not read
+ * tables from flash. */
+static uint32_t fast_crc32(uint32_t crc, const uint8_t *buf, uint32_t len)
+{
+    static const uint32_t t[16] = {
+        0x00000000U, 0x1DB71064U, 0x3B6E20C8U, 0x26D930ACU, 0x76DC4190U, 0x6B6B51F4U, 0x4DB26158U, 0x5005713CU,
+        0xEDB88320U, 0xF00F9344U, 0xD6D6A3E8U, 0xCB61B38CU, 0x9B64C2B0U, 0x86D3D2D4U, 0xA00AE278U, 0xBDBDF21CU
+    };
+    uint32_t c = ~crc;
+    while (len--) {
+        c ^= *buf++;
+        c = (c >> 4) ^ t[c & 15U];
+        c = (c >> 4) ^ t[c & 15U];
+    }
+    return ~c;
+}
+
+static uint16_t fast_crc16(uint16_t crc, uint8_t b)
+{
+    static const uint16_t t[16] = {
+        0x0000U, 0x1021U, 0x2042U, 0x3063U, 0x4084U, 0x50A5U, 0x60C6U, 0x70E7U,
+        0x8108U, 0x9129U, 0xA14AU, 0xB16BU, 0xC18CU, 0xD1ADU, 0xE1CEU, 0xF1EFU
+    };
+    crc = (uint16_t)((crc << 4) ^ t[(crc >> 12) ^ (b >> 4)]);
+    return (uint16_t)((crc << 4) ^ t[(crc >> 12) ^ (b & 15U)]);
+}
+
 typedef struct {
     uint32_t out_len;
+    uint32_t app_len;   /* expected, for the progress; 0 = do not report */
     uint32_t app_crc32;
     uint16_t dcrc1;
     uint16_t dcrc0;
@@ -906,12 +935,14 @@ typedef struct {
 static int dryrun_emit_byte(void *ctx, uint8_t b)
 {
     ota_dryrun_ctx_t *d = (ota_dryrun_ctx_t *)ctx;
-    d->app_crc32 = ota_crc32_update(d->app_crc32, &b, 1U);
-    d->dcrc1 = ota_crc16_xmodem_step(d->dcrc1, b);
-    d->dcrc0 = ota_crc16_xmodem_step(d->dcrc0, b);
+    d->app_crc32 = fast_crc32(d->app_crc32, &b, 1U);
+    d->dcrc1 = fast_crc16(d->dcrc1, b);
+    d->dcrc0 = fast_crc16(d->dcrc0, b);
     d->out_len++;
     if ((d->out_len & 0x3FFFU) == 0U && d->ota && d->ota->ops && d->ota->ops->delay_ms) {
+        if (d->app_len) d->ota->pct = (uint8_t)(10U + (d->out_len / 1024U) * 90U / (d->app_len / 1024U + 1U));
         d->ota->ops->delay_ms(d->ota->ops_ctx, 10U);
+        if (d->ota->cancel) return -1;
     }
     return 0;
 }
@@ -923,8 +954,7 @@ static int verify_raw_nor_read(void *ctx, uint32_t abs_addr, uint8_t *buf, uint3
     return ota->ops->raw_read(ota->ops_ctx, abs_addr, buf, len);
 }
 
-static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR_SIZE],
-                                       uint8_t *io_buf)
+static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR_SIZE])
 {
     ota_close_file(ota);
     ota_fs_lock(ota);
@@ -960,15 +990,11 @@ static int ota_extract_extents_and_hdr(t3_ota_t *ota, uint8_t hdr_raw[T3_OTA_HDR
                              (uint32_t)(f.off - 1U);
         uint32_t avail_blk = T3_FS_BLOCK_SIZE - (uint32_t)f.off;
         uint32_t more = ((rem - 1U) < avail_blk) ? (rem - 1U) : avail_blk;
-        uint32_t left = more;
-        while (left > 0U) {
-            uint32_t ch = (left > 256U) ? 256U : left;
-            if (lfs_file_read(&ota->fs->lfs, &f, io_buf, (lfs_size_t)ch) != (lfs_ssize_t)ch) {
-                (void)lfs_file_close(&ota->fs->lfs, &f);
-                ota_fs_unlock(ota);
-                return -5;
-            }
-            left -= ch;
+        /* Only the block address is needed: the content is read and checked from the raw flash later */
+        if (more > 0U && lfs_file_seek(&ota->fs->lfs, &f, (lfs_soff_t)more, LFS_SEEK_CUR) < 0) {
+            (void)lfs_file_close(&ota->fs->lfs, &f);
+            ota_fs_unlock(ota);
+            return -5;
         }
         uint32_t span = 1U + more;
         if (ota->extent_cnt > 0U &&
@@ -1008,7 +1034,7 @@ static void ota_prepare_head_entries(uint8_t head_plain[T3_OTA_APP_HEAD_SIZE],
     wr_le16(&head_plain[64 + 0], hcrc2);
 }
 
-int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, size_t dcap)
+static int ota_verify_run(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, size_t dcap)
 {
     if (!ota || !ota->fs || !ota->fs->mounted || !ota->ops || !ota->ops->raw_read) {
         if (detail && dcap) snprintf(detail, dcap, "not_ready");
@@ -1040,7 +1066,7 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     t3_mem_probe();
 
     uint8_t hdr_raw[T3_OTA_HDR_SIZE];
-    int rc = ota_extract_extents_and_hdr(ota, hdr_raw, io_buf);
+    int rc = ota_extract_extents_and_hdr(ota, hdr_raw);
     if (rc != 0) {
         free(dict_buf); free(probs_buf); free(io_buf);
         if (detail && dcap) snprintf(detail, dcap, "extent_err_%d", rc);
@@ -1085,12 +1111,17 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
                 if (detail && dcap) snprintf(detail, dcap, "raw_read_err");
                 return -1;
             }
-            raw_crc = ota_crc32_update(raw_crc, io_buf, ch);
+            raw_crc = fast_crc32(raw_crc, io_buf, ch);
             addr += ch;
             rem -= ch;
             raw_done += ch;
             if ((raw_done & 0x7FFFU) == 0U && ota->ops->delay_ms) {
+                ota->pct = (uint8_t)((raw_done / 1024U) * 10U / (comp_len / 1024U + 1U));
                 ota->ops->delay_ms(ota->ops_ctx, 10U);
+                if (ota->cancel) {
+                    free(dict_buf); free(probs_buf); free(io_buf);
+                    return -1;
+                }
             }
         }
     }
@@ -1117,6 +1148,7 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     ota_dryrun_ctx_t dr;
     memset(&dr, 0, sizeof(dr));
     dr.ota = ota;
+    dr.app_len = app_len;
     uint8_t head_scr[T3_OTA_APP_HEAD_SIZE];
     uint8_t head_plain[T3_OTA_APP_HEAD_SIZE];
     uint8_t can_cache_dcrc0 = 0U;
@@ -1173,7 +1205,37 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
     return 0;
 }
 
-int t3_ota_commit(t3_ota_t *ota)
+static void ota_set_failed(t3_ota_t *ota, uint8_t step, const char *detail)
+{
+    snprintf(ota->fail_detail, sizeof(ota->fail_detail), "%.31s", detail);
+    ota->fail = step;
+}
+
+int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, size_t dcap)
+{
+    char why[64] = "";
+    /* Asked too early (nothing uploaded, or still uploading): an error reply, but not a failed update */
+    uint8_t complete = (ota && (ota->state == T3_OTA_STAGING || ota->state == T3_OTA_VERIFIED) &&
+                        ota->total_len != 0U && ota->written_bytes == ota->total_len) ? 1U : 0U;
+    if (complete) {
+        ota->pct  = 0U;
+        ota->fail = T3_OTA_REQ_NONE;
+        ota->busy = T3_OTA_REQ_VERIFY;
+    }
+    int rc = ota_verify_run(ota, out_info, why, sizeof(why));
+    if (complete) {
+        if (rc != 0) {
+            ota->state = T3_OTA_STAGING; /* a package that passed before must not stay installable */
+            if (ota->cancel) snprintf(why, sizeof(why), "cancelled");
+            ota_set_failed(ota, T3_OTA_REQ_VERIFY, why);
+        }
+        ota->busy = T3_OTA_REQ_NONE;
+    }
+    if (detail && dcap) snprintf(detail, dcap, "%s", why);
+    return rc;
+}
+
+static int ota_commit_run(t3_ota_t *ota)
 {
     if (!ota || ota->state != T3_OTA_VERIFIED || !ota->ops ||
         !ota->ops->raw_read || !ota->ops->res_backup_erase_4k ||
@@ -1379,6 +1441,47 @@ int t3_ota_commit(t3_ota_t *ota)
     return crc;
 }
 
+int t3_ota_commit(t3_ota_t *ota)
+{
+    if (!ota || ota->state != T3_OTA_VERIFIED) return -200;
+    ota->fail = T3_OTA_REQ_NONE;
+    ota->busy = T3_OTA_REQ_INSTALL;
+    int rc = ota_commit_run(ota);
+    if (rc != 0) { /* the old firmware is still running */
+        char why[32];
+        snprintf(why, sizeof(why), (rc == -257) ? "too_big" : "error_%d", rc);
+        if (ota->state == T3_OTA_COMMITTING) ota->state = T3_OTA_ERROR;
+        ota_set_failed(ota, T3_OTA_REQ_INSTALL, why);
+    }
+    ota->busy = T3_OTA_REQ_NONE;
+    return rc;
+}
+
+void t3_ota_get_view(const t3_ota_t *ota, uint8_t pending, t3_ota_view_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ota) return;
+    uint8_t busy = ota->busy ? ota->busy : pending;
+    out->done_b  = ota->written_bytes;
+    out->total_b = ota->total_len;
+    if (busy == T3_OTA_REQ_VERIFY) {
+        out->phase = T3_OTA_PH_VERIFY;
+        out->pct   = ota->busy ? ota->pct : 0U;
+    } else if (busy == T3_OTA_REQ_INSTALL || (ota->state == T3_OTA_COMMITTING && !ota->fail)) {
+        out->phase = T3_OTA_PH_INSTALL;
+    } else if (ota->fail || ota->state == T3_OTA_ERROR) {
+        out->phase = T3_OTA_PH_FAILED;
+        out->fail  = ota->fail;
+        snprintf(out->detail, sizeof(out->detail), "%.31s", ota->fail ? ota->fail_detail : "storage_error");
+    } else if (ota->state == T3_OTA_VERIFIED) {
+        out->phase = T3_OTA_PH_READY;
+    } else if (ota->state == T3_OTA_STAGING) {
+        out->phase = (out->done_b >= out->total_b) ? T3_OTA_PH_UPLOADED : T3_OTA_PH_UPLOAD;
+        out->pct   = out->total_b ? (uint8_t)((uint64_t)out->done_b * 100U / out->total_b) : 0U;
+    }
+}
+
 int t3_ota_abort(t3_ota_t *ota)
 {
     if (!ota) return -1;
@@ -1389,6 +1492,7 @@ int t3_ota_abort(t3_ota_t *ota)
         ota_fs_unlock(ota);
     }
     ota->state = T3_OTA_IDLE;
+    ota->fail = T3_OTA_REQ_NONE;
     ota->total_len = 0U;
     ota->expected_file_crc32 = 0U;
     ota->written_bytes = 0U;

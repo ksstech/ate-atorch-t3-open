@@ -2073,7 +2073,13 @@ static int ota_sim_enter_commit(void *ctx, const t3_ota_commit_plan_t *plan) {
 }
 static void ota_sim_stop_periph(void *ctx) { (void)ctx; }
 static void ota_sim_paint_comm(void *ctx) { (void)ctx; s_osim.paints++; }
-static void ota_sim_delay_ms(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+static uint32_t s_ota_pauses, s_ota_cancel_in; /* cancel a verify at the n-th pause */
+static void ota_sim_delay_ms(void *ctx, uint32_t ms)
+{
+    (void)ctx; (void)ms;
+    s_ota_pauses++;
+    if (s_ota_cancel_in && --s_ota_cancel_in == 0U) s_osim.ota.cancel = 1U;
+}
 static int ota_scpi_begin(void *ctx, uint32_t tl, uint32_t crc, uint8_t cl) {
     ota_sim_t *s = (ota_sim_t *)ctx;
     if (!s->diag_unlocked && !s->ota_armed) return -221;
@@ -7663,7 +7669,12 @@ int main(int argc, char **argv)
         cap_clear(&ocap);
         t3_scpi_chan_feed(&och, (const uint8_t *)"SYST:OTA:VER?\n", 14);
         assert(strncmp(ocap.buf, "0,", 2) == 0);
+        t3_ota_view_t view;
+        t3_ota_get_view(&s_osim.ota, 0U, &view);
+        assert(view.phase == T3_OTA_PH_UPLOAD && view.done_b == 162U); /* too early is not a failure */
         send_and_expect(&och, &ocap, "SYST:OTA:ABOR\n", "");
+        t3_ota_get_view(&s_osim.ota, 0U, &view);
+        assert(view.phase == T3_OTA_PH_NONE);
         assert(s_osim.ota.state == T3_OTA_IDLE && s_osim.ota_armed == 0U);
         g_pass++;
 
@@ -7702,6 +7713,46 @@ int main(int argc, char **argv)
         assert(strncmp(ocap.buf, "1,98304,", 8) == 0);
         assert(s_osim.ota.extent_cnt >= 16U);
         assert(s_osim.ota.dcrc0_valid == 1U);
+
+        /* 4b. What the update screen shows; a package that no longer verifies cannot be installed */
+        t3_ota_get_view(&s_osim.ota, 0U, &view);
+        assert(view.phase == T3_OTA_PH_READY && s_osim.ota.pct > 90U && s_osim.ota.pct <= 100U);
+        t3_ota_get_view(&s_osim.ota, T3_OTA_REQ_INSTALL, &view);
+        assert(view.phase == T3_OTA_PH_INSTALL);
+        uint8_t *sick = &s_osim.mem[s_osim.ota.extents[0].flash_addr + 100U];
+        *sick ^= 0x10U;
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) != 0);
+        t3_ota_get_view(&s_osim.ota, 0U, &view);
+        assert(view.phase == T3_OTA_PH_FAILED && view.fail == T3_OTA_REQ_VERIFY);
+        assert(strcmp(view.detail, "comp_crc_mismatch") == 0);
+        assert(t3_ota_commit(&s_osim.ota) == -200 && s_osim.paints == 0U && s_osim.reboots == 0U);
+        *sick ^= 0x10U;
+        t3_ota_get_view(&s_osim.ota, T3_OTA_REQ_VERIFY, &view);
+        assert(view.phase == T3_OTA_PH_VERIFY && view.pct == 0U);
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) == 0);
+        /* Cancelled during the raw check and during decompression, then verified again */
+        s_ota_pauses = 0U;
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) == 0 && s_ota_pauses > 2U);
+        const uint32_t cancel_at[2] = { 1U, s_ota_pauses };
+        for (uint32_t i = 0U; i < 2U; i++) {
+            s_ota_cancel_in = cancel_at[i];
+            assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) != 0 && s_ota_cancel_in == 0U);
+            t3_ota_get_view(&s_osim.ota, 0U, &view);
+            assert(view.phase == T3_OTA_PH_FAILED && strcmp(view.detail, "cancelled") == 0);
+            s_osim.ota.cancel = 0U;
+        }
+        assert(t3_ota_verify(&s_osim.ota, NULL, NULL, 0U) == 0);
+        /* An install that cannot start leaves the old firmware and says so */
+        uint8_t head_byte = s_osim.mem[T3_OTA_SLOT_BASE];
+        uint8_t head_copy[32];
+        memcpy(head_copy, s_osim.mem + T3_OTA_SLOT_BASE, sizeof(head_copy));
+        memset(s_osim.mem + T3_OTA_SLOT_BASE, 0, sizeof(head_copy));
+        assert(t3_ota_commit(&s_osim.ota) != 0 && s_osim.paints == 0U);
+        t3_ota_get_view(&s_osim.ota, 0U, &view);
+        assert(view.phase == T3_OTA_PH_FAILED && view.fail == T3_OTA_REQ_INSTALL);
+        memcpy(s_osim.mem + T3_OTA_SLOT_BASE, head_copy, sizeof(head_copy));
+        assert(s_osim.mem[T3_OTA_SLOT_BASE] == head_byte);
+        g_pass++;
 
         send_and_expect(&och, &ocap, "SYST:OTA:COMM\n", "");
         send_and_expect(&och, &ocap, "SYST:ERR?\n", "0,\"No error\"\n");

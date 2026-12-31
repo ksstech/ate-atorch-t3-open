@@ -1992,6 +1992,7 @@ void t3_sampler_reset_defaults(void)
     t3_audio_cap_hard_abort();
     t3_ui_disarm_rec_reason((uint8_t)T3_REC_ARM_REASON_RST);
     t3_ui_disarm_ota();
+    s_ota.cancel = 1U; /* a running verify ends within a moment */
     os_mutex_pend(&s_ota_mutex, 0);
     (void)t3_ota_abort(&s_ota);
     os_mutex_post(&s_ota_mutex);
@@ -4258,12 +4259,59 @@ static void ota_ensure_init(void)
     }
 }
 
+/* Verify takes seconds of computing, so it runs in its own task with a lower priority than the UI. The screen,
+ * touch, Bluetooth and, for a verify started on the meter, SCPI keep working meanwhile. Only the t3_scpi task
+ * starts it. */
+static volatile uint8_t     s_ota_vfy_run = 0U;
+static OS_SEM               s_ota_vfy_sem;
+static int                  s_ota_vfy_rc;
+static t3_ota_verify_info_t s_ota_vfy_info;
+static char                 s_ota_vfy_detail[64];
+
+static void ota_verify_job(void)
+{
+    os_mutex_pend(&s_ota_mutex, 0);
+    memset(&s_ota_vfy_info, 0, sizeof(s_ota_vfy_info));
+    s_ota_vfy_detail[0] = '\0';
+    s_ota_vfy_rc = t3_ota_verify(&s_ota, &s_ota_vfy_info, s_ota_vfy_detail, sizeof(s_ota_vfy_detail));
+    os_mutex_post(&s_ota_mutex);
+    if (s_ota_vfy_rc != 0) {
+        t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "OTA_ERR", T3_OTA_REQ_VERIFY, (int32_t)s_ota_vfy_rc);
+    }
+    s_ota_vfy_run = 0U;
+}
+
+static void ota_verify_task(void *priv)
+{
+    (void)priv;
+    for (;;) {
+        os_sem_pend(&s_ota_vfy_sem, 0);
+        ota_verify_job();
+    }
+}
+
+static void ota_verify_start(void)
+{
+    static uint8_t s_task_ok = 0U;
+    if (s_ota_vfy_run) return; /* the caller gets the result of the running one */
+    ota_ensure_init();
+    s_ota.cancel  = 0U;
+    s_ota_vfy_run = 1U;
+    if (!s_task_ok) { /* created for the first update, so its stack takes no memory before */
+        os_sem_create(&s_ota_vfy_sem, 0);
+        s_task_ok = (task_create(ota_verify_task, NULL, "t3_ota") == 0) ? 1U : 0U;
+    }
+    if (s_task_ok) os_sem_post(&s_ota_vfy_sem);
+    else ota_verify_job(); /* no memory for the task: slower for everything else, but it works */
+}
+
 static int ops_ota_begin(void *ctx, uint32_t total_len, uint32_t file_crc32, uint8_t clear_logs)
 {
     (void)ctx;
     if (!t3_sampler_diag_is_unlocked() && !t3_ui_is_ota_armed(NULL)) {
         return -221;
     }
+    if (s_ota_vfy_run) return -200;
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_begin(&s_ota, total_len, file_crc32, clear_logs);
@@ -4274,6 +4322,7 @@ static int ops_ota_begin(void *ctx, uint32_t total_len, uint32_t file_crc32, uin
 static int ops_ota_data(void *ctx, uint32_t offset, const char *b64_str, size_t b64_len)
 {
     (void)ctx;
+    if (s_ota_vfy_run) return -200;
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int seq_mm = 0;
@@ -4285,6 +4334,7 @@ static int ops_ota_data(void *ctx, uint32_t offset, const char *b64_str, size_t 
 static int ops_ota_pos(void *ctx, char *buf, size_t cap)
 {
     (void)ctx;
+    if (s_ota_vfy_run) return t3_ota_pos(&s_ota, buf, cap); /* nothing in it changes meanwhile */
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_pos(&s_ota, buf, cap);
@@ -4295,14 +4345,11 @@ static int ops_ota_pos(void *ctx, char *buf, size_t cap)
 static int ops_ota_verify(void *ctx, char *buf, size_t cap)
 {
     (void)ctx;
-    os_mutex_pend(&s_ota_mutex, 0);
-    ota_ensure_init();
-    t3_ota_verify_info_t info;
-    char detail[64];
-    memset(&info, 0, sizeof(info));
-    detail[0] = '\0';
-    int rc = t3_ota_verify(&s_ota, &info, detail, sizeof(detail));
-    os_mutex_post(&s_ota_mutex);
+    ota_verify_start();
+    while (s_ota_vfy_run) os_time_dly(2);
+    const t3_ota_verify_info_t info = s_ota_vfy_info;
+    const char *detail = s_ota_vfy_detail;
+    int rc = s_ota_vfy_rc;
     if (rc == 0) {
         snprintf(buf, cap, "1,%lu,0x%08X,0x%04X,%lu,\"%s\"",
                  (unsigned long)info.app_len,
@@ -4319,6 +4366,7 @@ static int ops_ota_verify(void *ctx, char *buf, size_t cap)
 static int ops_ota_commit(void *ctx)
 {
     (void)ctx;
+    if (s_ota_vfy_run) return -200;
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_commit(&s_ota);
@@ -4330,6 +4378,7 @@ static int ops_ota_abort(void *ctx)
 {
     (void)ctx;
     t3_ui_disarm_ota();
+    s_ota.cancel = 1U; /* a running verify ends within a moment */
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_abort(&s_ota);
@@ -4341,11 +4390,47 @@ static int ops_ota_status(void *ctx, char *buf, size_t cap)
 {
     (void)ctx;
     uint8_t armed = (t3_sampler_diag_is_unlocked() || t3_ui_is_ota_armed(NULL)) ? 1U : 0U;
+    if (s_ota_vfy_run) return t3_ota_status(&s_ota, armed, buf, cap);
     os_mutex_pend(&s_ota_mutex, 0);
     ota_ensure_init();
     int rc = t3_ota_status(&s_ota, armed, buf, cap);
     os_mutex_post(&s_ota_mutex);
     return rc;
+}
+
+/* --- Update screen on the meter: the UI task asks, the t3_scpi task starts it as for a command --- */
+static volatile uint8_t s_ota_req = T3_OTA_REQ_NONE;
+
+void t3_sampler_ota_get_view(t3_ota_view_t *out)
+{
+    /* s_ota is all zero (= idle) until the first OTA command */
+    t3_ota_get_view(&s_ota, s_ota_vfy_run ? (uint8_t)T3_OTA_REQ_VERIFY : s_ota_req, out);
+}
+
+void t3_sampler_ota_request(uint8_t req)
+{
+    if (s_ota_req != T3_OTA_REQ_NONE) return;
+    s_ota_req = req;
+    t3_ble_scpi_wake_tx();
+}
+
+void t3_sampler_ota_poll(void)
+{
+    uint8_t req = s_ota_req;
+    if (req == T3_OTA_REQ_NONE) return;
+    int rc = 0;
+    t3_sampler_log_event(T3_EVSEV_NOTICE, T3_EVSRC_SYS, "OTA_LOCAL", (int32_t)req, 0);
+    if (req == T3_OTA_REQ_VERIFY) {
+        ota_verify_start(); /* logs a failure itself */
+    } else if (req == T3_OTA_REQ_INSTALL) {
+        rc = ops_ota_commit(NULL); /* reboots; returns only on an error */
+    } else if (req == T3_OTA_REQ_CANCEL) {
+        rc = ops_ota_abort(NULL);
+    }
+    s_ota_req = T3_OTA_REQ_NONE;
+    if (rc != 0) {
+        t3_sampler_log_event(T3_EVSEV_WARN, T3_EVSRC_SYS, "OTA_ERR", (int32_t)req, (int32_t)rc);
+    }
 }
 
 static int ops_diag_ota_spiprobe(void *ctx, char *buf, size_t cap)

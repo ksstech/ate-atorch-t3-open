@@ -27,6 +27,24 @@ This guide describes every on-device screen, touch gesture, footer bar, and phys
 - `LEFT KEY` and `RIGHT KEY` in the dialog mean the same two buttons as in the table above, also when the screen is rotated.
 - `SENSe:CURRent:ZERO` over SCPI still zeroes immediately, without the dialog.
 
+### Firmware Update Screen
+While firmware is sent to the meter over Bluetooth, an update screen covers every page. It follows the update no matter whether the app or the meter starts a step.
+
+![Firmware update screen: uploading, upload complete, verifying, ready to install, installing, verify failed](images/ui/ota_update.png)
+
+| Step | On screen | What you can do |
+|---|---|---|
+| **Upload** | Progress, size and time left; `UPLOAD PAUSED` when Bluetooth disconnects or no data arrives for `10 s` | `CANCEL` |
+| **Upload complete** | `VERIFY` | Tap `VERIFY` to check the file, or verify it from the app |
+| **Verifying** | Progress | Wait; nothing is installed yet |
+| **Ready to install** | `INSTALL` | Hold `INSTALL` for `1 s`. The meter installs the firmware and restarts. Do not unplug it |
+| **Failed** | The reason | `RETRY` after a failed check, or `CANCEL` |
+
+- `CANCEL` has to be held for `1 s`. It deletes the uploaded file and turns `OTA ARM` off.
+- `INSTALL` on the meter does not need `OTA ARM` or a Bluetooth connection.
+- The meter keeps measuring and answering commands while it verifies a file. Only an app that starts the check itself has to wait for its result.
+- The physical buttons do nothing here, except pressing both for the bootloader. The buttons on the screen are off while the meter is locked; a `REMOTE` lock can still be cleared with the `3 s` touch hold.
+
 ### Touch Gestures
 - **Horizontal swipe left / right (`> 40 px`):** Cycle forward / backward through the screen ring.
 - **Footer bar (`y >= 214`, 3 equal zones):** Context-sensitive actions listed under each screen below.

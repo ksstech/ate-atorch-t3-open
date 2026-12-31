@@ -159,9 +159,39 @@ typedef struct {
     uint32_t             extent_cnt;
     t3_ota_extent_t      extents[T3_OTA_MAX_EXTENTS];
     char                 last_detail[64];
+    volatile uint8_t     busy;          /* t3_ota_req_t: verify or install running */
+    volatile uint8_t     pct;           /* progress of the verify step */
+    volatile uint8_t     cancel;        /* set by another task: end a running verify soon */
+    volatile uint8_t     fail;          /* t3_ota_req_t: step that failed, cleared by the next one */
+    char                 fail_detail[32];
 } t3_ota_t;
 
+/* Steps of an update, as started from the update screen on the meter */
+typedef enum { T3_OTA_REQ_NONE = 0, T3_OTA_REQ_VERIFY, T3_OTA_REQ_INSTALL, T3_OTA_REQ_CANCEL } t3_ota_req_t;
+
+/* What the update screen shows */
+typedef enum {
+    T3_OTA_PH_NONE = 0,   /* no update: normal pages */
+    T3_OTA_PH_UPLOAD,
+    T3_OTA_PH_UPLOADED,   /* complete, not verified yet */
+    T3_OTA_PH_VERIFY,
+    T3_OTA_PH_READY,      /* verified, can be installed */
+    T3_OTA_PH_INSTALL,
+    T3_OTA_PH_FAILED
+} t3_ota_phase_t;
+
+typedef struct {
+    uint8_t  phase;       /* t3_ota_phase_t */
+    uint8_t  pct;         /* of the upload or verify step */
+    uint8_t  fail;        /* t3_ota_req_t, NONE = the upload itself failed */
+    uint32_t done_b;
+    uint32_t total_b;
+    char     detail[32];  /* reason of a failure */
+} t3_ota_view_t;
+
 void t3_ota_init(t3_ota_t *ota, t3_fs_engine_t *fs, const t3_ota_ops_t *ops, void *ops_ctx);
+/* Lock-free: a verify holds the OTA mutex for many seconds. pending = step requested, not started yet. */
+void t3_ota_get_view(const t3_ota_t *ota, uint8_t pending, t3_ota_view_t *out);
 int  t3_ota_begin(t3_ota_t *ota, uint32_t total_len, uint32_t file_crc32, uint8_t clear_logs);
 int  t3_ota_data(t3_ota_t *ota, uint32_t offset, const char *b64_str, size_t b64_len,
                  int *out_seq_mismatch);

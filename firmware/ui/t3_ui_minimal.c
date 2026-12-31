@@ -396,6 +396,30 @@ static uint8_t   s_tp_in_zdlg      = 0U; /* current touch began while the dialog
 static uint8_t   s_tp_zero_hold    = 0U; /* current touch started a hold on the ZERO button */
 static uint16_t  s_zdlg_fill       = 0U; /* progress on screen, px */
 
+/* Firmware update screen: covers every page from the first byte received until install or CANCEL */
+#define OTA_BTN_Y      180
+#define OTA_BTN_W      108
+#define OTA_BTN_H      46
+#define OTA_HOLD_MS    1000U
+#define OTA_STALL_MS   10000U
+enum { OTA_BTN_NONE = 0, OTA_BTN_CANCEL, OTA_BTN_ACTION };
+typedef struct {
+    t3_ota_view_t v;
+    uint8_t  paused;       /* upload stalled or disconnected */
+    uint8_t  linked;
+    uint8_t  locked;
+    char     line1[30], line2[30];
+} ota_scr_t;
+static ota_scr_t s_ota_scr;                /* as on screen; phase NONE = not shown */
+static uint8_t   s_ota_btn       = 0U;     /* button under the finger since it went down */
+static uint8_t   s_ota_btn_phase = 0U;
+static uint32_t  s_ota_btn_ms, s_ota_btn_seen_ms;
+static uint16_t  s_ota_fill      = 0U;     /* progress of the hold on screen, px */
+static uint8_t   s_tp_in_ota     = 0U;     /* current touch began on the update screen */
+static uint32_t  s_ota_rx_b, s_ota_rx_ms;  /* last upload progress */
+static uint32_t  s_ota_t0_b, s_ota_t0_ms;  /* start of the time estimate */
+static uint32_t  s_ota_txt_ms;
+
 /* Gated DIAGS synthetic event queue */
 typedef enum {
     DIAG_EV_NONE = 0,
@@ -3373,6 +3397,252 @@ static void render_settings(const t3_meas_snapshot_t *snap, const t3_ble_link_in
     draw_footer("MENU", "HOME", "NEXT");
 }
 
+/* --- Firmware update screen --- */
+
+static uint8_t ota_scr_active(void) { return (s_ota_scr.v.phase != T3_OTA_PH_NONE) ? 1U : 0U; }
+
+/* Label of the right button, NULL = none. CANCEL is alone in the middle then. */
+static const char *ota_action(const ota_scr_t *o)
+{
+    if (o->v.phase == T3_OTA_PH_UPLOADED) return "VERIFY";
+    if (o->v.phase == T3_OTA_PH_READY) return "INSTALL";
+    if (o->v.phase == T3_OTA_PH_FAILED && o->v.fail == T3_OTA_REQ_VERIFY) return "RETRY";
+    return NULL;
+}
+static int ota_has_buttons(const ota_scr_t *o)
+{
+    return !o->locked && o->v.phase != T3_OTA_PH_VERIFY && o->v.phase != T3_OTA_PH_INSTALL;
+}
+static int ota_btn_x(const ota_scr_t *o, int btn)
+{
+    if (btn == OTA_BTN_ACTION) return 124;
+    return ota_action(o) ? 8 : (DISP_W - OTA_BTN_W) / 2;
+}
+static uint8_t ota_btn_hit(int x, int y)
+{
+    if (!ota_scr_active() || !ota_has_buttons(&s_ota_scr) || y < OTA_BTN_Y || y >= OTA_BTN_Y + OTA_BTN_H) {
+        return OTA_BTN_NONE;
+    }
+    int cx = ota_btn_x(&s_ota_scr, OTA_BTN_CANCEL), ax = ota_btn_x(&s_ota_scr, OTA_BTN_ACTION);
+    if (x >= cx && x < cx + OTA_BTN_W) return OTA_BTN_CANCEL;
+    if (ota_action(&s_ota_scr) && x >= ax && x < ax + OTA_BTN_W) return OTA_BTN_ACTION;
+    return OTA_BTN_NONE;
+}
+/* CANCEL throws the upload away and INSTALL rewrites the firmware: both have to be held */
+static int ota_btn_is_hold(uint8_t btn)
+{
+    return btn == OTA_BTN_CANCEL || (btn == OTA_BTN_ACTION && s_ota_scr.v.phase == T3_OTA_PH_READY);
+}
+
+static void ota_touch_down(int x, int y, uint32_t now_ms)
+{
+    s_ota_btn       = ota_btn_hit(x, y);
+    s_ota_btn_phase = s_ota_scr.v.phase;
+    s_ota_btn_ms = s_ota_btn_seen_ms = now_ms;
+}
+/* Finger still down. Leaving the button or a new step on screen needs a new press. */
+static void ota_touch_hold(int x, int y, uint32_t now_ms)
+{
+    if (s_ota_btn == OTA_BTN_NONE) return;
+    if (ota_btn_hit(x, y) != s_ota_btn || s_ota_scr.v.phase != s_ota_btn_phase) {
+        s_ota_btn = OTA_BTN_NONE;
+        return;
+    }
+    if ((uint32_t)(now_ms - s_ota_btn_seen_ms) > 500U) s_ota_btn_ms = now_ms; /* not watched: start over */
+    s_ota_btn_seen_ms = now_ms;
+    if (ota_btn_is_hold(s_ota_btn) && (uint32_t)(now_ms - s_ota_btn_ms) >= OTA_HOLD_MS) {
+        t3_sampler_ota_request((s_ota_btn == OTA_BTN_CANCEL) ? T3_OTA_REQ_CANCEL : T3_OTA_REQ_INSTALL);
+        s_ota_btn = OTA_BTN_NONE;
+    }
+}
+static void ota_touch_up(int x, int y)
+{
+    if (s_ota_btn == OTA_BTN_ACTION && !ota_btn_is_hold(s_ota_btn) &&
+        ota_btn_hit(x, y) == s_ota_btn && s_ota_scr.v.phase == s_ota_btn_phase) {
+        t3_sampler_ota_request(T3_OTA_REQ_VERIFY);
+    }
+    s_ota_btn = OTA_BTN_NONE;
+}
+
+static void ota_str(int y, int sy, int sh, const char *s, u16 col, int scale)
+{
+    int w = (int)strlen(s) * ((scale == 1) ? 8 : 6 * scale);
+    if (y >= sy + sh || y + 10 * scale <= sy) return;
+    if (scale == 1) strip_draw_str_med((DISP_W - w) / 2, y - sy, sh, s, col);
+    else            strip_draw_str((DISP_W - w) / 2, y - sy, sh, s, col, scale);
+}
+
+static void ota_draw_btn(const ota_scr_t *o, int btn, int sy, int sh, const char *label, const char *hint,
+                         u16 col, int fill)
+{
+    const int x = ota_btn_x(o, btn), y = OTA_BTN_Y - sy;
+    const u16 txt = rgb565(235, 244, 255);
+    if (y >= sh || y + OTA_BTN_H <= 0) return;
+    strip_fill_rect(x, y, OTA_BTN_W, OTA_BTN_H, sh, col);
+    strip_fill_rect(x + 2, y + 2, OTA_BTN_W - 4, OTA_BTN_H - 4, sh, rgb565(18, 28, 44));
+    strip_fill_rect(x + 2, y + 2, fill, OTA_BTN_H - 4, sh, rgb565(28, 68, 96));
+    strip_draw_str(x + (OTA_BTN_W - (int)strlen(label) * 12 + 2) / 2, y + 8, sh, label, fill ? txt : col, 2);
+    strip_draw_str_med(x + (OTA_BTN_W - (int)strlen(hint) * 8) / 2, y + 28, sh, hint,
+                       fill ? txt : rgb565(130, 155, 180));
+}
+
+/* Rows y0..y1 of the update screen */
+static void ota_render(const ota_scr_t *o, int y0, int y1)
+{
+    static const char *const steps[3] = { "UPLOAD", "VERIFY", "INSTALL" };
+    static const int16_t step_x[3] = { 12, 88, 164 };
+    const u16 GRN = rgb565(56, 240, 120), AMB = rgb565(255, 190, 48), RED = rgb565(255, 110, 90);
+    const u16 TXT = rgb565(235, 244, 255), DIM = rgb565(130, 155, 180);
+    const uint8_t ph = o->v.phase;
+    int step = 0;          /* current one; the ones before it are done */
+    const char *title = "UPLOADING";
+    u16 col = AMB;
+    switch (ph) {
+    case T3_OTA_PH_UPLOAD:   if (o->paused) title = "UPLOAD PAUSED";              break;
+    case T3_OTA_PH_UPLOADED: step = 1; title = "UPLOAD COMPLETE";  col = GRN;     break;
+    case T3_OTA_PH_VERIFY:   step = 1; title = "VERIFYING";                       break;
+    case T3_OTA_PH_READY:    step = 2; title = "READY TO INSTALL"; col = GRN;     break;
+    case T3_OTA_PH_INSTALL:  step = 2; title = "INSTALLING";                      break;
+    default:
+        step  = (o->v.fail == T3_OTA_REQ_VERIFY) ? 1 : (o->v.fail == T3_OTA_REQ_INSTALL) ? 2 : 0;
+        title = (step == 1) ? "VERIFY FAILED" : (step == 2) ? "INSTALL FAILED" : "UPLOAD FAILED";
+        col   = RED;
+        break;
+    }
+    const int bar = (ph == T3_OTA_PH_UPLOAD || ph == T3_OTA_PH_VERIFY);
+    char pct[8];
+    snprintf(pct, sizeof(pct), "%u%%", (unsigned)o->v.pct);
+
+    for (int sy = y0; sy < y1; sy += STRIP_H) {
+        int sh = (sy + STRIP_H <= y1) ? STRIP_H : (y1 - sy);
+        strip_clear(rgb565(8, 16, 28), sh);
+        ota_str(10, sy, sh, "FIRMWARE UPDATE", TXT, 2);
+        for (int i = 0; i < 3; i++) {
+            u16 c = (i < step) ? GRN : (i > step) ? rgb565(80, 100, 125) : (col == RED) ? RED : AMB;
+            strip_fill_rect(step_x[i] - 4, 36 - sy, 72, 4, sh, c);
+            strip_draw_str_med(step_x[i] - 4 + (72 - (int)strlen(steps[i]) * 8) / 2, 44 - sy, sh, steps[i], c);
+        }
+        ota_str(70, sy, sh, title, col, 2);
+        if (bar) {
+            strip_fill_rect(12, 94 - sy, 216, 14, sh, rgb565(48, 70, 98));
+            strip_fill_rect(14, 96 - sy, 212, 10, sh, rgb565(8, 16, 28));
+            strip_fill_rect(14, 96 - sy, 212 * (int)o->v.pct / 100, 10, sh, col);
+            ota_str(114, sy, sh, pct, TXT, 2);
+        }
+        ota_str(138, sy, sh, o->line1, TXT, 1);
+        ota_str(156, sy, sh, o->line2, DIM, 1);
+        if (ota_has_buttons(o)) {
+            const char *act = ota_action(o);
+            ota_draw_btn(o, OTA_BTN_CANCEL, sy, sh, "CANCEL", "HOLD 1S", TXT,
+                         (s_ota_btn == OTA_BTN_CANCEL) ? s_ota_fill : 0);
+            if (act) {
+                ota_draw_btn(o, OTA_BTN_ACTION, sy, sh, act, (ph == T3_OTA_PH_READY) ? "HOLD 1S" : "TAP", GRN,
+                             (s_ota_btn == OTA_BTN_ACTION) ? s_ota_fill : 0);
+            }
+        } else if (o->locked && ph != T3_OTA_PH_VERIFY && ph != T3_OTA_PH_INSTALL) {
+            ota_str(198, sy, sh, "SCREEN LOCKED", RED, 1);
+        }
+        flush_strip(sy, sh);
+    }
+}
+
+static void ota_texts(ota_scr_t *o, uint32_t now_ms)
+{
+    const char *a = "", *b = "";
+    switch (o->v.phase) {
+    case T3_OTA_PH_UPLOAD:
+        snprintf(o->line1, sizeof(o->line1), "%u / %u KB", (unsigned)(o->v.done_b / 1024U),
+                 (unsigned)((o->v.total_b + 1023U) / 1024U));
+        if (o->paused) {
+            snprintf(o->line2, sizeof(o->line2), "%s", o->linked ? "NO DATA FROM THE APP" : "BLUETOOTH DISCONNECTED");
+        } else {
+            uint32_t el = now_ms - s_ota_t0_ms, got = o->v.done_b - s_ota_t0_b;
+            if (el >= 5000U && got >= 1024U) {
+                uint32_t left = (uint32_t)((uint64_t)(o->v.total_b - o->v.done_b) * el / got / 1000U);
+                if (left > 5999U) left = 5999U;
+                snprintf(o->line2, sizeof(o->line2), "ABOUT %u:%02u LEFT", (unsigned)(left / 60U), (unsigned)(left % 60U));
+            } else {
+                snprintf(o->line2, sizeof(o->line2), "KEEP THE APP OPEN");
+            }
+        }
+        return;
+    case T3_OTA_PH_UPLOADED: a = "CHECK THE FILE BEFORE";  b = "IT CAN BE INSTALLED";        break;
+    case T3_OTA_PH_VERIFY:   a = "CHECKING THE FILE";      b = "NOTHING IS INSTALLED YET";   break;
+    case T3_OTA_PH_READY:    a = "INSTALL AND REBOOT";     b = "KEEP THE POWER CONNECTED";   break;
+    case T3_OTA_PH_INSTALL:  a = "DO NOT UNPLUG";          b = "THE METER WILL RESTART";     break;
+    case T3_OTA_PH_FAILED:
+        for (size_t i = 0U; i < sizeof(o->line1); i++) {   /* e.g. "file_crc_mismatch" */
+            char c = (i + 1U < sizeof(o->line1)) ? o->v.detail[i] : '\0';
+            o->line1[i] = (c == '_') ? ' ' : (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+            if (c == '\0') break;
+        }
+        snprintf(o->line2, sizeof(o->line2), "NOTHING WAS INSTALLED");
+        return;
+    default: break;
+    }
+    snprintf(o->line1, sizeof(o->line1), "%s", a);
+    snprintf(o->line2, sizeof(o->line2), "%s", b);
+}
+
+/* Update and draw what changed. full = something else was on the screen. Returns 1 while it is shown. */
+static int ota_scr_step(uint8_t linked, int full)
+{
+    const uint32_t now_ms = (uint32_t)jiffies_msec();
+    const uint8_t was = s_ota_scr.v.phase;
+    ota_scr_t o;
+    memset(&o, 0, sizeof(o));
+    t3_sampler_ota_get_view(&o.v);
+    if (o.v.phase == T3_OTA_PH_NONE) {
+        memset(&s_ota_scr, 0, sizeof(s_ota_scr));
+        s_ota_btn = OTA_BTN_NONE;
+        return 0;
+    }
+    o.linked = linked;
+    o.locked = (t3_sampler_get_lock_mask() != T3_LOCK_NONE) ? 1U : 0U;
+    if (o.v.phase == T3_OTA_PH_UPLOAD) {
+        if (was != T3_OTA_PH_UPLOAD || o.v.done_b < s_ota_rx_b || (s_ota_scr.paused && o.v.done_b != s_ota_rx_b)) {
+            s_ota_t0_b  = o.v.done_b;     /* started or resumed */
+            s_ota_t0_ms = now_ms;
+            s_ota_rx_ms = now_ms;
+        } else if (o.v.done_b != s_ota_rx_b) {
+            s_ota_rx_ms = now_ms;
+        }
+        s_ota_rx_b = o.v.done_b;
+        o.paused = (!linked || (uint32_t)(now_ms - s_ota_rx_ms) >= OTA_STALL_MS) ? 1U : 0U;
+    }
+    if (o.v.phase != was || o.paused != s_ota_scr.paused || o.locked != s_ota_scr.locked ||
+        o.v.fail != s_ota_scr.v.fail) full = 1;
+    int body = full;
+    if (full || (uint32_t)(now_ms - s_ota_txt_ms) >= 500U) {
+        ota_texts(&o, now_ms);
+        s_ota_txt_ms = now_ms;
+        if (strcmp(o.line1, s_ota_scr.line1) != 0 || strcmp(o.line2, s_ota_scr.line2) != 0 ||
+            o.v.pct != s_ota_scr.v.pct) body = 1;
+    } else {
+        memcpy(o.line1, s_ota_scr.line1, sizeof(o.line1));
+        memcpy(o.line2, s_ota_scr.line2, sizeof(o.line2));
+        o.v.pct = s_ota_scr.v.pct;
+    }
+    s_ota_scr = o;
+    if (s_ota_btn_phase != o.v.phase || !ota_has_buttons(&o)) s_ota_btn = OTA_BTN_NONE;
+    uint16_t fill = 0U;
+    if (s_ota_btn != OTA_BTN_NONE && ota_btn_is_hold(s_ota_btn)) {
+        uint32_t el = now_ms - s_ota_btn_ms;
+        fill = (uint16_t)((el >= OTA_HOLD_MS) ? (OTA_BTN_W - 4) : (OTA_BTN_W - 4) * el / OTA_HOLD_MS);
+    } else if (s_ota_btn != OTA_BTN_NONE) {
+        fill = OTA_BTN_W - 4; /* lit while touched */
+    }
+    int btns = (fill != s_ota_fill);
+    s_ota_fill = fill;
+    if (full) {
+        ota_render(&o, 0, DISP_H);
+    } else {
+        if (body) ota_render(&o, 90, 174);
+        if (btns) ota_render(&o, OTA_BTN_Y, OTA_BTN_Y + OTA_BTN_H);
+    }
+    return 1;
+}
+
 /* --- Page navigation & input handling --- */
 
 /* Conditions under which current must not be zeroed from the screen or keys. */
@@ -3380,7 +3650,7 @@ static uint8_t zero_dlg_blocked(void)
 {
     uint8_t pop_active = 0U;
     (void)t3_sampler_popup_get_status(&pop_active, NULL, NULL);
-    return (pop_active || s_ota_committing_ui || t3_sampler_get_lock_mask() != T3_LOCK_NONE) ? 1U : 0U;
+    return (pop_active || s_ota_committing_ui || ota_scr_active() || t3_sampler_get_lock_mask() != T3_LOCK_NONE) ? 1U : 0U;
 }
 
 static void zero_dlg_open(void)
@@ -3984,6 +4254,8 @@ static void poll_inputs(void)
             s_tp_start_x = lx;
             s_tp_start_y = ly;
             s_tp_in_zdlg = s_zdlg.active;
+            s_tp_in_ota  = ota_scr_active();
+            if (s_tp_in_ota) ota_touch_down(lx, ly, now_ms);
             s_tp_zero_hold = (s_zdlg.active && t3_zdlg_hit(lx, ly) == T3_ZDLG_IN_CONFIRM &&
                               t3_zdlg_hold_start(&s_zdlg, T3_ZDLG_HOLD_TOUCH, zero_dlg_blocked(), now_ms))
                                  ? 1U : 0U;
@@ -3997,7 +4269,9 @@ static void poll_inputs(void)
                 s_att_ui.tp_long_fired = 1U;
                 s_need_redraw = 1;
             }
-        } else if (!s_pop_was_active && s_page == PAGE_ATT && !s_att_ui.tp_long_fired &&
+        } else if (s_tp_in_ota) {
+            ota_touch_hold(lx, ly, now_ms);
+        } else if (!s_pop_was_active && s_page == PAGE_ATT && !s_att_ui.tp_long_fired && !ota_scr_active() &&
                    ly >= 214 && lx >= 80 && lx < 160 &&
                    (uint32_t)(now_ms - s_att_ui.tp_down_ms) >= 600U) {
             /* Long press on ZERO clears tare immediately and suppresses release tap */
@@ -4017,6 +4291,9 @@ static void poll_inputs(void)
         }
         if (s_att_ui.tp_long_fired) {
             s_att_ui.tp_long_fired = 0U;
+        } else if (s_tp_in_ota || ota_scr_active()) {
+            /* The update screen consumes every touch that began or ended on it */
+            if (s_tp_in_ota) ota_touch_up(s_tp_last_x, s_tp_last_y);
         } else if (s_tp_zero_hold) {
             /* Nothing more to do: the hold confirmed, or was reset and left the dialog open */
         } else if (s_tp_in_zdlg || (!s_pop_was_active && s_zdlg.active)) {
@@ -4053,6 +4330,8 @@ static void poll_inputs(void)
         u8 both = ((keys & (1U << 0)) && (keys & (1U << 1))) ? 1U : 0U;
         if (both) {
             handle_key_event(3U, 1U);
+        } else if (ota_scr_active()) {
+            /* Touch only */
         } else if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
             t3_sampler_lock_on_blocked_input();
         } else if (rising & (1U << 1)) {
@@ -4068,6 +4347,7 @@ static void poll_inputs(void)
     /* 3. Gated DIAGS synthetic input queue */
     diag_ev_t ev;
     while (diag_pop(&ev)) {
+        if (ota_scr_active() && ev.type != DIAG_EV_PAGE) continue;
         switch (ev.type) {
         case DIAG_EV_TAP:
             handle_tap(ev.x1, ev.y1);
@@ -4146,7 +4426,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
         t3_adv_state_t adv;
         uint32_t adv_seq = 0U;
         t3_sampler_adv_get_ui(&adv, &adv_seq);
-        uint8_t adv_vis = (!pop.active && !zdlg_vis && adv.active) ? 1U : 0U;
+        uint8_t adv_vis = (!pop.active && !zdlg_vis && !ota_scr_active() && adv.active) ? 1U : 0U;
         if (s_adv_was_active && !adv_vis) {
             s_need_full_clear       = 1;
             s_att_ui.reticle_drawn  = 0U;
@@ -4165,7 +4445,7 @@ static __attribute__((noinline)) void ui_task(void *priv)
                     flush_strip(y, 22);
                 }
                 strip_clear(bg, 22);
-                strip_draw_str(30, 3, 22, "OTA COMMITTING", rgb565(255, 255, 255), 2);
+                strip_draw_str(60, 3, 22, "INSTALLING", rgb565(255, 255, 255), 2);
                 flush_strip(88, 22);
                 strip_clear(bg, 22);
                 strip_draw_str(36, 3, 22, "DO NOT UNPLUG", rgb565(255, 230, 120), 2);
@@ -4254,6 +4534,23 @@ static __attribute__((noinline)) void ui_task(void *priv)
         if (want_rot != s_rot_active) {
             apply_lcd_rotation(want_rot);
             s_att_ui.reticle_drawn = 0U;
+        }
+
+        /* The firmware update screen replaces the page, popups and dialogs while an update is in progress */
+        uint8_t ota_was = ota_scr_active();
+        if (ota_scr_step(ble.connected ? 1U : 0U, (s_need_full_clear || s_need_redraw) ? 1 : 0)) {
+            s_need_full_clear = 0;
+            s_need_redraw     = 0;
+            s_draw_count++;
+            tick++;
+            os_time_dly(3);
+            continue;
+        }
+        if (ota_was) {
+            s_need_full_clear       = 1;
+            s_att_ui.reticle_drawn  = 0U;
+            s_att_ui.prev_tag_valid = 0U;
+            t3_ui_cache_invalidate(&s_ui_cache);
         }
 
         /* Redraw cadence:
