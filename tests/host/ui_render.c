@@ -14,6 +14,9 @@ static u16     s_fb[DISP_W * DISP_H];
 static int     s_ax, s_ay, s_aw;
 static jmp_buf s_stop;
 static int     s_ticks;
+static uint32_t s_now_ms = 120000U, s_tick_ms; /* the clock stands still unless s_tick_ms is set */
+static u32     s_keys;
+static int     s_zeroed;
 static uint8_t s_red_badges;
 static const char *s_popup_text, *s_adv_text;
 
@@ -38,10 +41,10 @@ static struct lcd_interface s_fake_lcd = { NULL, fake_area, fake_draw };
 struct lcd_interface *lcd_get_hdl(void) { return &s_fake_lcd; }
 void lcd_wait_busy(void) {}
 void lcd_write_cmd(u32 cmd, u8 *buf, u32 len) { (void)cmd; (void)buf; (void)len; }
-void os_time_dly(int ticks) { (void)ticks; if (--s_ticks <= 0) longjmp(s_stop, 1); }
+void os_time_dly(int ticks) { (void)ticks; s_now_ms += s_tick_ms; if (--s_ticks <= 0) longjmp(s_stop, 1); }
 void udelay(u32 us) { (void)us; }
-unsigned long jiffies_msec(void) { return 120000UL; }
-unsigned long jiffies_usec(void) { return 120000000UL; }
+unsigned long jiffies_msec(void) { return s_now_ms; }
+unsigned long jiffies_usec(void) { return s_now_ms * 1000UL; }
 int  jiffies_usec2offset(unsigned long a, unsigned long b) { return (int)(b - a); }
 void t3_app_get_task_rcs(int out4[4]) { memset(out4, 0, 4U * sizeof(int)); }
 
@@ -197,7 +200,7 @@ int  t3_sampler_popup_get_status(uint8_t *active, uint16_t *rem, uint8_t *ack)
     if (rem) *rem = 0U;
     return 0;
 }
-void t3_sampler_zero_current(void) {}
+void t3_sampler_zero_current(void) { s_zeroed++; }
 void t3_sampler_zero_altitude(void) {}
 void t3_sampler_reset_accumulators(void) {}
 void t3_sampler_trigger_ripple(void) {}
@@ -226,7 +229,7 @@ void t3_bsp_backlight_set(u8 p) { (void)p; }
 void t3_bsp_enter_uboot(void) {}
 void t3_bsp_motor_buzz_ex(u16 ms, u8 d, u8 f) { (void)ms; (void)d; (void)f; }
 void t3_bsp_get_touch(s16 *x, s16 *y, u8 *p) { *x = 0; *y = 0; *p = 0U; }
-u32  t3_bsp_scan_keys(void) { return 0U; }
+u32  t3_bsp_scan_keys(void) { return s_keys; }
 
 static uint8_t help_diag(void *c) { (void)c; return 1U; }
 
@@ -302,6 +305,35 @@ static void check_home(const char *dir, uint8_t theme, uint8_t font)
     set_page(PAGE_HOME);
 }
 
+/* ZERO CURRENT? dialog, worked with the right key: open, hold, let go early, hold to the end */
+static void check_zero_dialog(const char *dir, uint8_t theme, uint8_t font)
+{
+    static u16 home[DISP_W * DISP_H];
+    set_page(PAGE_HOME);
+    (void)t3_ui_set_home_layout(T3_HOME_HERO, 1U);
+    s_need_full_clear = 1;
+    run_ui(20);
+    memcpy(home, s_fb, sizeof(home));
+    s_zeroed  = 0;
+    s_tick_ms = 10U;
+    s_keys = 1U; run_ui(3);
+    s_keys = 0U; run_ui(20);
+    CHECK(s_zdlg.active && s_zdlg.shown && s_zdlg_fill == 0U);
+    shot(dir, theme, font, "ZERO_IDLE");
+    s_keys = 1U; run_ui(61);
+    CHECK(s_zdlg.active && s_zdlg_fill > 45U && s_zdlg_fill < 70U && s_zeroed == 0);
+    shot(dir, theme, font, "ZERO_HOLD");
+    s_keys = 0U; run_ui(20);
+    CHECK(s_zdlg.active && s_zdlg_fill == 0U && s_zeroed == 0);
+    s_keys = 1U; run_ui(120);
+    CHECK(!s_zdlg.active && s_zeroed == 1);
+    s_keys = 0U; run_ui(20);
+    s_tick_ms = 0U;
+    s_need_full_clear = 1;
+    run_ui(20);
+    CHECK(s_zeroed == 1 && memcmp(home, s_fb, sizeof(home)) == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -338,6 +370,7 @@ int main(int argc, char **argv)
             set_page(PAGE_HOME);
             s_red_badges = 0U;
             check_home(dir, theme, font);
+            check_zero_dialog(dir, theme, font);
             s_popup_text = "CONNECT LOAD|THEN TAP";
             run_ui(20);
             shot(dir, theme, font, "POPUP");
