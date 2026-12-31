@@ -57,6 +57,7 @@ Turns an inexpensive USB-C power meter into a **bench-grade, SCPI-99 / IEEE 488.
 - **[SCPI Command Reference](docs/scpi/command-reference.md)** — Full command table, event-log tags, and Python / PyVISA examples
 - **[Build & Environment Guide](docs/BUILD-ENVIRONMENT.md)** — Linux x86_64 single-host setup, split build+Pi setup, udev rules, and binary policy
 - **[AC707N / BR35 Hardware & MCU Technical Notes](docs/hardware/ac707n-br35-technical-notes.md)** — Flash map, `RAM0`/`.dcache_ram_bss`, clock scaling, `DPI_CON` 48 MHz DBI, I²C, audio ADC, and BLE notes
+- **[ATORCH T3P (PD 2.0/3.0/3.1 EPR & QC 2.0/3.0) Design Specification](docs/hardware/t3p-pd-qc-design.md)** — `FUSB302B` (`0x22`) register/FIFO architecture, Bus-0 barometer map, 6-layer P1 high-voltage safety interlocks, 70+ UI, `USB:PD:*`/`USB:QC:*` SCPI, memory budget, and Gate 0 arrival checklist
 - **[Calibration Mechanism & 5–20 V Test Report](docs/scpi/calibration.md)** — Verified accuracy, OEM FlashDB cal, and galvanic isolation guide
 - **[Raspberry Pi Gateway Guide](docs/scpi/pi-gateway.md)** — Unified `t3-ble-gateway.py` systemd packaging, INI config reference, Syslog, `.wav` capture, and song-ID CLI
 - **[WebBLE & WebSocket `ZGraph` Console](docs/scpi/web-console.md)** — Zero-build browser console (`web/console.html`, `web/ws_bridge.py`), direct WebBLE / iOS Bluefy / LAN Safari setup, dual `ZGraph` oscilloscope, and flash-log backfill

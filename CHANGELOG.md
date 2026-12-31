@@ -8,6 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **ATORCH T3P USB-PD 2.0/3.0/3.1 & QC 2.0/3.0 Hardware & Firmware Design Specification (`docs/hardware/t3p-pd-qc-design.md`, `docs/TODO.md`, `README.md`):**
+  - Added engineering specification covering stock `3.0.3` evidence, `FUSB302B` (`0x22`) register/FIFO/E-Marker capabilities, relocated Bus-0 (`PA06/PA05`) barometer architecture, 6-layer P1 high-voltage safety interlocks, `MODEL=T3|T3P` memory budget, `240×240` 70+ accessible UI layout, `USB:PD:*`/`USB:QC:*` SCPI commands, `0x178000 → 0x138000` `VM` migration, and Gate 0 bench verification checklist.
 - **In-Daemon Timed BLE Handover Commands in Pi Gateway (`gateway/pi/t3-ble-gateway.py`, `tests/host/test_gateway.py`, `docs/scpi/pi-gateway.md`):**
   - Added local gateway-level commands `SYSTem:GATEway:BLE:REL [<seconds>]` (`0..7200`, default `1800`), `SYSTem:GATEway:BLE:RES`, and `SYSTem:GATEway:BLE:STAT?` (`RELEASED|CONNECTED|STANDBY,<remaining_s>`) so the Unified Bench Instrument Portal (`ate-bench-portal`) can release the Pi's BLE NUS link within `< 50 ms` for direct iPad/Mac/Bluefy WebBLE use without stopping `t3-ble-gateway@.service`, and automatically resume Pi BLE polling when the timer expires.
 - **Web Console `SYSTem:LOCK` Controls & Host `test-ui` Padlock/Heal Verification (`web/console.html`, `docs/scpi/web-console.md`, `tests/host/test_web_console.py`, `tests/host/ui_render.c`):**
