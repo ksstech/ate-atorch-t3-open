@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import pathlib
 import subprocess
 import sys
@@ -159,6 +160,14 @@ def _scrambled_slot(text: bytes, size: int) -> bytes:
     return bytes(patch_slot_header.transform_slot_prefix(plain.ljust(size, b"\xff"), size))
 
 
+def _installed_slot(text: bytes, leftover: bytes = b"") -> bytes:
+    """Flash from 0x5000 on: an app with this text, then the end of a longer firmware that was there before."""
+    img = _build_synthetic_2mb_backup(app_payload=text.ljust(-(-(len(text) + 32) // 32) * 32, b"\x5a"))[0x5000:0x138000]
+    if leftover:
+        img[0x100000:] = _scrambled_slot(b"\xff" * (0x100000 - 0x120) + leftover, 0x133000)[0x100000:]
+    return bytes(img)
+
+
 class TestModelCheck(unittest.TestCase):
     T3_NEW, T3_STOCK = b"ATORCH,T3,%s,%s", b"\x00T3_BLE\x00"
     XT_NEW, XT_STOCK = b"ATORCH,XT369P,%s,%s", b"\x00XT369P_BLE\x00"
@@ -185,7 +194,8 @@ class TestModelCheck(unittest.TestCase):
                     cmds.append("failed write")
                     return subprocess.CompletedProcess(cmd, 1)
                 if tok.startswith("read 0x5000 0x133000 "):
-                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(_scrambled_slot(installed, 0x133000))
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(
+                        installed if len(installed) == 0x133000 else _installed_slot(installed))
                 elif tok.startswith("read 0x5000 "):
                     pathlib.Path(tok.split(" ", 3)[3]).write_bytes(slot_bytes)
                 if tok == "reset" or tok.startswith(("read ", "write ")):
@@ -232,6 +242,28 @@ class TestModelCheck(unittest.TestCase):
                          self.REFUSED)
         self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, product=self.XT_USB, entered=False), self.REFUSED)
         self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, "--model", "XT369P", "--skip-reboot"), self.FLASHED)
+
+    def test_only_the_installed_app_counts(self) -> None:
+        # Open firmware is shorter than stock, so the stock name can stay in flash behind it
+        for own, stock in ((self.XT_NEW, self.XT_STOCK), (self.T3_NEW, self.T3_STOCK)):
+            self.assertEqual(self._flash(own, _installed_slot(own, stock)), self.FLASHED)
+        self.assertEqual(self._flash(self.XT_NEW, _installed_slot(self.XT_NEW, self.XT_STOCK), "--skip-reboot"),
+                         self.FLASHED)
+        # Leftovers of open firmware do not vouch for the stock firmware in front of them
+        self.assertEqual(self._flash(self.XT_NEW, _installed_slot(self.XT_STOCK, self.XT_NEW)), self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, _installed_slot(b"nothing known", self.XT_NEW)), self.REFUSED)
+        self.assertEqual(self._flash(self.T3_NEW, _installed_slot(self.XT_NEW, self.T3_STOCK)), self.REFUSED)
+        # A damaged app or header, as after an interrupted write, needs --model
+        for pos in (0x100, 0x20, 0x28, 0x10):
+            damaged = bytearray(_installed_slot(self.XT_NEW))
+            damaged[pos] ^= 1
+            self.assertEqual(self._flash(self.XT_NEW, bytes(damaged)), self.REFUSED)
+            self.assertEqual(self._flash(self.XT_NEW, bytes(damaged), "--model", "XT369P"), self.FLASHED)
+
+    def test_refusal_ends_with_nothing_was_written(self) -> None:
+        with mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK), self.REFUSED)
+        self.assertIn("NOT FLASHED: nothing was written", err.getvalue().splitlines()[-1])
 
     def test_d5p_is_refused(self) -> None:
         for extra in ((), ("--model", "XT369P")):
@@ -439,7 +471,7 @@ class TestBackupAndFlashContracts(unittest.TestCase):
     def test_flash_slot_exact_write_readback_commands_and_exit_codes(self) -> None:
         """Item 11 invariant: t3_flash_slot writes exact 0x5000 command and preserves exit codes."""
         slot_bytes = _scrambled_slot(b"ATORCH,T3,%s,%s", 4096)
-        installed = _scrambled_slot(b"\x00T3_BLE\x00", 0x133000)
+        installed = _installed_slot(b"\x00T3_BLE\x00")
         cmds_seen: list[list[str]] = []
 
         def fake_run(cmd, cwd=None, **kwargs):

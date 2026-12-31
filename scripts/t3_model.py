@@ -11,8 +11,10 @@ the Bluetooth name of the stock firmware.
 from __future__ import annotations
 
 import argparse
+import binascii
 import lzma
 import pathlib
+import struct
 import sys
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -47,6 +49,23 @@ def unscramble_slot(slot: bytes | bytearray) -> bytes:
 def detect_slot_model(slot: bytes | bytearray) -> str | None:
     """Return the model of a scrambled image that starts at flash address 0x5000."""
     return detect_app_model(unscramble_slot(slot))
+
+
+def installed_app(slot: bytes | bytearray) -> bytes:
+    """Return the unscrambled app.bin of an installed image read from flash address 0x5000.
+
+    A shorter image leaves the end of the previous firmware in flash, so only the app that the header
+    describes counts. Returns b"" if the header or the app's CRC is wrong, as after an interrupted write.
+    """
+    plain = unscramble_slot(slot)
+    if len(plain) < 0x100 or not plain[16:32].startswith(b"app_area_head\0"):
+        return b""
+    hcrc, dcrc, offset, length = struct.unpack_from("<HHII", plain, 32)
+    app = plain[offset : offset + length]
+    if (not plain[48:64].startswith(b"app.bin\0") or binascii.crc_hqx(plain[34:64], 0) != hcrc
+            or length == 0 or len(app) != length or binascii.crc_hqx(app, 0) != dcrc):
+        return b""
+    return app
 
 
 def may_be_d5p(app: bytes | bytearray) -> bool:
