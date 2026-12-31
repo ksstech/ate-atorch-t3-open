@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "t3_model.h"
 #include "t3_i2c_diag.h"
 #include "t3_att.h"
 #include "t3_nvcal.h"
@@ -178,10 +179,11 @@ static inline uint8_t t3_board_identify(void *ctx,
 
 /* Shunt side of the detected board. Stock V2.0.3/V2.0.4 firmware tells the two board types apart
  * the same way: BMP280 boards read Bottom -> Top as negative, ENS220 boards as positive. An
- * unknown board falls back to normal, and t3_board_guard_step() asks for a warning. */
+ * unknown board falls back to normal, and t3_board_guard_step() asks for a warning. Stock XT369P
+ * firmware always reads Bottom -> Top as negative. */
 static inline uint8_t t3_meas_i_reverse_auto(uint8_t board)
 {
-    return (board == T3_BOARD_BMP280) ? 1U : 0U;
+    return (T3_MODEL_BARO_SETS_DIR && board == T3_BOARD_BMP280) ? 1U : T3_MODEL_I_REVERSED;
 }
 
 #define T3_BOARD_RETRY_MAX 10U /* sampler retries at 2 Hz, after the attempts at boot */
@@ -200,12 +202,13 @@ typedef struct {
 } t3_board_guard_t;
 
 /* Call at 2 Hz. After a RETRY probe, count it in g->tries together with its result, so that the
- * direction stays PENDING until the last probe is done. Retries come first, then one warning each time AUTO is in use on an unknown board. */
+ * direction stays PENDING until the last probe is done. Retries come first, then one warning each time AUTO is in use on an unknown board.
+ * No warning on meters whose direction does not depend on the board. */
 static inline t3_board_act_t t3_board_guard_step(t3_board_guard_t *g, uint8_t board, uint8_t mode)
 {
     if (board != T3_BOARD_UNKNOWN) return T3_BOARD_ACT_NONE;
     if (g->tries < T3_BOARD_RETRY_MAX) return T3_BOARD_ACT_RETRY;
-    if (mode != T3_I_REV_AUTO) {
+    if (!T3_MODEL_BARO_SETS_DIR || mode != T3_I_REV_AUTO) {
         g->warned = 0U;
         return T3_BOARD_ACT_NONE;
     }
@@ -227,7 +230,7 @@ static inline uint8_t t3_meas_i_reverse_eff(uint8_t mode, uint8_t auto_rev)
 
 static inline uint8_t t3_meas_i_dir_state(uint8_t board, uint8_t mode, uint8_t tries)
 {
-    if (mode != T3_I_REV_AUTO || board != T3_BOARD_UNKNOWN) return T3_I_DIR_OK;
+    if (!T3_MODEL_BARO_SETS_DIR || mode != T3_I_REV_AUTO || board != T3_BOARD_UNKNOWN) return T3_I_DIR_OK;
     return (tries < T3_BOARD_RETRY_MAX) ? T3_I_DIR_PENDING : T3_I_DIR_FALLBACK;
 }
 
@@ -790,8 +793,9 @@ static inline int32_t t3_meas_apply_vbus_uv(uint16_t raw_bus, float v_uv_per_lsb
 /* P3 / C4: Hysteretic current dead-band (default 1.00 mA = 1000 uA; 0..10000 uA).
  * At default 1.00 mA (exit >= 1000 uA, enter < 750 uA) with 500 uA/LSB INA226 steps,
  * discrete counts 0/1 LSB (< 750 uA) are zero and >= 2 LSB (>= 1000 uA) pass through,
- * giving exact v0.5.1 parity while suppressing single-LSB edge chatter. */
-#define T3_CURR_DEADBAND_DEF_UA  1000U
+ * giving exact v0.5.1 parity while suppressing single-LSB edge chatter.
+ * The XT369P has larger steps and defaults to 2.00 mA, see t3_model.h. */
+#define T3_CURR_DEADBAND_DEF_UA  T3_MODEL_DEADBAND_UA
 #define T3_CURR_DEADBAND_MAX_UA  10000U
 
 typedef struct {

@@ -154,5 +154,5 @@ If you only need SCPI on the local host (no LAN TCP socket), skip Step 6 and con
 ## 4. Note on Pre-Built Releases & Licensing
 
 See [README.md](../README.md#license--linking-exception), [LICENSE](../LICENSE), and [vendor/open-atorch-t3/NOTICE.md](../vendor/open-atorch-t3/NOTICE.md):
-- **GitHub Releases publish the single unified unpacked `app.bin` only** (built by GitHub Actions from the release tag with `SHA256SUMS`, alongside the complete source tarball). Pack `app.bin` locally with `scripts/pack_slot.sh` and your own device template ([INSTALL.md](INSTALL.md) §6a).
+- **GitHub Releases publish unpacked `app.bin` files only**, one for the T3 and an experimental one for the XT369P (`-xt369p-app.bin`, [INSTALL.md](INSTALL.md) §6b) (built by GitHub Actions from the release tag with `SHA256SUMS`, alongside the complete source tarball). Pack `app.bin` locally with `scripts/pack_slot.sh` and your own device template ([INSTALL.md](INSTALL.md) §6a).
 - **Never distribute packed slot images (`t3-f1-scpi-slot.bin`), OEM templates, or flash backups:** packed slots embed `54,048 B` of copyrighted ATORCH/JUWEI OEM resource data from your own device backup.

@@ -1,6 +1,8 @@
 #ifndef T3_BOARD_H
 #define T3_BOARD_H
 
+#include "t3_model.h"
+
 /*
  * SPDX-License-Identifier: GPL-3.0-only
  * From Open-Atorch-T3 (https://github.com/ThomasSebastianLE/Open-Atorch-T3, commit b60c326)
@@ -36,8 +38,8 @@
 #define T3_INA226_REG_DIE_ID    0xFF
 #define T3_INA226_CFG_DEFAULT   0x4527U
 #define T3_INA226_DIE_ID_VAL    0x2260U
-#define T3_INA226_VBUS_LSB_V    0.0016123f  /* ~1.29:1 divider * 1.25 mV/LSB */
-#define T3_INA226_IBUS_LSB_A    0.0005f     /* 2.5 uV/LSB / 5 mOhm = 0.5 mA/LSB */
+#define T3_INA226_VBUS_LSB_V    T3_MODEL_VBUS_LSB_V  /* depends on the meter, see t3_model.h */
+#define T3_INA226_IBUS_LSB_A    T3_MODEL_IBUS_LSB_A
 
 /* Silan SC7A20 3-axis accelerometer (7-bit address 0x19) */
 #define T3_SC7A20_ADDR          0x19

@@ -27,6 +27,7 @@
 #include "t3_fs.h"
 #include "t3_help.h"
 #include "t3_ota.h"
+#include "t3_model.h"
 #include "t3_ble_acl.h"
 
 /* Static 704 KiB backing store for LittleFS 1 -> 0 NOR simulator (0x140000..0x1EFFFF). */
@@ -2322,7 +2323,14 @@ int main(int argc, char **argv)
             off += ch;
         }
         t3_ota_verify_info_t info; char det[64];
-        assert(t3_ota_verify(&s_osim.ota, &info, det, sizeof(det)) == 0);
+        if (t3_ota_verify(&s_osim.ota, &info, det, sizeof(det)) != 0) {
+            uint32_t flash_crc = ota_test_crc32(s_osim.mem + T3_OTA_SLOT_BASE, T3_OTA_SLOT_MAX_SIZE);
+            assert(t3_ota_commit(&s_osim.ota) == -200 && s_osim.erase_calls == 0U);
+            assert(ota_test_crc32(s_osim.mem + T3_OTA_SLOT_BASE, T3_OTA_SLOT_MAX_SIZE) == flash_crc);
+            printf("[test_scpi] --verify-t3o1 REFUSED (%s)\n", det);
+            free(old_app); free(oem_res); free(t3o1); free(app);
+            return 3;
+        }
         assert(info.app_len == (uint32_t)sz2);
         assert(t3_ota_commit(&s_osim.ota) == 0);
 
@@ -7630,6 +7638,7 @@ int main(int argc, char **argv)
             rng = rng * 1664525U + 1013904223U;
             new_app[i] = (uint8_t)(rng >> 24);
         }
+        memcpy(&new_app[40000], "ATORCH," T3_MODEL_NAME ",", sizeof("ATORCH," T3_MODEL_NAME ",") - 1U);
         size_t comp_len = ota_test_lzma1_encode(new_app, new_app_len,
                                                 t3o1 + T3_OTA_HDR_SIZE, new_app_len * 2U + 32U);
         uint32_t comp_crc = ota_test_crc32(t3o1 + T3_OTA_HDR_SIZE, (uint32_t)comp_len);

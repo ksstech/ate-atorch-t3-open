@@ -69,8 +69,16 @@ $(OUT_DIR)/test_scpi_asan: test_scpi.c $(SCPI_SRCS) $(SHIP_INC)/scpi.h | $(OUT_D
 $(OUT_DIR)/scpi_tcp_server: scpi_tcp_server.c $(SCPI_SRCS) $(SHIP_INC)/scpi.h | $(OUT_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ scpi_tcp_server.c $(SCPI_SRCS) $(LDFLAGS)
 
-test-c: $(OUT_DIR)/test_scpi
+$(OUT_DIR)/test_model_xt369p: test_model_xt369p.c $(SCPI_SRCS) $(SHIP_INC)/scpi.h | $(OUT_DIR)
+	$(CC) $(CPPFLAGS) -DT3_MODEL_XT369P=1 $(CFLAGS) -o $@ test_model_xt369p.c $(SCPI_SRCS) $(LDFLAGS)
+
+# Only its --verify-t3o1 mode is used (test_ota.py)
+$(OUT_DIR)/test_scpi_xt369p: test_scpi.c $(SCPI_SRCS) $(SHIP_INC)/scpi.h | $(OUT_DIR)
+	$(CC) $(CPPFLAGS) -DT3_MODEL_XT369P=1 $(CFLAGS) -o $@ test_scpi.c $(SCPI_SRCS) $(LDFLAGS)
+
+test-c: $(OUT_DIR)/test_scpi $(OUT_DIR)/test_scpi_xt369p $(OUT_DIR)/test_model_xt369p
 	$(OUT_DIR)/test_scpi
+	$(OUT_DIR)/test_model_xt369p
 
 test-asan: $(OUT_DIR)/test_scpi_asan
 	$(OUT_DIR)/test_scpi_asan

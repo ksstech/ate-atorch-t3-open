@@ -24,6 +24,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REF_ROOT = REPO_ROOT / ".ref" / "Open-Atorch-T3"
 SDK_ROOT = REF_ROOT / "sdk" / "ac707n" / "SDK"
 
+# Meter to build for (MODEL environment variable) -> advertised Bluetooth name, as in t3_model.h
+BLE_NAMES = {"T3": "T3_MTR", "XT369P": "XT_MTR"}
+
 
 def load_base(rel: str) -> tuple[pathlib.Path, str]:
     p = SDK_ROOT / rel
@@ -119,6 +122,7 @@ def sync_f1_sources() -> list[str]:
         REPO_ROOT / "firmware" / "core" / "t3_ble_acl.h",
         REPO_ROOT / "firmware" / "core" / "t3_popup.h",
         REPO_ROOT / "firmware" / "core" / "t3_meas.h",
+        REPO_ROOT / "firmware" / "core" / "t3_model.h",
         REPO_ROOT / "firmware" / "core" / "t3_version.h",
         REPO_ROOT / "firmware" / "core" / "t3_sampler.h",
         REPO_ROOT / "firmware" / "proto" / "t3_scpi.h",
@@ -212,6 +216,12 @@ def main() -> int:
     if args.restore:
         return restore_overlay()
 
+    model = os.environ.get("MODEL") or "T3"
+    if model not in BLE_NAMES:
+        print(f"[apply_f1_overlay] ERROR: unknown MODEL {model!r} (use {' or '.join(BLE_NAMES)})", file=sys.stderr)
+        return 1
+    ble_name = BLE_NAMES[model]
+
     if not (SDK_ROOT / "Makefile").exists():
         print(f"[apply_f1_overlay] ERROR: SDK not found at {SDK_ROOT}", file=sys.stderr)
         return 1
@@ -255,12 +265,12 @@ def main() -> int:
         "DEFINES += -DscpiLINE_MAX=256 -DscpiREPLY_MAX=256 -DscpiCHAN_MAX=1 "
         "-DLFS_NAME_MAX=63 -DLFS_NO_MALLOC -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NO_ASSERT "
         "-DhelpMAX_TOPICS=16 -DhelpMAX_OVERRIDE=4 -DhelpBLOCK_TEXT=512 -DhelpBLOCK_RUNS=24 -DHELP_NO_MALLOC "
-        "-DT3_OTA_TARGET_AC707N=1\n"
+        "-DT3_OTA_TARGET_AC707N=1" + ("" if model == "T3" else f" -DT3_MODEL_{model}=1") + "\n"
         "c_SRC_FILES += " + " ".join(f1_srcs) + "\n\ninclude build/fileList.mk",
         "build/Makefile.mk",
     )
     write_lf(p, txt)
-    print("[apply_f1_overlay] Configured single unified firmware build.")
+    print(f"[apply_f1_overlay] Configured single unified firmware build for {model}.")
 
     # 3. sdk_config.h -> keep LVGL disabled (0), never time out BLE advertising
     p = SDK_ROOT / "apps/watch/board/br35/sdk_config.h"
@@ -374,7 +384,7 @@ def main() -> int:
         "    u8 *buf = adv_data;\n"
         "    memset(buf, 0, 31);\n"
         "    offset += make_eir_packet_val(&buf[offset], offset, HCI_EIR_DATATYPE_FLAGS, 0x06, 1);\n"
-        '    offset += make_eir_packet_data(&buf[offset], offset, HCI_EIR_DATATYPE_COMPLETE_LOCAL_NAME, (void *)"T3_MTR", 6);\n'
+        '    offset += make_eir_packet_data(&buf[offset], offset, HCI_EIR_DATATYPE_COMPLETE_LOCAL_NAME, (void *)"' + ble_name + f'", {len(ble_name)});\n'
         "    __this->modify_flag = 0;\n"
         "    adv_data_len = offset;\n"
         "    app_ble_adv_data_set(rcsp_server_ble_hdl, buf, offset);\n"
@@ -393,7 +403,7 @@ def main() -> int:
         "        0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E\n"
         "    };\n"
         "    offset += make_eir_packet_data(&buf[offset], offset, HCI_EIR_DATATYPE_COMPLETE_128BIT_SERVICE_UUIDS, (void *)nus_uuid_128bit, 16);\n"
-        '    offset += make_eir_packet_data(&buf[offset], offset, HCI_EIR_DATATYPE_COMPLETE_LOCAL_NAME, (void *)"T3_MTR", 6);\n'
+        '    offset += make_eir_packet_data(&buf[offset], offset, HCI_EIR_DATATYPE_COMPLETE_LOCAL_NAME, (void *)"' + ble_name + f'", {len(ble_name)});\n'
         "    scan_rsp_data_len = offset;\n"
         "    app_ble_rsp_data_set(rcsp_server_ble_hdl, buf, offset);\n"
         "    app_ble_rsp_data_set(rcsp_server_ble_hdl1, buf, offset);\n"

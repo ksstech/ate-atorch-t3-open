@@ -4,10 +4,12 @@
 # Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
 #
 # Usage: scripts/build_f1.sh [template] [out_slot]
-#   template   Path to 0x000000..0x138000 slot template (default: .ref/t3_oem_slot_template_138000.bin)
-#   out_slot   Output packed slot path (default: build/t3-f1-scpi-slot.bin)
+#   template   Path to 0x000000..0x138000 slot template (default: .ref/t3_oem_slot_template_138000.bin,
+#              or .ref/xt369p_oem_slot_template_138000.bin with MODEL=XT369P)
+#   out_slot   Output packed slot path (default: build/t3-f1-scpi-slot.bin or build/xt369p-f1-scpi-slot.bin)
 #
 # Environment variables:
+#   MODEL=T3|XT369P        Meter to build for (default: T3)
 #   PACK=0|1               Pack slot image with OEM template; 0 stops at app.bin (default: 1)
 #   JOBS=<n>               Parallel make jobs inside the container (default: nproc)
 #   CLEAN=0|1              Run make clean before compiling (default: 0)
@@ -16,7 +18,7 @@
 set -euo pipefail
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 
@@ -26,8 +28,14 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REF_DIR="${REPO_ROOT}/.ref/Open-Atorch-T3"
-TEMPLATE="${1:-${REPO_ROOT}/.ref/t3_oem_slot_template_138000.bin}"
-OUT_SLOT="${2:-${REPO_ROOT}/build/t3-f1-scpi-slot.bin}"
+export MODEL="${MODEL:-T3}"
+case "${MODEL}" in
+    T3)     PREFIX=t3 ;;
+    XT369P) PREFIX=xt369p ;;
+    *) echo "[build_f1] ERROR: MODEL must be 'T3' or 'XT369P', got '${MODEL}'." >&2; exit 1 ;;
+esac
+TEMPLATE="${1:-${REPO_ROOT}/.ref/${PREFIX}_oem_slot_template_138000.bin}"
+OUT_SLOT="${2:-${REPO_ROOT}/build/${PREFIX}-f1-scpi-slot.bin}"
 JOBS="${JOBS:-$(nproc)}"
 CLEAN="${CLEAN:-0}"
 PACK="${PACK:-1}"
@@ -98,7 +106,7 @@ if [[ "${CLEAN}" == "1" ]]; then
     CLEAN_CMD="make -C /workspace/sdk/ac707n/SDK clean && "
 fi
 
-echo "[build_f1] Compiling AC707N unified F1 + BLE NUS SCPI firmware in ${ENGINE} (PACK=${PACK}, jobs=${JOBS})..."
+echo "[build_f1] Compiling AC707N unified F1 + BLE NUS SCPI firmware for ${MODEL} in ${ENGINE} (PACK=${PACK}, jobs=${JOBS})..."
 "${ENGINE}" run --rm -i --platform linux/amd64 \
     --ulimit "nofile=${NOFILE}:${NOFILE}" \
     -v "${REF_DIR}:/workspace${VOL_OPTS}" -w /workspace \
@@ -113,12 +121,14 @@ fi
 APP_SIZE="$(stat -c%s "${APP_BIN}")"
 APP_SHA="$(sha256sum "${APP_BIN}" | awk '{print $1}')"
 echo "[build_f1] Built app.bin: ${APP_SIZE} bytes (${APP_SHA})"
+python3 "${REPO_ROOT}/scripts/t3_model.py" --app "${APP_BIN}" --model "${MODEL}"
 
 if [[ "${PACK}" == "0" ]]; then
     echo "[build_f1] PACK=0: skipping OEM slot packing."
     exit 0
 fi
 
+python3 "${REPO_ROOT}/scripts/t3_model.py" --app "${APP_BIN}" --template "${TEMPLATE}"
 mkdir -p "$(dirname "${OUT_SLOT}")"
 python3 "${REF_DIR}/scripts/pack_t3_slot.py" --self-test --template "${TEMPLATE}" --app "${APP_BIN}" --out "${OUT_SLOT}"
 python3 "${REPO_ROOT}/scripts/patch_slot_header.py" --slot "${OUT_SLOT}"

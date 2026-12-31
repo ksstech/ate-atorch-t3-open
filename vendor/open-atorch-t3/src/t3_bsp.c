@@ -995,6 +995,15 @@ static s16 sc7_raw_to_mg(u8 lo, u8 hi)
     return (s16)mg;
 }
 
+/* Store one raw frame in the screen axes of t3_att.h (+X right, +Y top, +Z out of the LCD) */
+static void sc7_store_sample(t3_accel_sample_t *out, const u8 raw[6])
+{
+    out->valid = 1U;
+    out->ax = (s16)(T3_MODEL_ACC_XZ_SIGN * sc7_raw_to_mg(raw[0], raw[1]));
+    out->ay = sc7_raw_to_mg(raw[2], raw[3]);
+    out->az = (s16)(T3_MODEL_ACC_XZ_SIGN * sc7_raw_to_mg(raw[4], raw[5]));
+}
+
 int t3_bsp_read_sc7a20(t3_accel_sample_t *out)
 {
     if (!out) {
@@ -1008,10 +1017,7 @@ int t3_bsp_read_sc7a20(t3_accel_sample_t *out)
     if (t3_i2c1_read_reg(T3_SC7A20_ADDR, 0xA8, raw, sizeof(raw)) != 0) {
         return -1;
     }
-    out->valid = 1;
-    out->ax = sc7_raw_to_mg(raw[0], raw[1]);
-    out->ay = sc7_raw_to_mg(raw[2], raw[3]);
-    out->az = sc7_raw_to_mg(raw[4], raw[5]);
+    sc7_store_sample(out, raw);
     return 0;
 }
 
@@ -1147,10 +1153,7 @@ int t3_bsp_sc7a20_drain_fifo(t3_accel_sample_t *out, u8 max_samples, u8 *out_cou
         }
         b->tx_ok++;
         b->consec_err = 0;
-        out[got].valid = 1U;
-        out[got].ax = sc7_raw_to_mg(raw[0], raw[1]);
-        out[got].ay = sc7_raw_to_mg(raw[2], raw[3]);
-        out[got].az = sc7_raw_to_mg(raw[4], raw[5]);
+        sc7_store_sample(&out[got], raw);
         got++;
     }
     t3_i2c_unlock(1U);
@@ -1407,12 +1410,18 @@ int t3_bsp_read_baro(t3_baro_sample_t *out, u32 sea_level_pa)
 
 void t3_bsp_read_usb_dp_dm(s32 *dp_mv, s32 *dm_mv)
 {
+#if T3_MODEL_HAS_USB_DATA
     gpio_set_mode(IO_PORT_SPILT(IO_PORTC_02), PORT_HIGHZ);
     gpio_set_mode(IO_PORT_SPILT(IO_PORTC_03), PORT_HIGHZ);
     u32 dm = adc_get_voltage_blocking(T3_USB_DM_ADC_CH);
     u32 dp = adc_get_voltage_blocking(T3_USB_DP_ADC_CH);
     if (dm_mv) *dm_mv = (s32)dm;
     if (dp_mv) *dp_mv = (s32)dp;
+#else
+    /* Leave the pins alone: one of them is a model strap on this board */
+    if (dm_mv) *dm_mv = 0;
+    if (dp_mv) *dp_mv = 0;
+#endif
 }
 
 int t3_bsp_read_ntc_deci_c(s16 *temp_deci_c)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import pathlib
 import subprocess
 import sys
@@ -36,6 +37,7 @@ t3_flash_slot = _load_script("t3_flash_slot", "t3_flash_slot.py")
 t3_restore_stock = _load_script("t3_restore_stock", "t3_restore_stock.py")
 patch_slot_header = _load_script("patch_slot_header", "patch_slot_header.py")
 convert_v203 = _load_script("convert_template_v203", "convert_template_v203.py")
+t3_model = _load_script("t3_model", "t3_model.py")
 
 
 def _build_synthetic_2mb_backup(mac6_le: bytes = b"\x01\x00\x00\x00\x00\x02",
@@ -141,6 +143,263 @@ class TestUbootCommon(unittest.TestCase):
         self.assertEqual(cmd_dev[-4:], ["--chip", "br35", "--device", "/dev/sg2"])
 
 
+def _key_mac_sector(mac6_le: bytes) -> bytes:
+    crc = t3_restore_stock.crc16_xmodem(mac6_le)
+    return b"\xff" * 0xF40 + mac6_le + crc.to_bytes(2, "big") + b"\xff" * (0x1000 - 0xF48)
+
+
+def _uboot_devices(count: int):
+    """Pretend that this many meters are in UBOOT."""
+    fake = mock.Mock()
+    fake.find_jl_devices.return_value = [{"path": f"/dev/sg{i}", "name": f"sg{i}"} for i in range(count)]
+    return mock.patch.dict(sys.modules, {"jldevfind": fake})
+
+
+def _scrambled_slot(text: bytes, size: int) -> bytes:
+    plain = b"\xff" * 0x120 + text
+    return bytes(patch_slot_header.transform_slot_prefix(plain.ljust(size, b"\xff"), size))
+
+
+def _installed_slot(text: bytes, leftover: bytes = b"") -> bytes:
+    """Flash from 0x5000 on: an app with this text, then the end of a longer firmware that was there before."""
+    img = _build_synthetic_2mb_backup(app_payload=text.ljust(-(-(len(text) + 32) // 32) * 32, b"\x5a"))[0x5000:0x138000]
+    if leftover:
+        img[0x100000:] = _scrambled_slot(b"\xff" * (0x100000 - 0x120) + leftover, 0x133000)[0x100000:]
+    return bytes(img)
+
+
+class TestModelCheck(unittest.TestCase):
+    T3_NEW, T3_STOCK = b"ATORCH,T3,%s,%s", b"\x00T3_BLE\x00"
+    XT_NEW, XT_STOCK = b"ATORCH,XT369P,%s,%s", b"\x00XT369P_BLE\x00"
+
+    def _flash(self, slot_text: bytes, installed: bytes, *extra: str, product: str = "",
+               entered: bool = True, macs: tuple = (b"meterA",), failed_writes: int = 0,
+               meters: int = 1) -> tuple[int, list[str]]:
+        slot_bytes, cmds, mac_reads = _scrambled_slot(slot_text, 4096), [], list(macs)
+
+        def fake_run(cmd, cwd=None, **kwargs):
+            nonlocal failed_writes
+            for tok in cmd:
+                if tok.startswith(("read 0x1ff000 ", "check_mac ")):
+                    mac = mac_reads.pop(0) if len(mac_reads) > 1 else mac_reads[0]
+                    if tok.startswith("read "):
+                        if mac is not None:
+                            pathlib.Path(tok.split(" ", 3)[3]).write_bytes(_key_mac_sector(mac))
+                        continue
+                    cmds.append("check")
+                    if mac is None or _key_mac_sector(mac)[0xF40:0xF48].hex() != tok.split(" ")[1]:
+                        return subprocess.CompletedProcess(cmd, 1 if mac is None else 9)
+                if tok.startswith("write ") and failed_writes:
+                    failed_writes -= 1
+                    cmds.append("failed write")
+                    return subprocess.CompletedProcess(cmd, 1)
+                if tok.startswith("read 0x5000 0x133000 "):
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(
+                        installed if len(installed) == 0x133000 else _installed_slot(installed))
+                elif tok.startswith("read 0x5000 "):
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(slot_bytes)
+                if tok == "reset" or tok.startswith(("read ", "write ")):
+                    cmds.append(tok.split(" ")[0])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            slot = pathlib.Path(td) / "slot.bin"
+            slot.write_bytes(slot_bytes)
+            with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot), *extra]), \
+                 mock.patch.object(t3_flash_slot, "ensure_uboot", return_value=entered), \
+                 mock.patch.object(t3_flash_slot, "read_app_product", return_value=product), \
+                 mock.patch.object(t3_flash_slot, "wait_for_uboot_sg", return_value=True), \
+                 _uboot_devices(meters), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run):
+                return t3_flash_slot.main(), cmds
+
+    FLASHED, REFUSED = (0, ["read", "check", "write", "read", "reset"]), (7, ["read", "reset"])
+    XT_USB = "ATORCH XT369P V2.0.3"
+
+    def test_matching_models_are_flashed(self) -> None:
+        for slot, installed in ((self.T3_NEW, self.T3_STOCK), (self.T3_NEW, self.T3_NEW), (self.XT_NEW, self.XT_NEW)):
+            self.assertEqual(self._flash(slot, installed), self.FLASHED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, product=self.XT_USB), self.FLASHED)
+
+    def test_other_model_is_never_written(self) -> None:
+        for slot, installed, model in ((self.T3_NEW, self.XT_STOCK, "T3"), (self.XT_NEW, self.T3_STOCK, "XT369P"),
+                                       (self.T3_NEW, self.XT_NEW, "T3"), (self.XT_NEW, self.T3_NEW, "XT369P")):
+            for extra in ((), ("--model", model), ("--model", model, "--skip-reboot")):
+                self.assertEqual(self._flash(slot, installed, *extra), self.REFUSED)
+        self.assertEqual(self._flash(self.T3_NEW, self.T3_STOCK, "--model", "T3", product=self.XT_USB), (7, []))
+
+    def test_unrecognised_firmware_needs_the_model(self) -> None:
+        for installed in (b"nothing known", self.T3_NEW + self.XT_STOCK):
+            self.assertEqual(self._flash(self.XT_NEW, installed), self.REFUSED)
+            self.assertEqual(self._flash(self.XT_NEW, installed, "--model", "XT369P"), self.FLASHED)
+        self.assertEqual(self._flash(self.XT_NEW, b"", "--model", "T3"), (1, []))
+        self.assertEqual(self._flash(b"other", self.T3_STOCK), (1, []))
+
+    def test_stock_shared_with_d5p_needs_usb_name_or_model(self) -> None:
+        # No USB name, bootloader started by hand, or the USB name of another meter
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK), self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, "--skip-reboot", product=self.XT_USB, entered=False),
+                         self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, product=self.XT_USB, entered=False), self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, "--model", "XT369P", "--skip-reboot"), self.FLASHED)
+
+    def test_only_the_installed_app_counts(self) -> None:
+        # Open firmware is shorter than stock, so the stock name can stay in flash behind it
+        for own, stock in ((self.XT_NEW, self.XT_STOCK), (self.T3_NEW, self.T3_STOCK)):
+            self.assertEqual(self._flash(own, _installed_slot(own, stock)), self.FLASHED)
+        self.assertEqual(self._flash(self.XT_NEW, _installed_slot(self.XT_NEW, self.XT_STOCK), "--skip-reboot"),
+                         self.FLASHED)
+        # Leftovers of open firmware do not vouch for the stock firmware in front of them
+        self.assertEqual(self._flash(self.XT_NEW, _installed_slot(self.XT_STOCK, self.XT_NEW)), self.REFUSED)
+        self.assertEqual(self._flash(self.XT_NEW, _installed_slot(b"nothing known", self.XT_NEW)), self.REFUSED)
+        self.assertEqual(self._flash(self.T3_NEW, _installed_slot(self.XT_NEW, self.T3_STOCK)), self.REFUSED)
+        # A damaged app or header, as after an interrupted write, needs --model
+        for pos in (0x100, 0x20, 0x28, 0x10):
+            damaged = bytearray(_installed_slot(self.XT_NEW))
+            damaged[pos] ^= 1
+            self.assertEqual(self._flash(self.XT_NEW, bytes(damaged)), self.REFUSED)
+            self.assertEqual(self._flash(self.XT_NEW, bytes(damaged), "--model", "XT369P"), self.FLASHED)
+
+    def test_refusal_ends_with_nothing_was_written(self) -> None:
+        with mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK), self.REFUSED)
+        self.assertIn("NOT FLASHED: nothing was written", err.getvalue().splitlines()[-1])
+
+    def test_d5p_is_refused(self) -> None:
+        for extra in ((), ("--model", "XT369P")):
+            self.assertEqual(self._flash(self.XT_NEW, self.XT_STOCK, *extra, product="ATORCH D5P V2.0.3"), (7, []))
+
+    def test_every_write_checks_the_meter_in_the_same_command(self) -> None:
+        def flash(*macs, failed_writes=0):
+            return self._flash(self.T3_NEW, self.T3_STOCK, macs=macs, failed_writes=failed_writes)
+
+        # Another meter right after the model check: nothing is written to it, and it is not reset
+        self.assertEqual(flash(b"meterA", b"meterB"), (7, ["read", "check"]))
+        # Every retry is checked too
+        self.assertEqual(flash(b"meterA", failed_writes=1),
+                         (0, ["read", "check", "failed write", "check", "write", "read", "reset"]))
+        self.assertEqual(flash(b"meterA", b"meterA", b"meterB", failed_writes=1),
+                         (7, ["read", "check", "failed write", "check"]))
+        self.assertEqual(flash(b"meterA", b"meterA", b"meterA", b"meterB", failed_writes=2),
+                         (7, ["read", "check", "failed write", "check", "failed write", "check"]))
+        # The check itself fails, or the meter has no valid factory MAC: never written
+        self.assertEqual(flash(b"meterA", None), (4, ["read", "check", "check", "check"]))
+        self.assertEqual(flash(None), (4, ["read"]))
+        self.assertEqual(flash(b"\xff" * 6), (7, ["read", "reset"]))
+
+    def test_several_meters_need_the_device_option(self) -> None:
+        self.assertEqual(self._flash(self.T3_NEW, self.T3_STOCK, meters=2), (3, []))
+        self.assertEqual(self._flash(self.T3_NEW, self.T3_STOCK, "--device", "/dev/sg1", meters=2), self.FLASHED)
+
+    def test_usb_names(self) -> None:
+        for product, model in (("ATORCH T3 V2.0.4", "T3"), (self.XT_USB, "XT369P"), ("ATORCH D5P V2.0.3", "D5P"),
+                               ("ATORCH D5P_369P V1.0.1", None), ("", None)):
+            self.assertEqual(t3_model.detect_usb_model(product), model)
+
+    def test_pack_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, template = pathlib.Path(td) / "app.bin", pathlib.Path(td) / "template.bin"
+            template.write_bytes(b"\x00" * 0x5000 + _scrambled_slot(self.XT_STOCK, 0x133000))
+            for text, rc in ((self.XT_NEW, 0), (self.T3_NEW, 1), (b"other", 1)):
+                app.write_bytes(text)
+                self.assertEqual(t3_model.main(["--app", str(app), "--template", str(template)]), rc)
+                self.assertEqual(t3_model.main(["--app", str(app), "--model", "XT369P"]), rc)
+
+    def test_scripts_match_firmware_names(self) -> None:
+        hdr = (REPO_ROOT / "firmware/core/t3_model.h").read_text(encoding="utf-8")
+        overlay = _load_script("apply_f1_overlay", "apply_f1_overlay.py")
+        self.assertEqual(tuple(overlay.BLE_NAMES), t3_model.MODELS)
+        for model, ble_name in overlay.BLE_NAMES.items():
+            self.assertIn(f'T3_MODEL_NAME           "{model}"', hdr)
+            self.assertIn(f'T3_BLE_NAME             "{ble_name}"', hdr)
+
+
+# Runs the real jluboottool.py with a simulated meter in place of the USB device.
+_SIM_DRIVER = """
+import pathlib, sys
+root, scripts, fault = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+sys.argv = ["t3_uboot_same_meter.py", *sys.argv[4:]]
+sys.path[:0] = [scripts, str(pathlib.Path(scripts).parent / "third_party" / "jl-uboot-tool")]
+import jltech.uboot as uboot
+
+class Device:  # one open handle: stays on the meter it was opened on, and fails once that is unplugged
+    def __init__(self, path):
+        with open(root / "opened", "a") as f: f.write(path + "\\n")
+        self.meter, self.dev = root / (root / "connected").read_text(), self
+    def __enter__(self): return self
+    def __exit__(self, *exc): pass
+    def inquiry(self): return "BR35", "UBOOT2.00", "1.00"
+
+class Loader:
+    def __init__(self, dev): self.dev = dev
+    def usb_buffer_size(self): return 512
+    def chip_key(self): return 0x8D07
+    def online_device(self): return {"id": 0x856015, "type": 3}
+    def change(self, addr, data):
+        if (root / "connected").read_text() != self.dev.meter.name: raise OSError("No such device")
+        flash = bytearray(self.dev.meter.read_bytes())
+        flash[addr:addr + len(data)] = data
+        self.dev.meter.write_bytes(flash)
+    def flash_read(self, addr, size):
+        data = self.dev.meter.read_bytes()[addr:addr + size]
+        if fault == "swap after check" and addr + size == 0x200000: (root / "connected").write_text("B")
+        return data
+    def flash_erase_sector(self, addr): self.change(addr, b"\\xff" * 0x1000)
+    def flash_erase_block(self, addr): self.change(addr, b"\\xff" * 0x10000)
+    def flash_write(self, addr, data): self.change(addr, data)
+
+uboot.JL_MSCDevice, uboot.JL_UBOOT, uboot.JL_LoaderV2 = Device, Loader, Loader
+import t3_uboot_same_meter
+t3_uboot_same_meter.main()
+"""
+
+
+class TestSameMeterTool(unittest.TestCase):
+    def _run(self, connected: str, fault: str = "") -> tuple[int, dict[str, bool], int]:
+        """Write to meter A's address; return the exit code, which meters changed, and how often USB was opened."""
+        with tempfile.TemporaryDirectory(prefix="with space ") as td:
+            root = pathlib.Path(td)
+            before = {}
+            for name in "AB":
+                before[name] = b"\x11" * 0x1FF000 + _key_mac_sector(b"meter" + name.encode())
+                (root / name).write_bytes(before[name])
+            (root / "connected").write_text(connected)
+            (root / "driver.py").write_text(_SIM_DRIVER)
+            (root / "slot.bin").write_bytes(b"\x22" * 0x2000)
+            cmd = uboot_common.build_same_meter_cmd(
+                uboot_common.build_uboot_base_cmd("sim"), _key_mac_sector(b"meterA")[0xF40:0xF48],
+                [f"write 0x5000 {root / 'slot.bin'}", f"read 0x5000 0x2000 {root / 'back.bin'}"])
+            self.assertTrue(cmd[1].endswith("t3_uboot_same_meter.py"))
+            res = subprocess.run([sys.executable, str(root / "driver.py"), str(root), str(REPO_ROOT / "scripts"),
+                                  fault, *cmd[2:]], capture_output=True, text=True, timeout=60)
+            if res.returncode == 0:
+                self.assertEqual((root / "back.bin").read_bytes(), b"\x22" * 0x2000, res.stdout + res.stderr)
+            changed = {name: (root / name).read_bytes() != before[name] for name in "AB"}
+            return res.returncode, changed, len((root / "opened").read_text().splitlines())
+
+    @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("yaml", "tqdm", "crcmod", "Cryptodome")),
+                         "jl-uboot-tool requirements not installed")
+    def test_check_and_write_share_one_device(self) -> None:
+        self.assertEqual(self._run("A"), (0, {"A": True, "B": False}, 1))
+        self.assertEqual(self._run("B"), (9, {"A": False, "B": False}, 1))
+        # Swapped right after the check: the write fails instead of reaching the other meter
+        self.assertEqual(self._run("A", "swap after check"), (1, {"A": False, "B": False}, 1))
+
+    def test_check_mac(self) -> None:
+        tool = _load_script("t3_uboot_same_meter", "t3_uboot_same_meter.py")
+        sector, shell = _key_mac_sector(b"meterA"), mock.Mock(flash_io_max=512)
+        shell.dev.flash_read.side_effect = lambda addr, size: sector[addr - 0x1FF000 :][:size]
+        tool.do_check_mac(shell, sector[0xF40:0xF48].hex())
+        for other in (_key_mac_sector(b"meterB")[0xF40:0xF48].hex(), "", "00"):
+            with self.assertRaises(SystemExit) as cm:
+                tool.do_check_mac(shell, other)
+            self.assertEqual(cm.exception.code, uboot_common.OTHER_METER_EXIT_CODE)
+        shell.dev.flash_read.side_effect = lambda addr, size: b""
+        with self.assertRaises(SystemExit) as cm:
+            tool.do_check_mac(shell, sector[0xF40:0xF48].hex())
+        self.assertNotIn(cm.exception.code, (0, None, uboot_common.OTHER_METER_EXIT_CODE))
+
+
 class TestBackupAndFlashContracts(unittest.TestCase):
     def test_backup_dump_session_resets_in_finally_on_read_failure(self) -> None:
         """B1 invariant: failure after entering UBOOT still calls reset in finally."""
@@ -211,7 +470,8 @@ class TestBackupAndFlashContracts(unittest.TestCase):
 
     def test_flash_slot_exact_write_readback_commands_and_exit_codes(self) -> None:
         """Item 11 invariant: t3_flash_slot writes exact 0x5000 command and preserves exit codes."""
-        slot_bytes = b"\x42" * 4096
+        slot_bytes = _scrambled_slot(b"ATORCH,T3,%s,%s", 4096)
+        installed = _installed_slot(b"\x00T3_BLE\x00")
         cmds_seen: list[list[str]] = []
 
         def fake_run(cmd, cwd=None, **kwargs):
@@ -220,26 +480,35 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                 if isinstance(tok, str) and tok.startswith("read 0x5000 0x1000 "):
                     dst = pathlib.Path(tok.split(" ", 3)[3])
                     dst.write_bytes(slot_bytes)
+                elif isinstance(tok, str) and tok.startswith("read 0x5000 0x133000 "):
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(installed)
+                elif isinstance(tok, str) and tok.startswith("read 0x1ff000 0x1000 "):
+                    pathlib.Path(tok.split(" ", 3)[3]).write_bytes(_key_mac_sector(b"meterA"))
             return subprocess.CompletedProcess(cmd, 0)
 
         with tempfile.TemporaryDirectory() as td:
             slot = pathlib.Path(td) / "slot.bin"
             slot.write_bytes(slot_bytes)
             with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot), "--skip-reboot"]), \
-                 mock.patch.object(t3_flash_slot, "ensure_uboot"), \
+                 mock.patch.object(t3_flash_slot, "ensure_uboot"), _uboot_devices(1), \
                  mock.patch.object(subprocess, "run", side_effect=fake_run):
                 rc = t3_flash_slot.main()
         self.assertEqual(rc, 0)
-        self.assertEqual(len(cmds_seen), 2)
-        self.assertEqual(cmds_seen[0][-2], f"write 0x5000 {slot.resolve()}")
-        self.assertTrue(cmds_seen[0][-1].startswith("read 0x5000 0x1000 "))
-        self.assertEqual(cmds_seen[1][-1], "reset")
+        self.assertEqual(len(cmds_seen), 3)
+        self.assertTrue(cmds_seen[0][-2].startswith("read 0x5000 0x133000 "))
+        self.assertTrue(cmds_seen[0][-1].startswith("read 0x1ff000 0x1000 "))
+        self.assertTrue(cmds_seen[1][1].endswith("t3_uboot_same_meter.py"))
+        self.assertEqual(cmds_seen[1][-3], f"check_mac {_key_mac_sector(b'meterA')[0xF40:0xF48].hex()}")
+        self.assertEqual(cmds_seen[1][-2], f"write 0x5000 {slot.resolve()}")
+        self.assertTrue(cmds_seen[1][-1].startswith("read 0x5000 0x1000 "))
+        self.assertEqual(cmds_seen[2][-1], "reset")
 
         # Probe failure exit code = 2; UBOOT timeout exit code = 3
         with tempfile.TemporaryDirectory() as td:
             slot = pathlib.Path(td) / "slot.bin"
             slot.write_bytes(slot_bytes)
             with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot)]), \
+                 mock.patch.object(t3_flash_slot, "read_app_product", return_value=""), \
                  mock.patch.object(t3_flash_slot, "ensure_uboot", side_effect=uboot_common.UbootError("probe fail", 2)):
                 self.assertEqual(t3_flash_slot.main(), 2)
             with mock.patch.object(sys, "argv", ["t3_flash_slot.py", "--slot", str(slot), "--skip-reboot"]), \
@@ -294,7 +563,7 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                         dst.write_bytes(raw_b[0x1FF000:0x200000])
                 return subprocess.CompletedProcess(cmd, 0)
 
-            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), _uboot_devices(1), \
                  mock.patch.object(subprocess, "run", side_effect=fake_run_mismatch):
                 rc_mis = t3_restore_stock.main(["--backup", str(bkp_a), "--skip-reboot"])
             self.assertEqual(rc_mis, 7)
@@ -313,11 +582,12 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                         pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x005000:0x1FF000])
                 return subprocess.CompletedProcess(cmd, 0)
 
-            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), _uboot_devices(1), \
                  mock.patch.object(subprocess, "run", side_effect=fake_run_full):
                 rc_full = t3_restore_stock.main(["--backup", str(bkp_a), "--skip-reboot"])
             self.assertEqual(rc_full, 0)
             self.assertEqual(len(full_cmds), 3)  # key_mac read + write/readback + reset
+            self.assertEqual(full_cmds[1][-3], f"check_mac {raw_a[0x1FFF40:0x1FFF48].hex()}")
             self.assertTrue(full_cmds[1][-2].startswith("write 0x5000 "))
             self.assertTrue(full_cmds[1][-1].startswith("read 0x5000 0x1fa000 "))
             self.assertEqual(full_cmds[2][-1], "reset")
@@ -334,7 +604,7 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                         pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x005000:0x138000])
                 return subprocess.CompletedProcess(cmd, 0)
 
-            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), _uboot_devices(1), \
                  mock.patch.object(subprocess, "run", side_effect=fake_run_slot):
                 rc_slot = t3_restore_stock.main(["--backup", str(bkp_a), "--slot-only", "--skip-reboot"])
             self.assertEqual(rc_slot, 0)
@@ -354,13 +624,34 @@ class TestBackupAndFlashContracts(unittest.TestCase):
                         pathlib.Path(tok.split(" ", 3)[3]).write_bytes(corrupt)
                 return subprocess.CompletedProcess(cmd, 0)
 
-            with mock.patch.object(t3_restore_stock, "ensure_uboot"), \
+            with mock.patch.object(t3_restore_stock, "ensure_uboot"), _uboot_devices(1), \
                  mock.patch.object(subprocess, "run", side_effect=fake_run_bad_rb):
                 rc_bad = t3_restore_stock.main(
                     ["--backup", str(bkp_a), "--slot-only", "--skip-reboot", "--retries", "1"]
                 )
             self.assertEqual(rc_bad, 6)
             self.assertFalse(any(c[-1] == "reset" for c in bad_rb_cmds))
+
+            # 5. Another meter at the first write or at a retry -> exit 7, no later write, no reset
+            for write_rcs in ([9], [1, 9]):
+                swap_cmds: list[list[str]] = []
+                rcs = list(write_rcs)
+
+                def fake_run_swap(cmd, cwd=None, **kwargs):
+                    swap_cmds.append(list(cmd))
+                    if any(str(tok).startswith("write ") for tok in cmd):
+                        return subprocess.CompletedProcess(cmd, rcs.pop(0))
+                    for tok in cmd:
+                        if str(tok).startswith("read 0x1ff000 0x1000 "):
+                            pathlib.Path(tok.split(" ", 3)[3]).write_bytes(raw_a[0x1FF000:0x200000])
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with mock.patch.object(t3_restore_stock, "ensure_uboot"), _uboot_devices(1), \
+                     mock.patch.object(t3_restore_stock, "wait_for_uboot_sg", return_value=True), \
+                     mock.patch.object(subprocess, "run", side_effect=fake_run_swap):
+                    self.assertEqual(t3_restore_stock.main(["--backup", str(bkp_a), "--skip-reboot"]), 7)
+                self.assertEqual(rcs, [])
+                self.assertFalse(any(c[-1] == "reset" for c in swap_cmds))
 
     def test_patch_slot_header_vm_32k_and_crc_integrity(self) -> None:
         import struct as st
@@ -425,22 +716,27 @@ class TestConvertTemplateV203(unittest.TestCase):
         img[0x5000 : 0x5000 + end] = patch_slot_header.transform_slot_prefix(plain, end)
         return img
 
-    def _v203_template(self) -> bytearray:
+    def _v203_template(self, vm: int = 0x133000) -> bytearray:
         img = self._v204_template()
         app_end = 0x100 + len(self.APP)
         plain = patch_slot_header.transform_slot_prefix(img[0x5000:], app_end)
-        convert_v203._set_addr_len(plain, 2, 0x133000, 0xBF000)
-        convert_v203._set_addr_len(plain, 3, 0, 0x133000)
+        convert_v203._set_addr_len(plain, 2, vm, 0x1F2000 - vm)
+        convert_v203._set_addr_len(plain, 3, 0, vm)
         dcrc0 = patch_slot_header.crc16_xmodem(plain[0x20:app_end])
         plain[2:4] = dcrc0.to_bytes(2, "little")
         plain[0:2] = patch_slot_header.crc16_xmodem(plain[2:32]).to_bytes(2, "little")
         img[0x5000 : 0x5000 + app_end] = patch_slot_header.transform_slot_prefix(plain, app_end)
-        img[0x132FE0:0x133000] = self.MARKER
-        img[0x133000 : 0x133000 + len(self.OLD_VM)] = self.OLD_VM
+        img[vm - 32 : vm] = self.MARKER
+        img[vm : vm + len(self.OLD_VM)] = self.OLD_VM
         return img
 
     def test_good_template_converted(self) -> None:
-        raw = bytes(self._v203_template())
+        for vm in (0x133000, 0x136000):  # T3, XT369P
+            with self.subTest(vm=hex(vm)):
+                self._check_converted(vm)
+
+    def _check_converted(self, vm: int) -> None:
+        raw = bytes(self._v203_template(vm))
         out, res_len = convert_v203.convert_template(raw)
         self.assertEqual((len(out), res_len), (0x138000, len(self.RES)))
         self.assertEqual(out[:0x5000], raw[:0x5000])
@@ -454,7 +750,7 @@ class TestConvertTemplateV203(unittest.TestCase):
         self.assertEqual(plain[0x100 : res_end - 0x5000], self.APP + self.RES)
         # Everything after the resources is blank, so no old VM bytes or marker survive in any form
         self.assertEqual(plain[res_end - 0x5000 :].strip(b"\xff"), b"")
-        old_descrambled = bytes(patch_slot_header.transform_slot_prefix(raw[0x5000:], 0x133000))[0x12E000:0x12E020]
+        old_descrambled = bytes(patch_slot_header.transform_slot_prefix(raw[0x5000:], 0x133000))[vm - 0x5000 : vm - 0x5000 + 32]
         for needle in (self.OLD_VM, self.MARKER, old_descrambled):
             self.assertNotIn(needle, out)
             self.assertNotIn(needle, plain)

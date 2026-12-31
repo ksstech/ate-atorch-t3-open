@@ -15,6 +15,8 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOL_DIR = REPO_ROOT / "third_party" / "jl-uboot-tool"
 PROBE_SCRIPT = REPO_ROOT / "scripts" / "t3_uboot_probe.py"
+SAME_METER_SCRIPT = REPO_ROOT / "scripts" / "t3_uboot_same_meter.py"
+OTHER_METER_EXIT_CODE = 9
 
 T3_VID = 0x0483
 T3_PIDS = (0x5750, 0x5B50)
@@ -22,6 +24,10 @@ T3_PIDS = (0x5750, 0x5B50)
 DEFAULT_FLASH_SIZE = 0x200000  # 2 MiB full SPI NOR backup
 APP_SLOT_OFFSET = 0x5000
 APP_SLOT_MAX_SIZE = 0x133000   # 0x5000..0x138000 (never touch >= 0x138000 VM/BTIF/cal)
+
+KEY_MAC_SECTOR_ADDR = 0x1FF000  # factory MAC, unique per meter; no script writes here
+KEY_MAC_SECTOR_SIZE = 0x1000
+KEY_MAC_IN_SECTOR_OFFSET = 0xF40
 
 
 class UbootError(RuntimeError):
@@ -103,15 +109,18 @@ def ensure_uboot(
     skip_reboot: bool,
     vh_port: str | None,
     tag: str = "t3_uboot",
-) -> None:
-    """Ensure a BR35UBOOT1.00 /dev/sg* device is present (entering UBOOT via EP0 if needed)."""
+) -> bool:
+    """Ensure a BR35UBOOT1.00 /dev/sg* device is present (entering UBOOT via EP0 if needed).
+
+    Returns True if this call moved a meter from APP mode to UBOOT, False if one was there already.
+    """
     if skip_reboot:
         if not wait_for_uboot_sg(timeout_s=25, vh_port=vh_port, tag=tag):
             raise UbootError("--skip-reboot set but no BR35UBOOT1.00 found on /dev/sg*", exit_code=3)
-        return
+        return False
 
     if wait_for_uboot_sg(timeout_s=2, vh_port=vh_port, tag=tag):
-        return
+        return False
 
     print(f"[{tag}] No BR35UBOOT device yet; triggering UBOOT via USB EP0...")
     rc = subprocess.run([sys.executable, str(PROBE_SCRIPT), "--reboot"]).returncode
@@ -120,6 +129,33 @@ def ensure_uboot(
     print(f"[{tag}] Waiting up to 25s for BR35UBOOT1.00 (/dev/sg*)...")
     if not wait_for_uboot_sg(timeout_s=25, vh_port=vh_port, tag=tag):
         raise UbootError("Timed out waiting for BR35UBOOT1.00 on /dev/sg*", exit_code=3)
+    return True
+
+
+def require_single_uboot(device: str | None) -> None:
+    """Refuse several UBOOT devices without --device: jluboottool would ask which one for every command."""
+    if device:
+        return
+    if str(TOOL_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOL_DIR))
+    import jldevfind  # type: ignore
+
+    paths = [d["path"] for d in jldevfind.find_jl_devices()]
+    if len(paths) > 1:
+        raise UbootError(f"several meters are in UBOOT ({', '.join(paths)}). Leave only one connected, "
+                         "or choose it with --device.", exit_code=3)
+
+
+def key_mac_read_cmd(sector_path: pathlib.Path) -> str:
+    """Return the jluboottool command that reads the factory MAC sector into sector_path."""
+    return f"read 0x{KEY_MAC_SECTOR_ADDR:x} 0x{KEY_MAC_SECTOR_SIZE:x} {sector_path}"
+
+
+def load_key_mac(sector_path: pathlib.Path) -> bytes | None:
+    """Return the 8-byte factory MAC record from a sector read by key_mac_read_cmd, or None if incomplete."""
+    if not sector_path.exists() or sector_path.stat().st_size != KEY_MAC_SECTOR_SIZE:
+        return None
+    return sector_path.read_bytes()[KEY_MAC_IN_SECTOR_OFFSET : KEY_MAC_IN_SECTOR_OFFSET + 8]
 
 
 def build_uboot_base_cmd(device: str | None = None) -> list[str]:
@@ -128,6 +164,14 @@ def build_uboot_base_cmd(device: str | None = None) -> list[str]:
     if device:
         cmd.extend(["--device", device])
     return cmd
+
+
+def build_same_meter_cmd(base_cmd: list[str], key_mac: bytes, commands: list[str]) -> list[str]:
+    """Run jluboottool commands only if the meter has this factory MAC, all over one open USB device.
+
+    The program exits with OTHER_METER_EXIT_CODE before the first command if it is another meter.
+    """
+    return [base_cmd[0], str(SAME_METER_SCRIPT), *base_cmd[2:], f"check_mac {key_mac.hex()}", *commands]
 
 
 def reset_uboot_device(base_cmd: list[str], tag: str = "t3_uboot") -> int:
