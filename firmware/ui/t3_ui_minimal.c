@@ -287,6 +287,9 @@ static uint8_t   s_zdlg_was_active = 0U;
 static uint8_t   s_tp_in_zdlg      = 0U; /* current touch began while the dialog was open */
 static uint8_t   s_tp_zero_hold    = 0U; /* current touch started a hold on the ZERO button */
 static uint16_t  s_zdlg_fill       = 0U; /* progress on screen, px */
+static uint8_t   s_lock_blinking   = 0U; /* a blocked tap or press makes the padlock blink */
+static uint32_t  s_lock_blink_ms   = 0U;
+static uint8_t   s_lock_flash      = 0U; /* padlock shown inverted right now */
 
 /* Gated DIAGS synthetic event queue */
 typedef enum {
@@ -652,6 +655,37 @@ static void draw_current_arrow_4way(int cx, int cy, int strip_h, int dir_deg, u1
     }
 }
 
+#define LOCK_ICO_X       127
+#define LOCK_ICO_Y       1
+#define LOCK_ICO_W       17
+#define LOCK_ICO_H       19
+#define LOCK_BLINK_MS    150U
+#define LOCK_BLINK_STEPS 6U    /* inverted, normal, ... */
+
+/* Padlock in the top bar, inverted (white on a red box) while it blinks. ox = left edge of the strip. */
+static void draw_lock_icon(int ox, int strip_w, int sh)
+{
+    if (t3_sampler_get_lock_mask() == T3_LOCK_NONE) return;
+    const int x   = LOCK_ICO_X - ox + 3;
+    const u16 bg  = s_lock_flash ? rgb565_fixed(200, 20, 20) : rgb565(12, 24, 42);
+    const u16 col = s_lock_flash ? rgb565_fixed(255, 255, 255) : rgb565_fixed(235, 32, 32);
+    if (s_lock_flash) strip_fill_rect_w(LOCK_ICO_X - ox, LOCK_ICO_Y, LOCK_ICO_W, LOCK_ICO_H, strip_w, sh, bg);
+    strip_fill_rect_w(x + 3, 3, 5, 2, strip_w, sh, col);   /* shackle */
+    strip_fill_rect_w(x + 2, 4, 2, 5, strip_w, sh, col);
+    strip_fill_rect_w(x + 7, 4, 2, 5, strip_w, sh, col);
+    strip_fill_rect_w(x, 9, 11, 8, strip_w, sh, col);      /* body with keyhole */
+    strip_fill_rect_w(x + 5, 11, 1, 4, strip_w, sh, bg);
+}
+
+/* Blink step: repaints only the padlock */
+static void render_lock_icon(void)
+{
+    const u16 bar_bg = rgb565(12, 24, 42);
+    for (int i = 0; i < LOCK_ICO_W * (LOCK_ICO_Y + LOCK_ICO_H); i++) s_strip[i] = bar_bg;
+    draw_lock_icon(LOCK_ICO_X, LOCK_ICO_W, LOCK_ICO_Y + LOCK_ICO_H);
+    flush_rect_packed(LOCK_ICO_X, 0, LOCK_ICO_W, LOCK_ICO_Y + LOCK_ICO_H);
+}
+
 static void draw_top_bar_col(const char *title, const char *badge,
                              u16 badge_fg, u16 badge_bg,
                              const t3_meas_snapshot_t *snap,
@@ -680,22 +714,8 @@ static void draw_top_bar_col(const char *title, const char *badge,
                              : rgb565(90, 108, 128));
     draw_current_arrow_4way(118, 10, H, dir_deg, arr_col);
 
-    /* P4 / D12: compact filled red lock dot (r=4 px, 1 px dark border) at (135, 10)
-     * when local touch lockout is active (5 px clear of arrow, 8 px clear of DG pill). */
-    if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
-        static const int8_t outer_dx[11] = { 2, 3, 4, 4, 5, 5, 5, 4, 4, 3, 2 };
-        static const int8_t inner_dx[9]  = { 2, 3, 3, 4, 4, 4, 3, 3, 2 };
-        u16 ring_col = rgb565(90, 0, 0);
-        u16 dot_col  = rgb565(255, 0, 0); /* 0xF800 bright red */
-        for (int dy = -5; dy <= 5; dy++) {
-            int dx = outer_dx[dy + 5];
-            strip_fill_rect(135 - dx, 10 + dy, dx * 2 + 1, 1, H, ring_col);
-        }
-        for (int dy = -4; dy <= 4; dy++) {
-            int dx = inner_dx[dy + 4];
-            strip_fill_rect(135 - dx, 10 + dy, dx * 2 + 1, 1, H, dot_col);
-        }
-    }
+    /* P4 / D12: red padlock while local touch lockout is active (clear of arrow and DG pill) */
+    draw_lock_icon(0, DISP_W, H);
 
     /* P2b / D10: compact amber DG pill when disruptive diagnostics are unlocked */
     if (t3_sampler_diag_is_unlocked()) {
@@ -4375,6 +4395,13 @@ static void handle_key_event(uint8_t key_mask, uint8_t real)
     }
 }
 
+static void on_blocked_input(void)
+{
+    s_lock_blinking = 1U;
+    s_lock_blink_ms = (uint32_t)jiffies_msec();
+    t3_sampler_lock_on_blocked_input();
+}
+
 static __attribute__((noinline)) void poll_inputs(void)
 {
     /* 1. Hardware CST816D touch (D12 local lockout gated; DISPlay:TEXT ACK, C2 advisory dismiss,
@@ -4433,8 +4460,16 @@ static __attribute__((noinline)) void poll_inputs(void)
             zero_dlg_touch(s_tp_start_x, s_tp_start_y, s_tp_last_x, s_tp_last_y, s_att_ui.tp_down_ms);
         } else if (!s_pop_was_active && !s_adv_was_active &&
                    t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
-            /* D12: block page-level tap/swipe while locked and show rate-limited C2 advisory */
-            t3_sampler_lock_on_blocked_input();
+            /* D12: block page-level tap/swipe while locked; blink the padlock */
+            on_blocked_input();
+        } else if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
+            /* Locked with a popup or advisory on screen: close it, never leak to the page */
+            if (t3_sampler_popup_ack() || t3_sampler_adv_dismiss()) {
+                s_need_full_clear       = 1;
+                s_att_ui.reticle_drawn  = 0U;
+                s_att_ui.prev_tag_valid = 0U;
+                t3_ui_cache_invalidate(&s_ui_cache);
+            }
         } else {
             int16_t dx = s_tp_last_x - s_tp_start_x;
             int16_t dy = s_tp_last_y - s_tp_start_y;
@@ -4462,7 +4497,7 @@ static __attribute__((noinline)) void poll_inputs(void)
         if (both) {
             handle_key_event(3U, 1U);
         } else if (t3_sampler_get_lock_mask() != T3_LOCK_NONE) {
-            t3_sampler_lock_on_blocked_input();
+            on_blocked_input();
         } else if (rising & (1U << 1)) {
             handle_key_event(1U, 1U);
         } else if (rising & (1U << 0)) {
@@ -4720,6 +4755,15 @@ static __attribute__((noinline)) void ui_task(void *priv)
             s_att_ui.reticle_drawn = 0U;
         }
 
+        uint8_t flash = 0U;
+        if (s_lock_blinking) {
+            uint32_t step = (uint32_t)((uint32_t)jiffies_msec() - s_lock_blink_ms) / LOCK_BLINK_MS;
+            if (step >= LOCK_BLINK_STEPS || t3_sampler_get_lock_mask() == T3_LOCK_NONE) s_lock_blinking = 0U;
+            else flash = (step & 1U) ? 0U : 1U;
+        }
+        int lock_icon_changed = (flash != s_lock_flash);
+        s_lock_flash = flash;
+
         /* Redraw cadence:
          * - PAGE_ATT: fast dirty-strip 2D pip (>=10 Hz) / 7-strip 3D (~5.3 Hz), readouts ~5 Hz
          * - PAGE_SPEC: immediate whenever a new FFT frame arrives (~5.6 Hz measured @ 48 kHz/512)
@@ -4822,6 +4866,9 @@ static __attribute__((noinline)) void ui_task(void *priv)
 
         if (zdlg_fill_changed && !do_draw) {
             render_zero_confirm();
+        }
+        if (lock_icon_changed && !pop.active) {
+            render_lock_icon();
         }
 
         tick++;

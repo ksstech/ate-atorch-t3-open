@@ -39,9 +39,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Improved `DIAGnostic:CRASh?` exception snippet extraction (`t3_bsp_diag_crash_status`, `224 B` SCPI buffer) to skip the leading `"Exception Info"` banner and surface `RETI` + `emu err`/`EMU_MSG` directly over BLE.
 
 ### Changed
+- **Top-Bar Red Padlock With Blink Feedback (`firmware/ui/t3_ui_minimal.c`, `docs/USER-GUIDE.md`, `docs/scpi/command-reference.md`; PR #12, thanks to Radek Sipka `@rsipka`):** Replaced the top-bar red lock dot with an `11 × 14 px` red padlock (`rgb565_fixed` safety colors so steady and inverted blink states remain high-contrast across all 7 themes including `LIGHT` and `BLACK`) that blinks on blocked taps, swipes, or single-key presses while locked.
 - `SETTINGS` → `ROTATION` now takes the left half of its row; the right half opens the new `CFG_DISP` page (`PR #7`, `@rsipka`).
 
 ### Fixed
+- **Popup/Advisory Timeout Leak While Locked (`firmware/ui/t3_ui_minimal.c`; PR #12, thanks to Radek Sipka `@rsipka`):** A tap released on a locked screen just after a popup or advisory expired can no longer leak through to the underlying page; it now only acknowledges/dismisses the overlay.
 - **Protected OTA Package & Fast Non-Blocking Verify (`firmware/core/t3_fs.{h,c}`, `firmware/core/t3_ota.{h,c}`, `firmware/core/t3_sampler.c`, `scripts/apply_f1_overlay.py`; PR #11 core, thanks to Radek Sipka `@rsipka`):**
   - From `SYSTem:OTA:BEGin` until `ABORt`, the next `BEGin`, or reboot, `MMEMory:DELete "/ota/stage.bin"` and `MMEMory:FORMat` return `-221`. A `BEGin` that fails clears any previously verified state; a package that fails a repeated `VERify?` is demoted and cannot be committed; and `COMMit` re-verifies the raw NOR package CRC right before the first erase (`"package_changed"`, `0` sectors erased on mismatch).
   - Accelerated `SYSTem:OTA:VERify?` with XIP-only 16-entry nibble-table `fast_crc32()`/`fast_crc16()` and `lfs_file_seek()` extent scanning, and moved verification to a low-priority `t3_ota` task (`TASK_PRIO_BASE - 2`, `640` words = `2,560 B`, torn down via `task_kill("t3_ota")` before `COMMit` and on `ABORt`/`*RST` so `0 B` of stack remains allocated during RAM0-tight commit) so display and touch stay responsive; `ABORt`, `*RST`, and BLE disconnect cancel a running verify cleanly.
