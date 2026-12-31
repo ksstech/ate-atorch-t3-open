@@ -38,8 +38,9 @@ int main(void)
     /* An unknown barometer is still retried, but the current direction is settled: no warning */
     t3_board_guard_t guard = { 0U, 0U };
     for (unsigned n = 0; n < 100U; n++) {
-        assert(t3_board_guard_step(&guard, T3_BOARD_UNKNOWN, T3_I_REV_AUTO) ==
-               (n < T3_BOARD_RETRY_MAX ? T3_BOARD_ACT_RETRY : T3_BOARD_ACT_NONE));
+        t3_board_act_t act = t3_board_guard_step(&guard, T3_BOARD_UNKNOWN, T3_I_REV_AUTO);
+        assert(act == (n < T3_BOARD_RETRY_MAX ? T3_BOARD_ACT_RETRY : T3_BOARD_ACT_NONE));
+        if (act == T3_BOARD_ACT_RETRY) guard.tries++;  /* as the sampler does after the probe */
         assert(t3_meas_i_dir_state(T3_BOARD_UNKNOWN, T3_I_REV_AUTO, guard.tries) == T3_I_DIR_OK);
     }
 

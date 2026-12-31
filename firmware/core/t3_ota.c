@@ -4,6 +4,7 @@
  * Copyright (c) 2026 - André M Maree / KSS Technologies (Pty) Ltd.
  */
 #include "t3_ota.h"
+#include "t3_mem_diag.h"
 #include "t3_model.h"
 
 #include <stdio.h>
@@ -1046,6 +1047,7 @@ int t3_ota_verify(t3_ota_t *ota, t3_ota_verify_info_t *out_info, char *detail, s
         if (detail && dcap) snprintf(detail, dcap, "oom");
         return -1;
     }
+    t3_mem_probe();
 
     uint8_t hdr_raw[T3_OTA_HDR_SIZE];
     int rc = ota_extract_extents_and_hdr(ota, hdr_raw, io_buf);
@@ -1202,6 +1204,7 @@ int t3_ota_commit(t3_ota_t *ota)
         free(plan); free(dict_buf); free(probs_buf);
         return -200;
     }
+    t3_mem_probe();
     memset(plan, 0, sizeof(*plan));
     plan->dict_buf = dict_buf;
     plan->probs_buf = probs_buf;

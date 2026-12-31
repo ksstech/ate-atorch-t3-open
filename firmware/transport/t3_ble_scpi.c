@@ -11,6 +11,7 @@
 #include "t3_evlog.h"
 #include "t3_ui.h"
 #include "t3_audio.h"
+#include "t3_mem_diag.h"
 
 extern unsigned long jiffies_msec(void);
 static inline uint32_t t3_now_ms(void) { return (uint32_t)jiffies_msec(); }
@@ -213,7 +214,7 @@ static int ble_nus_write(const void *data, int len, void *ud)
 }
 
 /* --- Dedicated "t3_scpi" RTOS task --- */
-static void scpi_task(void *priv)
+static __attribute__((noinline)) void scpi_task(void *priv)
 {
     (void)priv;
     t3_scpi_chan_init(&s_ble_chan, 0, ble_nus_write, NULL);
@@ -231,6 +232,7 @@ static void scpi_task(void *priv)
         skip_pend = 0U;
 
         /* Priority 1: drain all SCPI RX and send SCPI replies first */
+        t3_stack_mark_sp(T3_TASK_SCPI);
         for (;;) {
             uint8_t b = 0;
             t3_rx_pop_t ev = t3_rx_ring_pop(&s_rx_ring, &b);
@@ -400,12 +402,20 @@ static void scpi_task(void *priv)
     }
 }
 
+static void scpi_task_entry(void *priv)
+{
+    volatile uint32_t anchor = 0U;
+    t3_stack_task_register(T3_TASK_SCPI, (uintptr_t)&anchor);
+    __asm__ volatile("" ::: "memory");
+    scpi_task(priv);
+}
+
 int t3_ble_scpi_start(void)
 {
     t3_rx_ring_init(&s_rx_ring, s_rx_buf, RX_RING_SIZE);
     os_sem_create(&s_rx_sem, 0);
     os_sem_create(&s_tx_sem, 0);
-    return task_create(scpi_task, NULL, "t3_scpi");
+    return task_create(scpi_task_entry, NULL, "t3_scpi");
 }
 
 int t3_ble_scpi_get_link_info(t3_ble_link_info_t *out)
